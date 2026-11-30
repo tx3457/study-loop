@@ -53,7 +53,7 @@
 
 ### 构建和安装
 
-需要 Node.js 22、JDK 21 和 Android SDK（平台 36、构建工具 36.0.0）。设置好 `JAVA_HOME` 和
+需要 Node.js 22、JDK 21 和 Android SDK（平台 36、构建工具 35.0.0；构建工具是 Android Gradle 插件默认使用的版本，缺少时它会自动下载）。设置好 `JAVA_HOME` 和
 `ANDROID_HOME` 后：
 
 ```bash
