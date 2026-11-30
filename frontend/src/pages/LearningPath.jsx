@@ -98,6 +98,10 @@ export default function LearningPath() {
   const [error, setError] = useState(null)
   const [canRetryRecovery, setCanRetryRecovery] = useState(false)
   const [recoveryNonce, setRecoveryNonce] = useState(0)
+  // 生成按钮自己去掉地址里的 path_id 时置位。React Router 把这次地址变化放在过渡更新里，
+  // 可能等到请求已经返回才提交；那时"正在生成"的标记已经清掉，恢复逻辑会把同一个创建
+  // 请求再发一遍。这个标记让恢复逻辑认出这次变化是按钮自己造成的。
+  const ownNavigationRef = useRef(false)
 
   const mountedRef = useRef(false)
   const operationEpochRef = useRef(0)
@@ -185,6 +189,11 @@ export default function LearningPath() {
       setGenerating(false)
       setError('学习路径链接无效')
       setCanRetryRecovery(false)
+      setRecovering(false)
+      return
+    }
+    if (ownNavigationRef.current && !queryPathId) {
+      ownNavigationRef.current = false
       setRecovering(false)
       return
     }
@@ -376,6 +385,7 @@ export default function LearningPath() {
     setError(null)
     setCanRetryRecovery(false)
     if (queryPathId) {
+      ownNavigationRef.current = true
       navigate(location.pathname, { replace: true })
     }
 
