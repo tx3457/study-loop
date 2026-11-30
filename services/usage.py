@@ -37,6 +37,7 @@ _OPERATIONS: tuple[tuple[str, str, str], ...] = (
     ("/agent/tutor", "tutor_lab", "辅导实验"),
     ("/session", "quiz", "答题练习（含批改）"),
     ("/wrong-questions", "wrong_practice", "错题重练"),
+    ("/practice", "practice", "碎片练习（生成题卡）"),
     ("/learning-path", "learning_path", "学习路径"),
     ("/learning-paths", "learning_path", "学习路径"),
     ("/documents", "documents", "文档入库"),

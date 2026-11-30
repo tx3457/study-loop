@@ -277,6 +277,41 @@ From the Web container, use
 `http://localhost:4001/api/health/ready`; `/health/ready` without `/api` is a
 frontend route.
 
+## Fragment practice
+
+The Today page and the practice player (`/practice/*`) serve short sessions of
+pre-generated question cards. See [`MOBILE.md`](MOBILE.md) for using them from a
+phone.
+
+- Cards are generated in the background, three chunks at a time in document
+  order, when a document is uploaded from the Web UI, when "生成题卡" is pressed,
+  and when a started deck is about to run out of unseen cards. A document whose
+  deck was never started is not generated for on its own.
+- Taking a session returns immediately and never waits for a model; it only
+  remembers which document new cards came from and, for a started deck that is
+  running low, starts the next background batch. Each answer is committed on
+  its own, so an interrupted session loses nothing. A `503` from
+  `POST /practice/reviews` means the answer was not fully stored; resending the
+  same `review_id` completes it without counting twice.
+- A chunk window the model cannot turn into cards (provider content filter,
+  refusal, malformed output) is skipped. A window that fails because the
+  provider is unavailable stops the batch and is retried; after three
+  consecutive failures on the same window it is skipped too, so one passage
+  cannot block the rest of a document.
+- Deleting a document hides its cards at once and refuses answers for them.
+  The schedule is kept for 30 days in case the document reappears unchanged,
+  then removed. Re-uploading a document under the same name retires its old
+  cards immediately.
+- `PRACTICE_DAILY_GOAL` (default `10`, range 1–200) sets the daily target shown
+  on the Today page.
+- "Today" follows the learner's local date sent by the client when it is within
+  one day of the server date; otherwise the server date is used. An answer that
+  was given offline and delivered later is counted on the day it was given, up
+  to 30 days back, and never rewinds a card that has been reviewed since.
+- Generation runs in the backend process. A restart stops an in-flight batch;
+  cards already written are kept and the next request resumes from the same
+  position.
+
 ## Provider deadlines and public errors
 
 The shared Chat, Structured Output, and Embeddings retry chains each have a
@@ -301,8 +336,12 @@ returned to the browser.
 
 The default browser-origin allowlist covers the local Web, Vite development
 server, and API documentation origins on ports 4001, 5173, and 8001. A custom
-domain or HTTPS reverse proxy must add its exact scheme, host, and port to the
-shared trusted-origin source before rebuilding.
+domain or HTTPS reverse proxy must declare its exact scheme, host, and port in
+`STUDYLOOP_TRUSTED_ORIGINS` (comma-separated; no wildcards or paths) and restart
+the backend. The value is normalised to the form browsers send (lower-case
+host, default port omitted); a malformed entry stops the process at startup.
+Declaring an origin that is not loopback also requires `STUDYLOOP_AUTH_TOKEN`:
+without it the process refuses to start.
 
 This origin check is not authentication. Any shared or remote deployment must
 add authentication, TLS, and trusted-proxy/Host enforcement before exposing the

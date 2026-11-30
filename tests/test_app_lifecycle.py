@@ -143,6 +143,79 @@ class TestApplicationLifespan(unittest.TestCase):
         self.assertEqual(main.app.router.on_startup, [])
         self.assertEqual(main.app.router.on_shutdown, [])
 
+    def test_startup_refused_before_memory_load_never_overwrites_the_snapshot(self):
+        """A failed configuration check must not persist the still-empty Store.
+
+        The snapshot is the only durable learner memory without PostgreSQL.
+        Before this guard, a process that refused to start (for example an
+        access token that is too short) saved its empty in-memory Store over a
+        perfectly good snapshot on the way out.
+        """
+        events: list[str] = []
+
+        async def load_memory():
+            events.append("memory")
+
+        async def save_memory():
+            events.append("memory_save")
+
+        async def shutdown_vectorstore():
+            events.append("vectorstore_shutdown")
+
+        async def close_providers():
+            events.append("providers_close")
+
+        def refuse():
+            raise RuntimeError("configuration rejected")
+
+        async def run_lifespan():
+            async with main.lifespan(main.app):
+                events.append("application")
+
+        with patch.object(main, "verify_configuration", new=refuse), patch.object(
+            main, "_load_memory_snapshot", new=load_memory
+        ), patch.object(
+            main, "_save_memory_snapshot", new=save_memory
+        ), patch.object(
+            main, "_shutdown_vectorstore_io", new=shutdown_vectorstore
+        ), patch.object(
+            main, "close_managed_provider_clients", new=close_providers
+        ):
+            with self.assertRaisesRegex(RuntimeError, "configuration rejected"):
+                asyncio.run(run_lifespan())
+
+        self.assertEqual(events, ["vectorstore_shutdown", "providers_close"])
+
+    def test_snapshot_is_saved_once_loading_was_reached_even_if_startup_then_fails(self):
+        events: list[str] = []
+
+        async def load_memory():
+            events.append("memory")
+
+        async def connect_mcp():
+            raise RuntimeError("later startup step failed")
+
+        async def save_memory():
+            events.append("memory_save")
+
+        async def run_lifespan():
+            async with main.lifespan(main.app):
+                events.append("application")
+
+        with patch.object(main, "_load_memory_snapshot", new=load_memory), patch.object(
+            main, "_connect_mcp_live_servers", new=connect_mcp
+        ), patch.object(
+            main, "_save_memory_snapshot", new=save_memory
+        ), patch.object(
+            main, "_shutdown_vectorstore_io", new=AsyncMock()
+        ), patch.object(
+            main, "close_managed_provider_clients", new=AsyncMock()
+        ):
+            with self.assertRaisesRegex(RuntimeError, "later startup step failed"):
+                asyncio.run(run_lifespan())
+
+        self.assertEqual(events, ["memory", "memory_save"])
+
     def test_vectorstore_shutdown_failure_does_not_skip_provider_close(self):
         events: list[str] = []
 

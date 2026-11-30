@@ -13,6 +13,7 @@ from routers.quiz import router as quiz_router
 from routers.learning_path import router as learning_path_router
 from routers.session import router as session_router
 from routers.wrong_questions import router as wrong_questions_router
+from routers.practice import router as practice_router
 from routers.user import router as user_router
 from routers.orchestrator import router as orchestrator_router
 from routers.stream import router as stream_router
@@ -22,7 +23,7 @@ from routers.adaptive import router as adaptive_router
 from routers.audit import router as audit_router
 from routers.usage import router as usage_router
 from routers.health import router as health_router
-from services.auth import require_user_id, verify_configuration
+from services.auth import auth_enabled, require_user_id, verify_configuration
 from services.memory_persist import load_snapshot, persist_snapshot
 from services.idempotency import (
     IdempotencyConflictError,
@@ -43,8 +44,9 @@ from services.request_context import (
     public_error_payload,
 )
 from services.origin_guard import (
-    ALLOWED_BROWSER_ORIGINS,
     OriginGuardMiddleware,
+    require_token_for_remote_origins,
+    trusted_browser_origins,
 )
 
 
@@ -98,6 +100,19 @@ async def _cleanup_mcp_live_servers():
         pass
 
 
+async def _cancel_practice_builds():
+    """停掉还在后台生成题卡的任务；已落盘的题卡不受影响，下次接着出。"""
+    try:
+        from services.practice import cancel_practice_builds
+
+        await cancel_practice_builds()
+    except Exception as exc:
+        logger.warning(
+            "[shutdown] practice build cleanup failed; continuing error_type=%s",
+            type(exc).__name__,
+        )
+
+
 async def _shutdown_vectorstore_io():
     """Give owned embedded-Chroma work a bounded opportunity to finish."""
     try:
@@ -131,19 +146,29 @@ def _include_experimental_routers(application: FastAPI) -> bool:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     """Own startup resources and release them in reverse dependency order."""
+    # 快照只有在本次启动走到"加载"这一步之后才允许写回。启动在那之前就失败时
+    # （例如下面两项配置检查不通过），内存里的 Store 还是空的，照常写回会把磁盘上
+    # 完好的学习记忆覆盖成空文件。
+    memory_snapshot_loaded = False
     try:
         # 令牌配置错误在这里就让进程起不来，而不是每个请求各报一次 500。
         verify_configuration()
+        # 页面放到本机以外却没设令牌，同样拒绝启动。
+        require_token_for_remote_origins(_TRUSTED_ORIGINS, token_enabled=auth_enabled())
         await _start_vectorstore_io()
         await _load_memory_snapshot()
+        memory_snapshot_loaded = True
         await _connect_mcp_live_servers()
         yield
     finally:
+        # 题卡生成任务还会读写 Chroma 和记忆存储，必须在它们关闭之前停下。
+        await _cancel_practice_builds()
         try:
             await _cleanup_mcp_live_servers()
         finally:
             try:
-                await _save_memory_snapshot()
+                if memory_snapshot_loaded:
+                    await _save_memory_snapshot()
             finally:
                 try:
                     await _shutdown_vectorstore_io()
@@ -158,15 +183,18 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# 配置写错在这里就让进程起不来：见 services/origin_guard.py。
+_TRUSTED_ORIGINS = trusted_browser_origins()
+
 app.add_middleware(SafeErrorMiddleware)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=ALLOWED_BROWSER_ORIGINS,
+    allow_origins=_TRUSTED_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
     expose_headers=["X-Request-ID"],
 )
-app.add_middleware(OriginGuardMiddleware)
+app.add_middleware(OriginGuardMiddleware, allowed_origins=_TRUSTED_ORIGINS)
 app.add_middleware(RequestContextMiddleware)
 
 # 闸门挂在 include_router 上而不是逐个端点：默认关闭，将来新增的端点
@@ -181,6 +209,7 @@ app.include_router(quiz_router, dependencies=_AUTHENTICATED)
 app.include_router(learning_path_router, dependencies=_AUTHENTICATED)
 app.include_router(session_router, dependencies=_AUTHENTICATED)
 app.include_router(wrong_questions_router, dependencies=_AUTHENTICATED)
+app.include_router(practice_router, dependencies=_AUTHENTICATED)
 app.include_router(user_router, dependencies=_AUTHENTICATED)
 app.include_router(orchestrator_router, dependencies=_AUTHENTICATED)
 app.include_router(stream_router, dependencies=_AUTHENTICATED)

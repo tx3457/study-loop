@@ -70,9 +70,12 @@ Browser requests that can change state require one exact trusted `Origin`. The
 bundled allowlist covers only the `localhost` and `127.0.0.1` origins on ports
 4001, 5173, and 8001; an absent Origin remains available to command-line clients.
 Custom domains and HTTPS reverse proxies are not trusted automatically. Such a
-deployment must add its exact scheme, host, and port to the shared
-`ALLOWED_BROWSER_ORIGINS` source constant and rebuild the application; changing
-only a forwarded `Host` does not extend the trust boundary.
+deployment must declare its exact scheme, host, and port in
+`STUDYLOOP_TRUSTED_ORIGINS` (comma-separated, no wildcards, no paths) and
+restart the backend; changing only a forwarded `Host` does not extend the trust
+boundary. A malformed entry stops the process at startup rather than being
+ignored or widening the allowlist, and so does declaring any non-loopback origin
+while `STUDYLOOP_AUTH_TOKEN` is unset.
 This is a browser CSRF/origin control, not authentication or general Host
 validation: a non-browser client can omit or forge `Origin`. Any deployment
 beyond the bundled loopback topology still needs authentication, TLS, and

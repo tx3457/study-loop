@@ -740,6 +740,34 @@ async def append_bank_event(user_id: str, bank: str, key: str, payload: dict) ->
     await _run_store_io(operation, operation_name="append_bank_event")
 
 
+async def get_bank_events(user_id: str, bank: str, keys: list[str]) -> dict[str, dict]:
+    """按 key 批量读取 episodic bank 的事件；不存在的 key 不出现在结果里。"""
+    namespace = _bank_ns(user_id, bank)
+
+    def operation() -> dict[str, dict]:
+        found: dict[str, dict] = {}
+        with _store_access_lock():
+            for key in keys:
+                item = store.get(namespace, key)
+                if item is not None:
+                    found[key] = copy.deepcopy(item.value)
+        return found
+
+    return await _run_store_io(operation, operation_name="get_bank_events")
+
+
+async def delete_bank_events(user_id: str, bank: str, keys: list[str]) -> None:
+    """按 key 批量删除 episodic bank 的事件；不存在的 key 直接跳过。"""
+    namespace = _bank_ns(user_id, bank)
+
+    def operation() -> None:
+        with _store_access_lock():
+            for key in keys:
+                store.delete(namespace, key)
+
+    await _run_store_io(operation, operation_name="delete_bank_events")
+
+
 async def list_bank_events(user_id: str, bank: str, limit: int = 50) -> list[dict]:
     """读 episodic bank 全部事件，按 timestamp 倒序，截到 limit。"""
     if limit <= 0:

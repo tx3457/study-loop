@@ -43,6 +43,7 @@ workflow rather than an unconstrained tool Agent.
 | `/chat/stream` | No decision loop: a single model call streamed back to the caller | No server session; ends when the stream closes | Streaming chat completion |
 | `/chat/history` | No decision loop; earlier turns are replayed as context and the model summarises the older ones once they pass a threshold | In-process bounded LRU: lost on restart and not shared across replicas | Multi-turn chat completion |
 | `/generate/quiz/native` | No decision loop: one structured generation outside the learning path | No server session; ends with the returned quiz | Structured generation |
+| `/practice/*` | No decision loop: cards are generated ahead of time from consecutive chunks; sessions are selected by a fixed rule (due reviews first, then unseen cards in document order) and answers are checked by index | Learner-memory Store: immutable card records plus one schedule/state record per user; SM-2 per card; no model call when taking or answering | Pre-generated cards with spaced repetition |
 | document retrieval and learner memory | No autonomous decision loop | Chroma/BM25 and Store-compatible memory | RAG / application memory |
 
 The optional supervisor graph is experimental: it has no Web surface and is not
@@ -106,6 +107,20 @@ eight-round budget on top of it.
   snapshot reads repair a lost publication acknowledgement. SQLite supports
   local restart recovery and PostgreSQL adds cross-worker claims, revision CAS,
   and fencing.
+- `services/practice.py` keeps fragment-practice cards in the learner-memory
+  Store: one immutable record per card and one small per-user record holding
+  the per-card SM-2 schedule, daily counts, and deck build progress. Every
+  answer is one atomic update of that record, made idempotent by a
+  client-generated `review_id`; there is no server-side practice session. Card
+  answers and explanations are sent to the browser with the card so that
+  feedback does not wait for the network — this surface is self-study, not
+  assessment. Deck generation is an in-process background task and inherits the
+  single-worker topology below. A first wrong answer is also appended to the
+  shared error log (the wrong-question bank) and resolved by a later correct
+  one; mastery, weak points, and session briefs are not written by practice.
+  The schedule record is rewritten as a whole on every answer and grows by
+  roughly 200 bytes per card, which suits one learner with a few thousand
+  cards; it is not partitioned per document.
 - Tutor remains an opt-in experimental Lab with its own narrower workflow-state
   boundary; it must not inherit Quiz or Adaptive durability claims by analogy.
 
