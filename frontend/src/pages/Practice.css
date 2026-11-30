@@ -1,0 +1,557 @@
+/* ═══════════════════════════════════════════════════════════════════
+   Practice — 碎片练习：一屏一题，面向单手操作
+   ═══════════════════════════════════════════════════════════════════ */
+
+.practice-page {
+  --practice-next-bar-height: 84px;
+
+  max-width: 640px;
+  margin: 0 auto;
+  animation: fadeIn 0.3s var(--ease-out);
+}
+
+.practice-playing {
+  padding-bottom: calc(var(--practice-next-bar-height) + env(safe-area-inset-bottom) + 16px);
+}
+
+.practice-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* ── 顶部：关闭、分段进度、题号 ───────────────────────────────────── */
+
+.practice-topbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 48px;
+}
+
+.practice-close {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  margin-left: -10px;
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  transition: background 0.2s var(--ease-out), color 0.2s var(--ease-out);
+}
+
+.practice-close:hover {
+  background: var(--border-light);
+  color: var(--text-primary);
+}
+
+.practice-segments {
+  display: flex;
+  flex: 1;
+  gap: 4px;
+  min-width: 0;
+  list-style: none;
+}
+
+.practice-segment {
+  flex: 1;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--border);
+  transition: background 0.25s var(--ease-out);
+}
+
+.practice-segment.current {
+  background: var(--accent-blue);
+}
+
+.practice-segment.correct {
+  background: var(--accent-success);
+}
+
+.practice-segment.wrong {
+  background: var(--accent-danger);
+}
+
+.practice-count {
+  flex-shrink: 0;
+  min-width: 44px;
+  color: var(--text-secondary);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  text-align: right;
+}
+
+.practice-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  margin-top: 10px;
+  font-size: 13px;
+}
+
+.practice-kind {
+  flex-shrink: 0;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-weight: 600;
+}
+
+.practice-kind.kind-review {
+  background: var(--accent-gold-soft);
+  color: var(--accent-gold-strong);
+}
+
+.practice-kind.kind-new {
+  background: var(--accent-blue-soft);
+  color: var(--accent-blue-strong);
+}
+
+.practice-kind.kind-retry {
+  background: var(--accent-danger-soft);
+  color: var(--accent-danger-strong);
+}
+
+.practice-doc {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-secondary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 待同步提示叠在顶栏或题目信息行的右端，不单独占一行，出现时题目不会被推下去 */
+.practice-sync {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  color: var(--text-secondary);
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.practice-sync::before {
+  content: '';
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent-gold);
+}
+
+/* ── 题干与选项 ───────────────────────────────────────────────────── */
+
+.practice-question {
+  margin: 20px 0 20px;
+  color: var(--text-primary);
+  font-family: var(--font-body);
+  font-size: 21px;
+  font-weight: 600;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.practice-question:focus,
+.practice-done-title:focus {
+  outline: none;
+}
+
+.practice-options {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.practice-option {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  min-height: 56px;
+  padding: 12px 16px;
+  border: 1.5px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-card);
+  color: var(--text-primary);
+  font-size: 16px;
+  line-height: 1.5;
+  text-align: left;
+  box-shadow: var(--shadow-sm);
+  transition: border-color 0.2s var(--ease-out), background 0.2s var(--ease-out), transform 0.1s var(--ease-out);
+}
+
+.practice-option:active:not([aria-disabled='true']) {
+  transform: scale(0.99);
+}
+
+.practice-option[aria-disabled='true'] {
+  cursor: default;
+}
+
+@media (hover: hover) {
+  .practice-option:hover:not([aria-disabled='true']) {
+    border-color: var(--accent-blue);
+    background: var(--accent-blue-soft);
+  }
+}
+
+.practice-option-key {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: var(--bg-primary);
+  color: var(--text-secondary);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.practice-option-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.practice-option-tag {
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.practice-option.correct {
+  border-color: var(--accent-success);
+  background: var(--accent-success-soft);
+}
+
+.practice-option.correct .practice-option-key {
+  background: var(--accent-success);
+  color: white;
+}
+
+.practice-option.correct .practice-option-tag {
+  color: var(--accent-success-strong);
+}
+
+.practice-option.wrong {
+  border-color: var(--accent-danger);
+  background: var(--accent-danger-soft);
+}
+
+.practice-option.wrong .practice-option-key {
+  background: var(--accent-danger);
+  color: white;
+}
+
+.practice-option.wrong .practice-option-tag {
+  color: var(--accent-danger-strong);
+}
+
+.practice-option.dimmed {
+  color: var(--text-secondary);
+  box-shadow: none;
+}
+
+.practice-hint {
+  display: none;
+  margin-top: 16px;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .practice-hint {
+    display: block;
+  }
+}
+
+/* ── 揭晓后的解析 ─────────────────────────────────────────────────── */
+
+.practice-feedback {
+  margin-top: 18px;
+  padding: 16px 18px;
+  border: 1px solid var(--border-light);
+  border-left: 4px solid var(--accent-success);
+  border-radius: var(--radius-md);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-sm);
+  scroll-margin-bottom: calc(var(--practice-next-bar-height) + env(safe-area-inset-bottom) + 12px);
+  animation: fadeInUp 0.25s var(--ease-out);
+}
+
+.practice-feedback.wrong {
+  border-left-color: var(--accent-danger);
+}
+
+.practice-verdict {
+  color: var(--accent-success-strong);
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.practice-feedback.wrong .practice-verdict {
+  color: var(--accent-danger-strong);
+}
+
+.practice-explanation {
+  margin-top: 8px;
+  color: var(--text-primary);
+  font-size: 15px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+.practice-source {
+  margin-top: 10px;
+  border-top: 1px solid var(--border-light);
+}
+
+.practice-source summary {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  color: var(--accent-blue-strong);
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.practice-source-body {
+  padding-bottom: 4px;
+}
+
+.practice-source-page {
+  margin-bottom: 6px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.practice-source blockquote {
+  padding-left: 12px;
+  border-left: 3px solid var(--accent-gold);
+  color: var(--text-secondary);
+  font-size: 14px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* ── 下一题：固定在拇指够得着的底部 ───────────────────────────────── */
+
+.practice-next-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 10;
+  margin-top: 16px;
+  padding: 16px 0 24px;
+  background: linear-gradient(to top, var(--bg-primary) 75%, rgba(245, 240, 232, 0));
+}
+
+.practice-next,
+.practice-primary,
+.practice-secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 52px;
+  padding: 0 28px;
+  border-radius: var(--radius-md);
+  font-size: 16px;
+  font-weight: 600;
+  transition: background 0.2s var(--ease-out), border-color 0.2s var(--ease-out);
+}
+
+.practice-next,
+.practice-primary {
+  background: var(--accent-blue);
+  color: white;
+  box-shadow: 0 2px 8px rgba(37, 99, 235, 0.25);
+}
+
+.practice-next:hover,
+.practice-primary:hover {
+  background: var(--accent-blue-strong);
+}
+
+.practice-next {
+  width: 100%;
+}
+
+.practice-secondary {
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text-primary);
+}
+
+.practice-secondary:hover {
+  border-color: var(--accent-blue);
+}
+
+/* ── 加载、出错、没有题 ───────────────────────────────────────────── */
+
+.practice-state {
+  padding: 56px 8px;
+  color: var(--text-secondary);
+  font-size: 14px;
+  text-align: center;
+}
+
+.practice-state-title {
+  color: var(--text-primary);
+  font-size: 24px;
+}
+
+.practice-state-desc {
+  max-width: 420px;
+  margin: 8px auto 0;
+  line-height: 1.65;
+}
+
+.practice-spinner {
+  display: block;
+  width: 36px;
+  height: 36px;
+  margin: 0 auto 14px;
+  border: 3px solid var(--border);
+  border-top-color: var(--accent-blue);
+  border-radius: 50%;
+  animation: practice-spin 0.8s linear infinite;
+}
+
+@keyframes practice-spin {
+  to { transform: rotate(360deg); }
+}
+
+.practice-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 24px;
+}
+
+/* ── 结束页 ───────────────────────────────────────────────────────── */
+
+.practice-done {
+  padding-top: 24px;
+  padding-bottom: calc(32px + env(safe-area-inset-bottom));
+  text-align: center;
+}
+
+.practice-done-title {
+  font-size: 30px;
+  font-weight: 700;
+}
+
+.practice-done-score {
+  margin-top: 8px;
+  color: var(--text-secondary);
+  font-size: 16px;
+}
+
+.practice-done-score strong {
+  /* 衬线字体默认是旧式数字，1 看起来像 I；大号数字改用齐线数字 */
+  font-variant-numeric: lining-nums tabular-nums;
+  color: var(--bg-sidebar);
+  font-family: var(--font-display);
+  font-size: 30px;
+  font-weight: 700;
+}
+
+.practice-done-retry {
+  margin-top: 4px;
+  color: var(--text-secondary);
+  font-size: 14px;
+}
+
+.practice-done-today {
+  margin-top: 24px;
+  padding: 18px 20px;
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-lg);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-sm);
+  text-align: left;
+}
+
+.practice-done-eyebrow {
+  color: var(--text-secondary);
+  font-family: var(--font-body);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.4px;
+}
+
+.practice-done-progress {
+  margin: 4px 0 10px;
+  color: var(--text-primary);
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.practice-done-progress span {
+  color: var(--accent-gold-strong);
+}
+
+.practice-meter {
+  height: 8px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--border-light);
+}
+
+.practice-meter span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--accent-blue), var(--accent-gold));
+}
+
+.practice-done-note {
+  margin-top: 10px;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.practice-done-message {
+  margin-top: 18px;
+  color: var(--text-primary);
+  font-size: 15px;
+}
+
+@media (max-width: 768px) {
+  .practice-question {
+    margin: 16px 0;
+    font-size: 20px;
+  }
+
+  .practice-next-bar {
+    position: fixed;
+    inset: auto 0 0;
+    margin: 0;
+    padding: 12px 16px calc(12px + env(safe-area-inset-bottom));
+  }
+
+  .practice-done .practice-actions {
+    flex-direction: column;
+  }
+
+  .practice-done .practice-primary,
+  .practice-done .practice-secondary {
+    width: 100%;
+  }
+}

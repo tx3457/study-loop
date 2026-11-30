@@ -20,10 +20,16 @@
   --accent-success-soft: #D1FAE5;
   --accent-danger:  #DC2626;
   --accent-danger-soft: #FEE2E2;
+  /* 浅色底上的小字、状态文字和悬停态：比强调色深一档，保证对比度 */
+  --accent-blue-strong:    #1D4ED8;
+  --accent-success-strong: #047857;
+  --accent-danger-strong:  #B91C1C;
+  --accent-gold-strong:    #7A5C08;
 
   --text-primary:   #1A1A2E;
   --text-secondary: #6B7280;
   --text-tertiary:  #9CA3AF;
+  --text-secondary-strong: #4B5563;
   --text-on-dark:   #E8E2D8;
   --text-on-dark-muted: #8899AA;
 
@@ -36,8 +42,9 @@
   --shadow-glow:    0 0 20px rgba(37, 99, 235, 0.15);
 
   /* ── Typography ─────────────────────────────────────────────────── */
-  --font-display:   'Cormorant Garamond', 'Noto Serif SC', Georgia, serif;
-  --font-body:      'Outfit', 'Noto Sans SC', system-ui, sans-serif;
+  /* 本地打包的变量字体（见 main.jsx），中文回退到系统字体 */
+  --font-display:   'Cormorant Garamond Variable', 'Noto Serif SC', Georgia, serif;
+  --font-body:      'Outfit Variable', 'Noto Sans SC', system-ui, sans-serif;
   --font-mono:      'JetBrains Mono', 'Fira Code', monospace;
 
   /* ── Spacing ────────────────────────────────────────────────────── */
@@ -65,6 +72,13 @@ html {
   font-size: 16px;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+  /* 手机横竖屏切换时不自动放大文字；去掉点按时的灰色高亮块 */
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  -webkit-tap-highlight-color: transparent;
+  /* 标题字体默认是旧式数字（3、5、9 会沉到基线以下），和中文排在一起高低不齐；
+     统一用等高数字。 */
+  font-variant-numeric: lining-nums;
 }
 
 body {
@@ -75,7 +89,7 @@ body {
   min-height: 100vh;
 }
 
-/* Subtle paper grain texture */
+/* Subtle paper grain texture：固定铺满视口、不接收点击，不会撑出横向滚动 */
 body::after {
   content: '';
   position: fixed;
@@ -107,6 +121,18 @@ button {
   font-family: var(--font-body);
   cursor: pointer;
   border: none;
+}
+
+/* 触屏上点按立即响应，不等双击缩放判定 */
+a,
+button,
+input,
+select,
+textarea,
+label,
+summary,
+[role='button'] {
+  touch-action: manipulation;
 }
 
 :focus-visible {
@@ -297,6 +323,13 @@ button {
 }
 
 @media (max-width: 768px) {
+  /* 输入框字号小于 16px 时 iOS 聚焦会自动放大页面；页面样式里多为 14px，这里统一抬到 16px */
+  input:not([type='checkbox'], [type='radio'], [type='range'], [type='file'], [type='color'], [type='button'], [type='submit'], [type='reset'], [type='image']),
+  select,
+  textarea {
+    font-size: 16px !important;
+  }
+
   .page-header {
     margin-bottom: 24px;
   }

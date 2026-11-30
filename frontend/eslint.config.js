@@ -5,7 +5,8 @@ import reactRefresh from 'eslint-plugin-react-refresh'
 import { defineConfig, globalIgnores } from 'eslint/config'
 
 export default defineConfig([
-  globalIgnores(['dist']),
+  // android/ 里是安卓工程和同步进去的打包产物，不是手写的源码。
+  globalIgnores(['dist', 'dist-standalone', 'android']),
   {
     files: ['**/*.{js,jsx}'],
     extends: [
@@ -27,7 +28,13 @@ export default defineConfig([
     },
   },
   {
-    files: ['playwright.config.js', 'e2e/**/*.js'],
+    files: [
+      'playwright.config.js',
+      'playwright.standalone.config.js',
+      'vite.standalone.config.js',
+      'e2e/**/*.js',
+      'e2e-standalone/**/*.js',
+    ],
     languageOptions: {
       globals: globals.node,
     },

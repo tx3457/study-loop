@@ -1,24 +1,39 @@
 {
   "name": "study-loop-web",
   "private": true,
-  "version": "0.0.0",
+  "version": "0.1.0",
   "type": "module",
   "engines": {
     "node": ">=22.12.0 <23"
   },
   "scripts": {
     "dev": "vite",
+    "dev:standalone": "vite --config vite.standalone.config.js",
     "build": "vite build",
+    "build:standalone": "vite build --config vite.standalone.config.js",
+    "check:sw": "node scripts/check-sw.mjs",
     "lint": "eslint .",
     "preview": "vite preview",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test",
+    "test:e2e:standalone": "playwright test --config playwright.standalone.config.js",
+    "test:engine": "node --test \"src/standalone/engine/**/*.test.js\"",
+    "test:import": "node --test \"src/standalone/import/*.test.js\""
   },
   "dependencies": {
+    "@capacitor/android": "^8.6.3",
+    "@capacitor/core": "^8.6.3",
+    "@capacitor/filesystem": "^8.1.6",
+    "@capacitor/share": "^8.0.3",
+    "@fontsource-variable/cormorant-garamond": "^5.3.0",
+    "@fontsource-variable/outfit": "^5.3.0",
+    "fflate": "^0.8.3",
+    "pdfjs-dist": "^6.5.438",
     "react": "^19.2.4",
     "react-dom": "^19.2.4",
     "react-router-dom": "^7.18.4"
   },
   "devDependencies": {
+    "@capacitor/cli": "^8.6.3",
     "@eslint/js": "^9.39.4",
     "@playwright/test": "^1.61.1",
     "@types/react": "^19.2.14",

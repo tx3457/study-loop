@@ -9,25 +9,39 @@ const BASE_URL = import.meta.env.VITE_API_URL || '/api'
 const REQUEST_ID_PATTERN = /^req_[0-9a-f]{32}$/
 const TOKEN_KEY = 'studyloop.auth.token'
 
-// 后端设置 STUDYLOOP_AUTH_TOKEN 后，所有业务端点都要求 Bearer 令牌。
-// 没配置时后端是匿名模式，这里读不到令牌就什么都不加，行为不变。
-export function readAuthToken() {
+// 浏览器禁止存储时（部分隐私模式、站点数据被禁用）令牌只能留在内存里：
+// 本页面内照常可用，刷新或关闭后就没了。
+let memoryToken = ''
+
+function readStoredToken() {
   try {
     return globalThis.localStorage?.getItem(TOKEN_KEY) || ''
   } catch {
-    // 隐私模式下 localStorage 不可读：当作没配置，请求照发，由后端决定放不放行。
     return ''
   }
 }
 
+// 后端设置 STUDYLOOP_AUTH_TOKEN 后，所有业务端点都要求 Bearer 令牌。
+// 没配置时后端是匿名模式，这里读不到令牌就什么都不加，行为不变。
+// 先读本机存储，读不到再用内存里的那份。
+export function readAuthToken() {
+  return readStoredToken() || memoryToken
+}
+
+/**
+ * 保存令牌（传空字符串则清除）。内存里总会留一份，本页面内的请求都能带上；
+ * 返回值表示本机存储里是否真的存下了：false 意味着刷新后需要重新输入。
+ */
 export function writeAuthToken(token) {
+  const value = (token || '').trim()
+  memoryToken = value
   try {
-    const value = (token || '').trim()
     if (value) globalThis.localStorage?.setItem(TOKEN_KEY, value)
     else globalThis.localStorage?.removeItem(TOKEN_KEY)
   } catch {
-    // 隐私模式下写不进去：本次会话内仍可请求，只是刷新后要重填。
+    // 写不进去：只剩内存里那份，由下面的读回检查告诉调用方。
   }
+  return readStoredToken() === value
 }
 
 function withAuth(options = {}) {
@@ -47,7 +61,20 @@ function responseRequestId(response, body = null) {
   ) || null
 }
 
+// 后端回 401 时广播一次，由访问令牌界面接住并让用户填写令牌。
+// 放在 apiError 里是因为所有请求路径的失败都从这里过。
+export const UNAUTHORIZED_EVENT = 'studyloop:unauthorized'
+
+function notifyUnauthorized() {
+  try {
+    globalThis.dispatchEvent?.(new CustomEvent(UNAUTHORIZED_EVENT))
+  } catch {
+    // 没有 window 的环境（单元测试、SSR）里没有界面可通知，忽略即可。
+  }
+}
+
 function apiError(response, body, fallback) {
+  if (response?.status === 401) notifyUnauthorized()
   const rawMessage = body?.detail || body?.error || fallback
   const message = typeof rawMessage === 'string' ? rawMessage : fallback
   const requestId = responseRequestId(response, body)
@@ -264,6 +291,113 @@ export async function getSessionResult(sessionId, { signal } = {}) {
 /** AI 批改 */
 export async function gradeSession(sessionId, { signal } = {}) {
   return request(`/session/${encodeURIComponent(sessionId)}/grade`, { method: 'POST', signal })
+}
+
+/* ═══════════════════════════════════════════════════════════════════
+   碎片练习（题卡 + 间隔重复）
+   ═══════════════════════════════════════════════════════════════════ */
+
+/** 手机本地的"今天"（YYYY-MM-DD）。到期和连续天数按学习者所在地的日期算。 */
+export function localDateString(now = new Date()) {
+  const year = now.getFullYear()
+  const month = String(now.getMonth() + 1).padStart(2, '0')
+  const day = String(now.getDate()).padStart(2, '0')
+  return `${year}-${month}-${day}`
+}
+
+// 不依赖服务器的独立版本把题卡和进度放在手机本地，由它提供一个本地实现来代替 HTTP。
+// 没设置时下面四个函数照常请求后端。
+let practiceTransport = null
+
+/**
+ * 让碎片练习的四个请求改走本地实现：transport 需要提供 getToday、buildDeck、
+ * startSession、submitReview，参数和返回形状与对应的 HTTP 接口一致，出错时抛出带
+ * status 和 message 的 Error。传 null 恢复为请求后端。
+ */
+export function setPracticeTransport(transport) {
+  practiceTransport = transport || null
+}
+
+/** 今日概览：到期数、新题数、今日已答、连续天数、每份材料的题卡状态。 */
+export async function getPracticeToday({ signal } = {}) {
+  if (practiceTransport) return practiceTransport.getToday({ localDate: localDateString() })
+  const query = new URLSearchParams({ local_date: localDateString() })
+  return request(`/practice/today?${query}`, { signal })
+}
+
+/** 为一份材料生成（或继续生成）题卡。后台执行，立即返回这份材料的题卡状态。 */
+export async function buildPracticeDeck(documentId, { signal } = {}) {
+  if (practiceTransport) {
+    return practiceTransport.buildDeck({ documentId, localDate: localDateString() })
+  }
+  return request('/practice/decks/build', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ document_id: documentId, local_date: localDateString() }),
+    signal,
+  })
+}
+
+/**
+ * 取一组题卡：到期复习在前，不够再补新题。不调用模型，立即返回。
+ * 返回的每张卡带 answer_index 和解析，答题时本地即可判对错。
+ */
+export async function startPracticeSession({
+  count = 5,
+  documentId = null,
+  signal,
+} = {}) {
+  if (practiceTransport) {
+    return practiceTransport.startSession({ count, documentId, localDate: localDateString() })
+  }
+  return request('/practice/sessions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      count,
+      document_id: documentId,
+      local_date: localDateString(),
+    }),
+    signal,
+  })
+}
+
+/**
+ * 上报一次作答。reviewId 由客户端生成，同一个 reviewId 重发不会重复计分，
+ * 所以断网后可以放心重试。retry=true 表示本组内答错后的再做一遍，不改变复习安排。
+ */
+export async function submitPracticeReview({
+  reviewId,
+  sessionId = null,
+  cardId,
+  selectedIndex,
+  retry = false,
+  localDate = localDateString(),
+  signal,
+}) {
+  if (practiceTransport) {
+    return practiceTransport.submitReview({
+      reviewId,
+      sessionId,
+      cardId,
+      selectedIndex,
+      retry,
+      localDate,
+    })
+  }
+  return request('/practice/reviews', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      review_id: reviewId,
+      session_id: sessionId,
+      card_id: cardId,
+      selected_index: selectedIndex,
+      retry,
+      local_date: localDate,
+    }),
+    signal,
+  })
 }
 
 /* ═══════════════════════════════════════════════════════════════════

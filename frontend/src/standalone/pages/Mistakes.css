@@ -1,0 +1,135 @@
+/* ═══════════════════════════════════════════════════════════════════
+   错题 — 按材料分组的错题列表
+   ═══════════════════════════════════════════════════════════════════ */
+
+.mistakes-page {
+  max-width: 720px;
+  animation: fadeIn 0.4s var(--ease-out);
+}
+
+.mistakes-group + .mistakes-group {
+  margin-top: 28px;
+}
+
+.mistakes-group-title {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 10px;
+  font-size: 20px;
+}
+
+/* 材料名多是文件名，用正文字体，扩展名和中文对齐 */
+.mistakes-group-name {
+  min-width: 0;
+  font-family: var(--font-body);
+  font-size: 17px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mistakes-group-count {
+  flex-shrink: 0;
+  color: var(--text-secondary);
+  font-family: var(--font-body);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.mistakes-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  list-style: none;
+}
+
+.mistakes-item {
+  padding: 16px;
+  border: 1px solid var(--border-light);
+  border-left: 3px solid rgba(220, 38, 38, 0.35);
+  border-radius: var(--radius-md);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-sm);
+}
+
+.mistakes-meta {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.mistakes-meta:empty {
+  display: none;
+}
+
+.mistakes-question {
+  margin-top: 4px;
+  font-family: var(--font-body);
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.mistakes-answer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  margin-top: 10px;
+  color: var(--text-primary);
+  font-size: 15px;
+  overflow-wrap: anywhere;
+}
+
+.mistakes-answer-label {
+  flex-shrink: 0;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--accent-success-soft);
+  color: var(--accent-success-strong);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.mistakes-explanation {
+  margin-top: 8px;
+  color: var(--text-secondary-strong);
+  font-size: 14px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+.mistakes-source {
+  margin-top: 10px;
+  font-size: 14px;
+}
+
+.mistakes-source summary {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  color: var(--accent-blue-strong);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.mistakes-source-body {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-primary);
+}
+
+.mistakes-source-page {
+  margin-bottom: 4px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.mistakes-source blockquote {
+  color: var(--text-secondary-strong);
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

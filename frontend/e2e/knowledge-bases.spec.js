@@ -234,7 +234,7 @@ test('knowledge UI is mobile usable and capabilities failure does not break lega
     await route.fulfill({ status: 500, contentType: 'application/json', body: '{}' })
   })
   await page.goto('/documents')
-  await page.getByRole('button', { name: '打开导航' }).click()
+  await page.getByRole('button', { name: '更多' }).click()
   await expect(page.getByRole('link', { name: '知识库' })).toHaveCount(0)
   await expect(page.getByRole('link', { name: '文档管理' })).toBeVisible()
 })

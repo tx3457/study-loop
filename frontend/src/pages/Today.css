@@ -1,0 +1,453 @@
+/* ═══════════════════════════════════════════════════════════════════
+   Today — 今日进度、开始学习、材料题卡状态
+   ═══════════════════════════════════════════════════════════════════ */
+
+.today-page {
+  max-width: 720px;
+  animation: fadeIn 0.4s var(--ease-out);
+}
+
+.today-card {
+  margin-bottom: 16px;
+  padding: 22px 24px;
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-lg);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-sm);
+}
+
+/* ── 提示条 ───────────────────────────────────────────────────────── */
+
+.today-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+  padding: 10px 12px 10px 16px;
+  border: 1px solid rgba(201, 168, 83, 0.35);
+  border-radius: var(--radius-md);
+  background: var(--accent-gold-soft);
+  color: var(--accent-gold-strong);
+  font-size: 14px;
+}
+
+.today-notice-action {
+  flex-shrink: 0;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 14px;
+  border: 1px solid rgba(122, 92, 8, 0.25);
+  border-radius: var(--radius-sm);
+  background: var(--bg-card);
+  color: var(--accent-gold-strong);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.today-notice-actions {
+  display: inline-flex;
+  flex-shrink: 0;
+  gap: 8px;
+}
+
+/* 待同步提示放在进度卡片的标题行里，出现和消失都不会挤动下面的内容 */
+.today-sync {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.today-sync::before {
+  content: '';
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent-gold);
+}
+
+/* ── 加载 ─────────────────────────────────────────────────────────── */
+
+.today-loading {
+  padding: 64px 20px;
+  color: var(--text-secondary);
+  font-size: 14px;
+  text-align: center;
+}
+
+.today-spinner {
+  display: block;
+  width: 36px;
+  height: 36px;
+  margin: 0 auto 14px;
+  border: 3px solid var(--border);
+  border-top-color: var(--accent-blue);
+  border-radius: 50%;
+  animation: today-spin 0.8s linear infinite;
+}
+
+@keyframes today-spin {
+  to { transform: rotate(360deg); }
+}
+
+/* ── 今日进度 ─────────────────────────────────────────────────────── */
+
+.today-progress-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
+
+.today-progress-head .today-eyebrow {
+  margin-right: auto;
+}
+
+.today-stale {
+  margin-top: 6px;
+  color: var(--accent-gold-strong);
+  font-size: 13px;
+}
+
+.today-eyebrow {
+  color: var(--text-secondary);
+  font-family: var(--font-body);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.4px;
+}
+
+.today-streak {
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--accent-gold-soft);
+  color: var(--accent-gold-strong);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.today-progress-value {
+  margin: 6px 0 12px;
+  color: var(--text-secondary);
+  font-size: 16px;
+}
+
+.today-progress-value strong {
+  /* 衬线字体默认是旧式数字，1 看起来像 I；大号数字改用齐线数字 */
+  font-variant-numeric: lining-nums tabular-nums;
+  margin-right: 2px;
+  color: var(--bg-sidebar);
+  font-family: var(--font-display);
+  font-size: 44px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.today-progress-note {
+  margin-top: 10px;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.today-progress-note:empty {
+  display: none;
+}
+
+.today-meter {
+  height: 8px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--border-light);
+}
+
+.today-meter-fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--accent-blue), var(--accent-gold));
+  transition: width 0.4s var(--ease-out);
+}
+
+/* ── 主操作 ───────────────────────────────────────────────────────── */
+
+.today-action {
+  border-color: rgba(37, 99, 235, 0.16);
+}
+
+.today-action-done,
+.today-empty {
+  border-color: var(--border-light);
+}
+
+.today-action-title {
+  font-size: 24px;
+  font-weight: 700;
+}
+
+.today-action-summary {
+  margin-top: 4px;
+  color: var(--text-primary);
+  font-size: 15px;
+  font-weight: 500;
+}
+
+.today-action-desc {
+  margin-top: 6px;
+  color: var(--text-secondary);
+  font-size: 14px;
+  line-height: 1.65;
+}
+
+.today-action .today-meter {
+  margin-top: 14px;
+}
+
+.today-error-text {
+  color: var(--accent-danger-strong);
+}
+
+.today-count {
+  display: inline-flex;
+  gap: 4px;
+  margin-top: 16px;
+  padding: 4px;
+  border-radius: var(--radius-md);
+  background: var(--bg-primary);
+}
+
+.today-count-option {
+  min-width: 64px;
+  min-height: 44px;
+  padding: 0 14px;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 14px;
+  font-weight: 500;
+  transition: background 0.2s var(--ease-out), color 0.2s var(--ease-out);
+}
+
+.today-count-option:hover {
+  color: var(--text-primary);
+}
+
+.today-count-option.active {
+  background: var(--bg-card);
+  color: var(--accent-blue-strong);
+  font-weight: 600;
+  box-shadow: var(--shadow-sm);
+}
+
+.today-primary {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  max-width: 360px;
+  min-height: 52px;
+  margin-top: 16px;
+  padding: 0 24px;
+  border-radius: var(--radius-md);
+  background: var(--accent-blue);
+  color: white;
+  font-size: 16px;
+  font-weight: 600;
+  box-shadow: 0 2px 8px rgba(37, 99, 235, 0.25);
+  transition: background 0.2s var(--ease-out), box-shadow 0.2s var(--ease-out);
+}
+
+.today-primary:hover {
+  background: var(--accent-blue-strong);
+  box-shadow: 0 4px 16px rgba(37, 99, 235, 0.3);
+}
+
+.today-primary:disabled {
+  background: var(--text-tertiary);
+  box-shadow: none;
+  cursor: not-allowed;
+}
+
+.today-action-meta {
+  margin-top: 10px;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+/* ── 材料列表 ─────────────────────────────────────────────────────── */
+
+.today-decks {
+  margin-top: 28px;
+}
+
+.today-section-title {
+  margin-bottom: 12px;
+  font-size: 20px;
+}
+
+.today-deck-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  list-style: none;
+}
+
+.today-deck {
+  padding: 16px 18px;
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-md);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-sm);
+}
+
+.today-deck-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.today-deck-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-family: var(--font-body);
+  font-size: 15px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.today-deck-status {
+  flex-shrink: 0;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--border-light);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.today-deck-status.status-building {
+  background: var(--accent-blue-soft);
+  color: var(--accent-blue-strong);
+}
+
+.today-deck-status.status-ready {
+  background: var(--accent-success-soft);
+  color: var(--accent-success-strong);
+}
+
+.today-deck-status.status-failed {
+  background: var(--accent-danger-soft);
+  color: var(--accent-danger-strong);
+}
+
+.today-deck-counts {
+  margin-top: 4px;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.today-deck-build {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+  color: var(--accent-blue-strong);
+  font-size: 13px;
+}
+
+.today-deck-skipped {
+  margin-top: 4px;
+  color: var(--accent-gold-strong);
+  font-size: 13px;
+}
+
+.today-deck-error {
+  margin-top: 6px;
+  color: var(--accent-danger-strong);
+  font-size: 13px;
+}
+
+.today-deck-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.today-deck-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 96px;
+  min-height: 44px;
+  padding: 0 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-card);
+  color: var(--text-primary);
+  font-size: 14px;
+  font-weight: 600;
+  transition: border-color 0.2s var(--ease-out), background 0.2s var(--ease-out);
+}
+
+.today-deck-button:hover:not(:disabled) {
+  border-color: var(--accent-blue);
+  background: var(--accent-blue-soft);
+}
+
+.today-deck-button.primary {
+  border-color: transparent;
+  background: var(--accent-blue-soft);
+  color: var(--accent-blue-strong);
+}
+
+.today-deck-button.primary:hover {
+  border-color: var(--accent-blue);
+}
+
+.today-error-close {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  margin: -10px -10px -10px auto;
+}
+
+.today-deck-button:disabled {
+  color: var(--text-tertiary);
+  cursor: not-allowed;
+}
+
+@media (max-width: 768px) {
+  .today-card {
+    padding: 18px;
+  }
+
+  .today-progress-value strong {
+    font-size: 40px;
+  }
+
+  .today-count {
+    display: flex;
+  }
+
+  .today-count-option {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .today-primary {
+    max-width: none;
+  }
+
+  .today-deck {
+    padding: 14px 16px;
+  }
+}

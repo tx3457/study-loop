@@ -25,6 +25,7 @@ StudyLoop 是一个基于个人学习材料的 AI 自适应学习系统：从文
 
 ## 核心亮点
 
+- **手机上的碎片练习**：每份材料按顺序预先生成题卡，今日页打开就能做 3–10 题，取题和判对错都不调用模型；每张题卡按 SM-2 单独排期，答错的明天再来。有两种用法：不依赖任何服务器的安卓 app（导入材料、出题、排期都在手机里完成，手机直接调用模型接口，数据存在本机），或者用手机浏览器连接自己部署的完整版（可添加到主屏幕，作答在断网时先存本地、联网后幂等重发）。见[手机使用说明](docs/MOBILE.md)。
 - **可选领域知识库**：LightRAG 将多份材料组织为同一知识图谱，支持知识库隔离、图谱纠错、跨文档引用，以及可选联网搜索和主动收录网页。独立服务部署，默认关闭；见[启用与验证说明](docs/LIGHTRAG.md)。
 - **文档驱动学习**：解析 PDF、DOCX、Markdown、文本和图片，Chroma 与 BM25 混合检索并用 RRF 融合。引用校验基于每轮独立的证据登记表：模型引用本轮未检索到的片段会被判定无效，开启 grounding 后没有有效引用则安全弃答。PDF 片段的引用会标出所在的物理页码；文本型 PDF 入库前会去掉带页码的页眉页脚和点线目录条目。此前已上传的 PDF 需删除后重新上传才有页码和清理效果。
 - **有界工具 Agent**：模型只能从注册表白名单选择业务工具，越界调用被拦截并回灌错误 observation；工具参数由服务端权威绑定，模型无法伪造上游工具的产出；并行工具批次拒绝「副作用写入 + 结束」的混合调用。执行上限 8 轮，超限强制收尾并标记 `max_rounds_truncated`。
@@ -75,6 +76,7 @@ docker compose up --build -d --wait
 | Layer | Technologies |
 | --- | --- |
 | Web | React 19, React Router, Vite |
+| Android app | Capacitor 8, IndexedDB, pdf.js |
 | API | FastAPI, Pydantic, Uvicorn |
 | Agent and workflows | LangGraph, LangChain |
 | Retrieval | Chroma, BM25, optional query rewriting / HyDE / reranking |
@@ -83,7 +85,11 @@ docker compose up --build -d --wait
 
 ## 产品边界
 
-Web 产品主线包括文档管理、学习路径、答题练习、自主 Agent、自适应辅导和学习报告。
+Web 产品主线包括今日页与碎片练习、文档管理、学习路径、答题练习、自主 Agent、自适应辅导和学习报告。
+
+碎片练习有自己的题卡排期和今日统计，并把错题写进错题本，但不写掌握度、薄弱点和会话历史；这些仍然只来自答题练习和自适应辅导。题卡的答案和解析随题卡下发到浏览器，用于自测而不是考核。
+
+安卓 app 只包含碎片练习这条线，和服务端不共享数据：材料、题卡、进度和模型的 API Key 都只在那台手机上，备份靠 app 里的导出和导入。它的出题、选题和排期规则是服务端同一套规则的 JavaScript 移植（`frontend/src/standalone/engine/`），各有自己的测试。
 
 另有若干默认注册、在认证门内但没有 Web 界面的端点，可以直接调用；它们的执行风格与停止条件见[架构与执行边界](docs/ARCHITECTURE.md)。
 
@@ -94,6 +100,7 @@ Web 产品主线包括文档管理、学习路径、答题练习、自主 Agent�
 - [架构与执行边界](docs/ARCHITECTURE.md)
 - [配置、Provider 与运行说明](docs/CONFIGURATION.md)
 - [本地开发与验证](docs/DEVELOPMENT.md)
+- [在手机上使用](docs/MOBILE.md)
 - [A/B 评测与 LLM-as-Judge](docs/EVALUATION.md)
 - [安全与数据处理](SECURITY.md)
 - [产品与界面设计](DESIGN.md)

@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">StudyLoop</string>
+    <string name="title_activity_main">StudyLoop</string>
+    <string name="package_name">com.studyloop.app</string>
+    <string name="custom_url_scheme">com.studyloop.app</string>
+</resources>

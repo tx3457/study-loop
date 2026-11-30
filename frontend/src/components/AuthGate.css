@@ -1,0 +1,170 @@
+/* ── 访问令牌入口 ──────────────────────────────────────────────────── */
+
+.auth-gate {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 100vh;
+  min-height: 100dvh;
+  padding:
+    max(24px, env(safe-area-inset-top))
+    max(16px, env(safe-area-inset-right))
+    max(24px, env(safe-area-inset-bottom))
+    max(16px, env(safe-area-inset-left));
+  background: var(--bg-primary);
+}
+
+.auth-gate-card {
+  width: 100%;
+  max-width: 400px;
+  padding: 32px 28px 28px;
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-lg);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-md);
+  animation: fadeIn 0.3s var(--ease-out);
+}
+
+.auth-gate-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  height: 48px;
+  margin-bottom: 20px;
+  border-radius: var(--radius-md);
+  background: var(--bg-sidebar);
+  color: var(--accent-gold);
+}
+
+.auth-gate-title {
+  font-size: 28px;
+  font-weight: 700;
+  letter-spacing: -0.3px;
+}
+
+.auth-gate-desc {
+  margin-top: 8px;
+  color: var(--text-primary);
+  font-size: 15px;
+  line-height: 1.65;
+}
+
+.auth-gate-hint {
+  margin-top: 6px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.auth-gate-note {
+  margin-top: 16px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-gold-soft);
+  color: var(--text-primary);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.auth-gate-form {
+  display: flex;
+  flex-direction: column;
+  margin-top: 24px;
+}
+
+.auth-gate-label {
+  margin-bottom: 8px;
+  color: var(--text-primary);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.auth-gate-field {
+  position: relative;
+}
+
+.auth-gate-input {
+  width: 100%;
+  min-height: 48px;
+  padding: 10px 72px 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-card);
+  color: var(--text-primary);
+  font-family: var(--font-body);
+  /* 不小于 16px，iOS 聚焦时才不会自动放大页面 */
+  font-size: 16px;
+  transition: border-color 0.2s var(--ease-out);
+}
+
+.auth-gate-input:focus {
+  border-color: var(--accent-blue);
+}
+
+.auth-gate-input[aria-invalid='true'] {
+  border-color: var(--accent-danger);
+}
+
+.auth-gate-toggle {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  bottom: 2px;
+  min-width: 60px;
+  padding: 0 12px;
+  border-radius: calc(var(--radius-sm) - 2px);
+  background: transparent;
+  color: var(--accent-blue);
+  font-size: 14px;
+  font-weight: 600;
+  transition: background 0.2s var(--ease-out);
+}
+
+.auth-gate-toggle:hover {
+  background: var(--accent-blue-soft);
+}
+
+.auth-gate-error {
+  margin-top: 8px;
+  color: var(--accent-danger);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.auth-gate-error:empty {
+  margin-top: 0;
+}
+
+.auth-gate-submit {
+  min-height: 48px;
+  margin-top: 20px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-blue);
+  color: white;
+  font-size: 16px;
+  font-weight: 600;
+  transition: background 0.2s var(--ease-out);
+}
+
+.auth-gate-submit:hover {
+  background: var(--accent-blue-strong);
+}
+
+/* 验证中只换文字和光标，保持文字对比度 */
+.auth-gate-submit[aria-disabled='true'] {
+  background: var(--accent-blue);
+  cursor: progress;
+}
+
+@media (max-width: 420px) {
+  .auth-gate-card {
+    padding: 28px 20px 24px;
+  }
+
+  .auth-gate-title {
+    font-size: 26px;
+  }
+}

@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { NavLink, Outlet } from 'react-router-dom'
+import { NavLink, Outlet, useLocation } from 'react-router-dom'
 import { getKnowledgeCapabilities } from '../api/client'
+import { flushPracticeOutbox } from '../state/practiceOutbox'
 import './Layout.css'
 
 const NAV_ITEMS = [
+  { to: '/today', icon: 'today', label: '今日' },
   { to: '/documents', icon: 'document', label: '文档管理' },
   { to: '/knowledge-bases', icon: 'knowledge', label: '知识库', optional: true },
   { to: '/learning-path', icon: 'path', label: '学习路径' },
@@ -13,7 +15,20 @@ const NAV_ITEMS = [
   { to: '/dashboard', icon: 'report', label: '学习报告' },
 ]
 
+// 手机底部标签栏：最常用的四项直达，其余功能收在"更多"打开的抽屉里。
+const TAB_ITEMS = [
+  { to: '/today', icon: 'today', label: '今日' },
+  { to: '/documents', icon: 'document', label: '材料' },
+  { to: '/quiz', icon: 'quiz', label: '答题' },
+  { to: '/dashboard', icon: 'report', label: '报告' },
+]
+
+// 练习页在手机上是沉浸模式：不显示顶部品牌栏和底部标签栏。
+const IMMERSIVE_PATHS = new Set(['/practice'])
+
 const ICONS = {
+  today: <><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M8 3v4M16 3v4M3 10h18"/><path d="m9 15 2 2 4-4"/></>,
+  more: <><circle cx="5" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/></>,
   document: <><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8M8 17h8"/></>,
   knowledge: <><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H11v17H6.5A2.5 2.5 0 0 0 4 22z"/><path d="M20 5.5A2.5 2.5 0 0 0 17.5 3H13v17h4.5A2.5 2.5 0 0 1 20 22z"/></>,
   path: <><circle cx="6" cy="18" r="2"/><circle cx="18" cy="6" r="2"/><path d="M8 18h3a3 3 0 0 0 3-3V9a3 3 0 0 1 3-3"/></>,
@@ -51,6 +66,7 @@ function BrandMark({ size = 28 }) {
 }
 
 export default function Layout() {
+  const { pathname } = useLocation()
   const [mobileOpen, setMobileOpen] = useState(false)
   const [isMobile, setIsMobile] = useState(() =>
     typeof window !== 'undefined' && window.matchMedia('(max-width: 768px)').matches
@@ -73,6 +89,14 @@ export default function Layout() {
       ))
       .catch(() => {})
     return () => controller.abort()
+  }, [])
+
+  // 应用启动和网络恢复时，把离线期间没送出去的练习作答补发出去。
+  useEffect(() => {
+    flushPracticeOutbox()
+    const handleOnline = () => { flushPracticeOutbox() }
+    window.addEventListener('online', handleOnline)
+    return () => window.removeEventListener('online', handleOnline)
   }, [])
 
   useEffect(() => {
@@ -127,33 +151,25 @@ export default function Layout() {
   }, [closeMobileNavigation, isMobile, mobileOpen])
 
   const navigationHidden = isMobile && !mobileOpen
+  const immersive = IMMERSIVE_PATHS.has(pathname)
+  const backgroundHidden = isMobile && mobileOpen
+  const matchesPath = item => pathname === item.to || pathname.startsWith(`${item.to}/`)
+  // 当前页不在四个标签里时由"更多"代表它，读屏也要能听到现在在哪一页。
+  const morePage = TAB_ITEMS.some(matchesPath) ? null : NAV_ITEMS.find(matchesPath)
 
   return (
-    <div className="layout">
+    <div className={`layout${immersive ? ' layout-immersive' : ''}`}>
       <a className="skip-link" href="#main-content">跳到主要内容</a>
 
       <header
         className="mobile-header"
-        aria-hidden={isMobile && mobileOpen ? true : undefined}
-        inert={isMobile && mobileOpen}
+        aria-hidden={backgroundHidden ? true : undefined}
+        inert={backgroundHidden}
       >
-        <NavLink className="mobile-brand" to="/documents" aria-label="StudyLoop 首页" onClick={() => setMobileOpen(false)}>
-          <span className="mobile-brand-mark"><BrandMark size={22} /></span>
+        <NavLink className="mobile-brand" to="/today" aria-label="StudyLoop 首页" onClick={() => setMobileOpen(false)}>
+          <span className="mobile-brand-mark"><BrandMark size={18} /></span>
           <span>StudyLoop</span>
         </NavLink>
-        <button
-          ref={menuButtonRef}
-          type="button"
-          className="menu-toggle"
-          aria-label="打开导航"
-          aria-expanded={mobileOpen}
-          aria-controls="primary-navigation"
-          onClick={() => setMobileOpen(true)}
-        >
-          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
-            <path d="M4 7h16M4 12h16M4 17h16" />
-          </svg>
-        </button>
       </header>
 
       <button
@@ -219,11 +235,42 @@ export default function Layout() {
       <main
         id="main-content"
         className="main-content"
-        aria-hidden={isMobile && mobileOpen ? true : undefined}
-        inert={isMobile && mobileOpen}
+        aria-hidden={backgroundHidden ? true : undefined}
+        inert={backgroundHidden}
       >
         <Outlet />
       </main>
+
+      <nav
+        className="tab-bar"
+        aria-label="底部导航"
+        aria-hidden={backgroundHidden ? true : undefined}
+        inert={backgroundHidden}
+      >
+        {TAB_ITEMS.map(item => (
+          <NavLink
+            key={item.to}
+            to={item.to}
+            className={({ isActive }) => `tab-item ${isActive ? 'active' : ''}`}
+          >
+            <LineIcon name={item.icon} size={22} />
+            <span className="tab-label">{item.label}</span>
+          </NavLink>
+        ))}
+        <button
+          ref={menuButtonRef}
+          type="button"
+          className={`tab-item ${morePage ? 'active' : ''}`}
+          aria-label={morePage ? `更多，当前页面：${morePage.label}` : undefined}
+          aria-expanded={mobileOpen}
+          aria-controls="primary-navigation"
+          aria-haspopup="dialog"
+          onClick={() => setMobileOpen(true)}
+        >
+          <LineIcon name="more" size={22} />
+          <span className="tab-label">更多</span>
+        </button>
+      </nav>
     </div>
   )
 }

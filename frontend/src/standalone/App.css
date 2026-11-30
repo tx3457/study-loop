@@ -1,0 +1,428 @@
+/* ═══════════════════════════════════════════════════════════════════
+   独立版本：外壳（品牌栏、底部标签栏）与三个页面共用的卡片、按钮、提示、对话框
+   颜色、圆角、阴影都来自 index.css 的变量。
+   ═══════════════════════════════════════════════════════════════════ */
+
+.sa-app {
+  /* 顶部品牌栏与底部标签栏的高度，不含刘海和底部手势条的安全区 */
+  --sa-header-height: 48px;
+  --sa-tab-bar-height: 60px;
+
+  flex: 1;
+  min-width: 0;
+  min-height: 100vh;
+}
+
+.sa-skip-link {
+  position: fixed;
+  top: 12px;
+  left: 12px;
+  z-index: 1000;
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-card);
+  color: var(--text-primary);
+  transform: translateY(-160%);
+  transition: transform 0.2s var(--ease-out);
+}
+
+.sa-skip-link:focus {
+  box-shadow: var(--shadow-lg);
+  transform: translateY(0);
+}
+
+/* ── 品牌栏 ───────────────────────────────────────────────────────── */
+
+.sa-header {
+  position: fixed;
+  inset: 0 0 auto;
+  z-index: 120;
+  display: flex;
+  align-items: center;
+  height: calc(var(--sa-header-height) + env(safe-area-inset-top));
+  padding: env(safe-area-inset-top) max(16px, env(safe-area-inset-right)) 0 max(16px, env(safe-area-inset-left));
+  border-bottom: 1px solid var(--border);
+  background: rgba(245, 240, 232, 0.94);
+  backdrop-filter: blur(14px);
+}
+
+.sa-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-primary);
+  font-family: var(--font-display);
+  font-size: 19px;
+  font-weight: 700;
+}
+
+.sa-brand-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  color: var(--bg-sidebar);
+  background: linear-gradient(135deg, var(--accent-gold) 0%, #b8943f 100%);
+  box-shadow: 0 2px 8px rgba(201, 168, 83, 0.3);
+}
+
+/* ── 内容区 ───────────────────────────────────────────────────────── */
+
+.sa-main {
+  max-width: 760px;
+  margin: 0 auto;
+  padding:
+    calc(var(--sa-header-height) + env(safe-area-inset-top) + 24px)
+    max(20px, env(safe-area-inset-right))
+    calc(var(--sa-tab-bar-height) + env(safe-area-inset-bottom) + 32px)
+    max(20px, env(safe-area-inset-left));
+  animation: fadeIn 0.4s var(--ease-out);
+}
+
+.sa-app-immersive .sa-main {
+  padding-top: calc(env(safe-area-inset-top) + 8px);
+  padding-bottom: 0;
+}
+
+.sa-key-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin-bottom: 20px;
+  padding: 10px 12px 10px 16px;
+  border: 1px solid rgba(201, 168, 83, 0.35);
+  border-radius: var(--radius-md);
+  background: var(--accent-gold-soft);
+  color: var(--accent-gold-strong);
+  font-size: 14px;
+}
+
+.sa-key-notice-link {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 14px;
+  border: 1px solid rgba(122, 92, 8, 0.25);
+  border-radius: var(--radius-sm);
+  background: var(--bg-card);
+  color: var(--accent-gold-strong);
+  font-weight: 600;
+}
+
+/* ── 底部标签栏 ───────────────────────────────────────────────────── */
+
+.sa-tabs {
+  position: fixed;
+  inset: auto 0 0;
+  z-index: 120;
+  display: grid;
+  /* 手机上四等分；平板和桌面上每项不超过 120px，居中排列 */
+  grid-template-columns: repeat(4, minmax(0, 120px));
+  justify-content: center;
+  min-height: calc(var(--sa-tab-bar-height) + env(safe-area-inset-bottom));
+  padding: 0 max(4px, env(safe-area-inset-right)) env(safe-area-inset-bottom) max(4px, env(safe-area-inset-left));
+  border-top: 1px solid var(--border);
+  background: rgba(245, 240, 232, 0.96);
+  backdrop-filter: blur(14px);
+}
+
+.sa-tab {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  min-width: 0;
+  min-height: var(--sa-tab-bar-height);
+  padding: 6px 2px;
+  color: var(--text-secondary-strong);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.2;
+}
+
+.sa-tab.active {
+  color: var(--accent-blue-strong);
+  font-weight: 600;
+}
+
+.sa-tab.active::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 50%;
+  width: 22px;
+  height: 3px;
+  border-radius: 0 0 3px 3px;
+  background: var(--accent-gold);
+  transform: translateX(-50%);
+}
+
+.sa-tab-label {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── 共用：卡片、提示、按钮、表单 ─────────────────────────────────── */
+
+.sa-card {
+  margin-bottom: 16px;
+  padding: 20px;
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-lg);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-sm);
+}
+
+.sa-card-title {
+  font-size: 22px;
+  font-weight: 700;
+}
+
+.sa-card-desc {
+  margin-top: 6px;
+  color: var(--text-secondary);
+  font-size: 14px;
+  line-height: 1.65;
+}
+
+.sa-message {
+  margin-top: 12px;
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  font-size: 14px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.sa-message-success {
+  border: 1px solid rgba(5, 150, 105, 0.2);
+  background: var(--accent-success-soft);
+  color: var(--accent-success-strong);
+}
+
+.sa-message-error {
+  border: 1px solid rgba(220, 38, 38, 0.16);
+  background: var(--accent-danger-soft);
+  color: var(--accent-danger-strong);
+}
+
+.sa-message-info {
+  border: 1px solid rgba(37, 99, 235, 0.16);
+  background: var(--accent-blue-soft);
+  color: var(--accent-blue-strong);
+}
+
+.sa-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.sa-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 88px;
+  min-height: 44px;
+  padding: 0 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-card);
+  color: var(--text-primary);
+  font-size: 14px;
+  font-weight: 600;
+  transition: border-color 0.2s var(--ease-out), background 0.2s var(--ease-out);
+}
+
+.sa-button:hover:not(:disabled) {
+  border-color: var(--accent-blue);
+  background: var(--accent-blue-soft);
+}
+
+.sa-button-primary {
+  border-color: transparent;
+  background: var(--accent-blue);
+  color: white;
+}
+
+.sa-button-primary:hover:not(:disabled) {
+  border-color: transparent;
+  background: var(--accent-blue-strong);
+}
+
+.sa-button-soft {
+  border-color: transparent;
+  background: var(--accent-blue-soft);
+  color: var(--accent-blue-strong);
+}
+
+.sa-button-danger {
+  border-color: transparent;
+  background: var(--accent-danger);
+  color: white;
+}
+
+.sa-button-danger:hover:not(:disabled) {
+  border-color: transparent;
+  background: var(--accent-danger-strong);
+}
+
+.sa-button-quiet-danger {
+  color: var(--accent-danger-strong);
+}
+
+.sa-button-quiet-danger:hover:not(:disabled) {
+  border-color: rgba(220, 38, 38, 0.4);
+  background: var(--accent-danger-soft);
+}
+
+.sa-button:disabled {
+  border-color: var(--border-light);
+  background: var(--border-light);
+  color: var(--text-tertiary);
+  cursor: not-allowed;
+}
+
+.sa-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 16px;
+  color: var(--text-primary);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.sa-hint {
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.6;
+}
+
+.sa-input {
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-card);
+  color: var(--text-primary);
+  font-family: var(--font-body);
+  font-size: 15px;
+  font-weight: 400;
+}
+
+.sa-input:focus {
+  border-color: var(--accent-blue);
+  outline: none;
+  box-shadow: var(--shadow-glow);
+}
+
+.sa-spinner {
+  display: block;
+  width: 32px;
+  height: 32px;
+  margin: 0 auto 12px;
+  border: 3px solid var(--border);
+  border-top-color: var(--accent-blue);
+  border-radius: 50%;
+  animation: sa-spin 0.8s linear infinite;
+}
+
+@keyframes sa-spin {
+  to { transform: rotate(360deg); }
+}
+
+.sa-loading {
+  padding: 48px 20px;
+  color: var(--text-secondary);
+  font-size: 14px;
+  text-align: center;
+}
+
+.sa-empty {
+  padding: 28px 20px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-lg);
+  text-align: center;
+}
+
+.sa-empty-title {
+  font-size: 20px;
+}
+
+.sa-empty-desc {
+  max-width: 420px;
+  margin: 6px auto 0;
+  color: var(--text-secondary);
+  font-size: 14px;
+  line-height: 1.65;
+}
+
+/* ── 确认对话框 ───────────────────────────────────────────────────── */
+
+.sa-dialog {
+  width: min(420px, calc(100vw - 32px));
+  margin: auto;
+  padding: 22px 20px 18px;
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-lg);
+  background: var(--bg-card);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-lg);
+}
+
+.sa-dialog::backdrop {
+  background: rgba(15, 23, 42, 0.5);
+}
+
+.sa-dialog-title {
+  font-size: 22px;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.sa-dialog-body {
+  margin-top: 8px;
+  color: var(--text-secondary-strong);
+  font-size: 14px;
+  line-height: 1.65;
+}
+
+.sa-dialog-body p + p {
+  margin-top: 6px;
+}
+
+.sa-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 20px;
+}
+
+@media (max-width: 420px) {
+  .sa-main {
+    padding-right: max(16px, env(safe-area-inset-right));
+    padding-left: max(16px, env(safe-area-inset-left));
+  }
+
+  .sa-card {
+    padding: 18px 16px;
+  }
+
+  .sa-dialog-actions .sa-button {
+    flex: 1;
+  }
+}

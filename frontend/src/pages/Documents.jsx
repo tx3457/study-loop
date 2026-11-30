@@ -5,6 +5,7 @@ import {
   deleteDocument,
   getSampleDocument,
   getProviderHealth,
+  buildPracticeDeck,
 } from '../api/client'
 import { describeProviderProblems } from '../state/providerHealth'
 import './Documents.css'
@@ -15,6 +16,12 @@ import './Documents.css'
 
 function withRequestNumber(message, error) {
   return error?.requestId ? `${message}（请求编号：${error.requestId}）` : message
+}
+
+// 上传成功后顺手让后台开始出题，打开"今日"时题卡多半已经备好。
+// 不等待、不报错：备题失败不影响上传结果，"今日"页里还能手动生成。
+function preparePracticeDeck(documentId) {
+  buildPracticeDeck(documentId).catch(() => {})
 }
 
 export default function Documents() {
@@ -153,6 +160,7 @@ export default function Documents() {
         status: 'done',
         chunks: result.chunks,
       })
+      preparePracticeDeck(result?.document_id || file.name)
       setStatusMessage(
         authoritative
           ? `材料 ${file.name} 已上传并建立索引`
@@ -169,6 +177,7 @@ export default function Documents() {
         && authoritative?.includes(file.name)
       ) {
         setUploadProgress({ filename: file.name, status: 'done', synced: true })
+        preparePracticeDeck(file.name)
         setStatusMessage(`材料 ${file.name} 的上传结果已从文档列表同步`)
       } else {
         setUploadProgress({ filename: file.name, status: 'error' })

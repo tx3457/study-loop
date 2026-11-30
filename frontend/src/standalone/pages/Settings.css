@@ -1,0 +1,44 @@
+/* ═══════════════════════════════════════════════════════════════════
+   设置 — 模型服务、每日目标、备份、关于
+   ═══════════════════════════════════════════════════════════════════ */
+
+.settings-page {
+  max-width: 720px;
+  animation: fadeIn 0.4s var(--ease-out);
+}
+
+.settings-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.settings-key-row,
+.settings-goal-row {
+  display: flex;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.settings-key-row .sa-input {
+  flex: 1;
+}
+
+.settings-key-toggle {
+  flex-shrink: 0;
+  min-width: 64px;
+}
+
+.settings-goal-row {
+  margin-top: 0;
+}
+
+.settings-goal-input {
+  max-width: 120px;
+}

@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='48' height='48' viewBox='0 0 48 48'%3E%3Crect width='48' height='48' rx='10.56' fill='%231B2838'/%3E%3Cg transform='translate(3.840 3.840) scale(1.6800)' fill='none' stroke='%23C9A853' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z'/%3E%3Cpath d='M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z'/%3E%3C/g%3E%3C/svg%3E" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#F5F0E8" />
+    <title>StudyLoop</title>
+    <script>
+      // 旧版 WebView 跑不了应用脚本，只会白屏：在应用脚本执行之前先检查内核版本，
+      // 太旧就不启动应用（main.jsx 看到下面的标记后直接返回），在页面上说明怎么办。
+      // 这段脚本必须是普通脚本、只用旧语法，才能在旧内核上运行。
+      (function () {
+        var match = /Chrome\/(\d+)/.exec(navigator.userAgent || '');
+        var version = match ? parseInt(match[1], 10) : 0;
+        if (!version || version >= 100) return;
+        window.__STUDYLOOP_UNSUPPORTED__ = true;
+        function explain() {
+          var root = document.getElementById('root') || document.body;
+          var box = document.createElement('div');
+          box.setAttribute('role', 'alert');
+          box.style.cssText = 'max-width:420px;margin:64px auto;padding:24px 20px;'
+            + 'font:16px/1.7 system-ui,sans-serif;color:#1A1A2E;background:#FFFFFF;'
+            + 'border:1px solid #E5DFD3;border-radius:16px';
+          box.textContent = '手机系统的 WebView 版本太旧（版本 ' + version
+            + '），请在应用商店更新「Android System WebView」或「Chrome」后再打开。';
+          document.body.style.background = '#F5F0E8';
+          root.appendChild(box);
+        }
+        if (document.readyState === 'loading') {
+          document.addEventListener('DOMContentLoaded', explain);
+        } else {
+          explain();
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/standalone/main.jsx"></script>
+  </body>
+</html>

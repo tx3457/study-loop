@@ -81,6 +81,20 @@ async function mockApi(page, handler) {
       ) {
         response = { body: { items: [], total: 0 } }
       }
+      // A successful upload asks the backend to start preparing practice cards
+      // without waiting on it; the neutral baseline accepts and starts building.
+      if (!response && request.method() === 'POST' && path === '/practice/decks/build') {
+        const documentId = request.postDataJSON()?.document_id
+        response = {
+          body: {
+            deck: {
+              document_id: documentId,
+              total: 0, new: 0, due: 0, mastered: 0,
+              build: { status: 'building', covered_chunks: 0, total_chunks: 1, error: null },
+            },
+          },
+        }
+      }
       // The Dashboard also reads model usage; "no calls yet" keeps its card hidden.
       if (!response && request.method() === 'GET' && path === '/usage') {
         response = {
@@ -352,7 +366,9 @@ test('mobile navigation traps focus and restores it on close', async ({ page }) 
   }))
   expect(viewport.scrollWidth).toBe(viewport.width)
 
-  const menuButton = page.getByRole('button', { name: '打开导航' })
+  // The hamburger is gone on phones: "更多" in the bottom tab bar opens the drawer.
+  const menuButton = page.getByRole('navigation', { name: '底部导航' }).getByRole('button', { name: '更多' })
+  await expect(menuButton).toHaveAttribute('aria-expanded', 'false')
   await menuButton.click()
 
   const drawer = page.getByRole('dialog', { name: '主要导航' })
@@ -361,6 +377,7 @@ test('mobile navigation traps focus and restores it on close', async ({ page }) 
   await expect(closeButton).toBeFocused()
   await expect(page.locator('.mobile-header')).toHaveJSProperty('inert', true)
   await expect(page.locator('main')).toHaveJSProperty('inert', true)
+  await expect(page.locator('.tab-bar')).toHaveJSProperty('inert', true)
 
   await page.keyboard.press('Shift+Tab')
   await expect(drawer.getByRole('link', { name: '学习报告' })).toBeFocused()

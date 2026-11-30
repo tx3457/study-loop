@@ -3,8 +3,8 @@
 ## Source of truth
 
 - Status: Active
-- Last refreshed: 2026-07-16
-- Primary product surfaces: 文档管理、学习路径、答题练习、Autonomous Agent、自适应辅导、学习报告
+- Last refreshed: 2026-11-30
+- Primary product surfaces: 今日、碎片练习、文档管理、学习路径、答题练习、Autonomous Agent、自适应辅导、学习报告
 - Evidence reviewed: `frontend/src/components/Layout.jsx`、`frontend/src/components/Layout.css`、`frontend/src/pages/*`、`frontend/src/index.css`、桌面与 390px Playwright 页面截图
 
 ## Brand
@@ -15,7 +15,7 @@
 
 ## Product goals
 
-- Goals: 让用户顺利完成“上传材料 → 制定路径或练习 → 查看反馈”的学习闭环
+- Goals: 让用户顺利完成“上传材料 → 制定路径或练习 → 查看反馈”的学习闭环；在手机上打开就能用几分钟做完一组题
 - Non-goals: 通用聊天产品、复杂 LMS 后台、生产级多租户管理
 - Success signals: 首次用户能找到下一步；错误可恢复；桌面和手机均可完成核心操作
 
@@ -23,12 +23,12 @@
 
 - Primary personas: 使用个人材料复习的学习者；审阅项目能力的技术评估者
 - User jobs: 管理材料、规划学习、生成练习、查看掌握情况、运行辅助 Agent
-- Key contexts of use: 桌面深度学习；手机查看状态和完成轻量操作
+- Key contexts of use: 桌面深度学习；手机用碎片时间做题卡练习、查看状态和完成轻量操作
 
 ## Information architecture
 
-- Primary navigation: 文档、学习路径、答题、自主 Agent、自适应辅导、报告
-- Core routes/screens: `/documents`、`/learning-path`、`/quiz`、`/autonomous`、`/adaptive`、`/dashboard`
+- Primary navigation: 今日、文档、学习路径、答题、自主 Agent、自适应辅导、报告
+- Core routes/screens: `/today`（默认落地页）、`/practice`、`/documents`、`/learning-path`、`/quiz`、`/autonomous`、`/adaptive`、`/dashboard`
 - Content hierarchy: 页面目标 → 当前操作 → 状态/错误 → 结果 → 次要技术信息
 
 ## Design principles
@@ -50,7 +50,7 @@
 ## Components
 
 - Existing components to reuse: `Layout`、页面 header、卡片、表单控件、错误提示
-- New/changed components: 响应式导航抽屉、移动端顶栏、统一导航图标
+- New/changed components: 响应式导航抽屉、移动端顶栏、手机底部标签栏、统一导航图标、访问令牌界面
 - Variants and states: 默认、hover、focus-visible、active、disabled、loading、error
 - Token/component ownership: 全局 token 与共享状态在 `index.css`；布局在 `Layout.css`；页面细节留在页面 CSS
 
@@ -65,8 +65,8 @@
 ## Responsive behavior
 
 - Supported breakpoints/devices: 390px 手机至桌面；主断点 768px
-- Layout adaptations: 桌面固定侧栏；手机使用顶栏和可关闭的导航抽屉
-- Touch/hover differences: 触控目标至少约 44px；核心信息不依赖 hover
+- Layout adaptations: 桌面固定侧栏；手机使用较矮的品牌顶栏和底部标签栏（今日、材料、答题、报告、更多），“更多”打开导航抽屉；碎片练习页在手机上是沉浸模式，不显示顶栏和标签栏
+- Touch/hover differences: 触控目标至少约 44px；核心信息不依赖 hover；练习页的主操作固定在底部拇指区，并为 `env(safe-area-inset-*)` 留白
 
 ## Interaction states
 
@@ -75,7 +75,7 @@
 - Error: 靠近相关操作显示，可关闭或重试
 - Success: 明确完成内容并刷新依赖数据
 - Disabled: 说明前置条件，不使用视觉上类似可点击的状态
-- Offline/slow network, if applicable: 长模型请求保持 busy 状态，失败后保留用户输入
+- Offline/slow network, if applicable: 长模型请求保持 busy 状态，失败后保留用户输入；碎片练习本地判对错，作答先入本地队列再上报；今日页先显示上次的数据再刷新；应用外壳由 Service Worker 缓存
 
 ## Content voice
 
@@ -87,7 +87,7 @@
 
 - Framework/styling system: React 19、React Router、纯 CSS
 - Design-token constraints: 复用 `index.css` 变量，不引入第二套 token
-- Performance constraints: 不增加图标库或 UI 框架；避免阻塞首屏的远程资源
+- Performance constraints: 不增加图标库或 UI 框架；避免阻塞首屏的远程资源（字体随应用打包，不从第三方域名加载）
 - Compatibility constraints: Chromium 与现代桌面/移动浏览器
 - Test/screenshot expectations: lint/build 通过；`npm run test:e2e` 覆盖桌面、390px 移动端和核心交互
 

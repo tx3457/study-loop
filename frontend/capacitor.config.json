@@ -1,0 +1,17 @@
+{
+  "appId": "com.studyloop.app",
+  "appName": "StudyLoop",
+  "webDir": "dist-standalone",
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "allowMixedContent": false
+  },
+  "plugins": {
+    "SystemBars": {
+      "style": "LIGHT",
+      "initialViewportFitValueHint": "cover"
+    }
+  }
+}
