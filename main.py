@@ -24,6 +24,7 @@ from routers.audit import router as audit_router
 from routers.usage import router as usage_router
 from routers.health import router as health_router
 from services.auth import auth_enabled, require_user_id, verify_configuration
+from services.chat_history import ChatHistoryConflictError
 from services.memory_persist import load_snapshot, persist_snapshot
 from services.idempotency import (
     IdempotencyConflictError,
@@ -303,6 +304,25 @@ async def side_effect_ambiguous_handler(
             "detail": "工具执行结果不确定，请勿自动重试；请刷新学习状态后重新开始",
             "code": "side_effect_ambiguous",
             "reason": "ambiguous",
+        },
+    )
+
+
+@app.exception_handler(ChatHistoryConflictError)
+async def chat_history_conflict_handler(
+    request: Request, exc: ChatHistoryConflictError
+):
+    details = {
+        "idempotency_conflict": "该 Idempotency-Key 已用于不同的对话请求，请生成新 key",
+        "request_in_progress": "相同对话请求正在处理中，请稍后重试",
+        "conversation_busy": "当前会话正在处理其他请求，请稍后重试",
+    }
+    return JSONResponse(
+        status_code=409,
+        content={
+            "detail": details.get(exc.code, "当前对话请求冲突，请稍后重试"),
+            "code": exc.code,
+            "reason": exc.reason,
         },
     )
 

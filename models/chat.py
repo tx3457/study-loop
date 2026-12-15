@@ -1,11 +1,26 @@
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 class ChatRequest(BaseModel):
-    message: str
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    message: str = Field(min_length=1, max_length=16000)
+
 
 class HistoryRequest(BaseModel):
-    conversation_id: str
-    message: str
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    conversation_id: str = Field(min_length=1, max_length=128)
+    message: str = Field(min_length=1, max_length=16000)
+
+    @field_validator("conversation_id", mode="before")
+    @classmethod
+    def reject_ascii_control_characters(cls, value):
+        if isinstance(value, str) and any(
+            ord(character) < 32 or ord(character) == 127
+            for character in value
+        ):
+            raise ValueError("conversation_id must not contain ASCII control characters")
+        return value
 
 
 class ToolChatRequest(BaseModel):

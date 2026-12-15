@@ -46,6 +46,7 @@ def _selected_local_state_paths() -> tuple[tuple[Path, ...], Path]:
     """Resolve the SQLite/snapshot paths selected by live service singletons."""
     from routers.autonomous import autonomous_sessions
     from services.adaptive_sessions import adaptive_sessions
+    from services.chat_history import chat_history_store
     from services.idempotency import request_idempotency
     from services.learning_path_store import learning_path_store
     from services.memory_persist import snapshot_path
@@ -57,6 +58,7 @@ def _selected_local_state_paths() -> tuple[tuple[Path, ...], Path]:
         quiz_sessions,
         adaptive_sessions,
         autonomous_sessions,
+        chat_history_store,
     )
     unique_paths = {
         Path(store._sqlite_path).resolve(strict=False) for store in stores

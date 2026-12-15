@@ -1,16 +1,27 @@
 import logging
 import uuid
-from collections import OrderedDict
 
 from fastapi import Depends, APIRouter, Header
 from fastapi.responses import StreamingResponse
 
 from models.chat import ChatRequest, HistoryRequest, ToolChatRequest, ToolChatResponse
 from services.auth import require_user_id
-from services.context_control import ModelOutputTruncatedError
+from services.chat_history import (
+    ChatSummaryCheckpoint,
+    chat_history_store,
+    chat_request_digest,
+)
+from services.context_control import (
+    ContextBudgetExceeded,
+    ModelOutputTruncatedError,
+    estimate_request_tokens,
+    prepare_model_context,
+)
 from services.llm import _client as _client, chat_stream, chat_history
 from services.provider_config import resolve_context_policy
-from services.compression import compress_chat_history, COMPRESS_THRESHOLD
+import services.compression as compression_service
+from services.compression import COMPRESS_THRESHOLD, COMPRESSION_RULE_VERSION, KEEP_RECENT
+from services.vectorstore import DEFAULT_DOCUMENT_OWNER
 from services.tools import (
     DOCUMENT_NAVIGATION_TOOLS_ACTIVE,
     DOCUMENT_OUTLINE_TOOL_ACTIVE,
@@ -30,25 +41,75 @@ from services.idempotency import (
 from services.request_context import current_request_id, safe_sse_error
 from services.tool_scope import RequestToolScope, build_business_tool_scope_guard
 
-# 进程内对话历史：只在单 worker 拓扑下成立，进程重启即丢失，不跨副本共享。
-# 用有界 LRU 限制会话数——没有上限的话，每个新出现的 conversation_id 都会
-# 永久占住一份历史。淘汰模式与 services/vectorstore.py 的 _bm25_cache 一致。
-MAX_TRACKED_CONVERSATIONS = 200
-
-conversations: "OrderedDict[str, list]" = OrderedDict()
-
-
-def _touch_history(conversation_id: str) -> list:
-    """取出该会话的历史并标记为最近使用，超出上限时淘汰最久未用的会话。"""
-    history = conversations.pop(conversation_id, [])
-    conversations[conversation_id] = history
-    while len(conversations) > MAX_TRACKED_CONVERSATIONS:
-        conversations.popitem(last=False)
-    return history
-
-
 router = APIRouter()
 logger = logging.getLogger(__name__)
+
+
+async def _load_all_committed_turns(subject: str, conversation_id: str) -> list:
+    turns: list = []
+    after_turn = 0
+    while True:
+        page = await chat_history_store.read_raw(
+            subject, conversation_id, after_turn=after_turn, limit=500
+        )
+        if not page.turns:
+            break
+        turns.extend(page.turns)
+        after_turn = page.turns[-1].turn_index
+        if len(turns) >= page.total_turns:
+            break
+    return turns
+
+
+async def _maintain_summary_checkpoint(
+    *,
+    subject: str,
+    conversation_id: str,
+    expected_raw_revision: int,
+    expected_checkpoint_revision: int,
+    prior_checkpoint: ChatSummaryCheckpoint | None,
+    keep_recent_turns: int,
+) -> bool:
+    """Run at most one bounded rolling summary and persist via CAS."""
+    all_turns = await _load_all_committed_turns(subject, conversation_id)
+    if len(all_turns) != expected_raw_revision or not all_turns:
+        return False
+    target_end = len(all_turns) - max(0, keep_recent_turns)
+    if target_end <= 0:
+        return False
+    prior_covered = (
+        prior_checkpoint.covered_through_turn
+        if prior_checkpoint is not None and not prior_checkpoint.is_legacy
+        else 0
+    )
+    if target_end <= prior_covered:
+        return False
+    prefix_candidates = all_turns[:target_end]
+    result, covered_to, prefix_digest = await compression_service.summarize_chat_prefix(
+        prefix_candidates,
+        prior_checkpoint=prior_checkpoint,
+    )
+    structured_policy = resolve_context_policy("structured")
+    checkpoint = ChatSummaryCheckpoint(
+        checkpoint_revision=expected_checkpoint_revision + 1,
+        raw_revision=expected_raw_revision,
+        covered_through_turn=covered_to,
+        raw_prefix_digest=prefix_digest,
+        summary=result.summary,
+        key_points=tuple(result.key_points),
+        rule_version=COMPRESSION_RULE_VERSION,
+        model_id=structured_policy.model,
+        is_legacy=False,
+    )
+    return await chat_history_store.put_summary_checkpoint(
+        subject=subject,
+        conversation_id=conversation_id,
+        expected_raw_revision=expected_raw_revision,
+        expected_checkpoint_revision=expected_checkpoint_revision,
+        covered_through_turn=covered_to,
+        raw_prefix_digest=prefix_digest,
+        checkpoint=checkpoint,
+    )
 
 
 @router.post("/chat/stream")
@@ -82,17 +143,123 @@ async def llm_service_stream(request:ChatRequest):
     return StreamingResponse(_safe_stream(), media_type="text/event-stream")
 
 @router.post("/chat/history")
-async def llm_service_history(request: HistoryRequest):
-    history = _touch_history(request.conversation_id)
-    history.append({"role": "user", "content": request.message})
-    response = await chat_history(history)
-    history.append({"role": "assistant", "content": response})
+async def llm_service_history(
+    request: HistoryRequest,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    subject: str = Depends(require_user_id),
+):
+    owner = subject if isinstance(subject, str) and subject else DEFAULT_DOCUMENT_OWNER
+    normalized_key = normalize_idempotency_key(idempotency_key)
+    request_key = normalized_key or f"nonce_{uuid.uuid4().hex}"
+    digest = chat_request_digest(owner, request.conversation_id, request.message)
 
-    # 超过阈值时自动压缩旧消息，保持 context 窗口可控
-    if len(history) > COMPRESS_THRESHOLD:
-        conversations[request.conversation_id] = await compress_chat_history(history)
+    decision = await chat_history_store.claim_turn(
+        owner, request.conversation_id, request_key, digest
+    )
+    if decision.replayed:
+        return decision.response or ""
 
-    return response
+    claim = decision.claim
+    if claim is None:
+        raise RuntimeError("chat history claim returned without ownership data")
+
+    committed = False
+    summary_calls_used = 0
+    try:
+        view = await chat_history_store.read_model_view(owner, request.conversation_id)
+        current_user_msg = {"role": "user", "content": request.message}
+        candidate_messages = list(view.messages) + [current_user_msg]
+        chat_policy = resolve_context_policy("chat")
+
+        if chat_policy.mode == "enforce":
+            hard_budget = chat_policy.input_hard_budget or 0
+            single_est = estimate_request_tokens([current_user_msg])
+            if single_est.total_tokens > hard_budget:
+                raise ContextBudgetExceeded(
+                    estimated_tokens=single_est.total_tokens,
+                    hard_budget=hard_budget,
+                    capability="chat",
+                )
+            full_est = estimate_request_tokens(candidate_messages)
+            if (
+                full_est.total_tokens > hard_budget
+                and view.raw_revision > 0
+                and view.covered_through_turn < view.raw_revision
+                and summary_calls_used == 0
+            ):
+                # Pre-model compression covers ONLY previously committed turns (never the uncommitted message).
+                summary_calls_used += 1
+                try:
+                    saved = await _maintain_summary_checkpoint(
+                        subject=owner,
+                        conversation_id=request.conversation_id,
+                        expected_raw_revision=view.raw_revision,
+                        expected_checkpoint_revision=view.checkpoint_revision,
+                        prior_checkpoint=view.checkpoint,
+                        keep_recent_turns=0,
+                    )
+                    if saved:
+                        view = await chat_history_store.read_model_view(
+                            owner, request.conversation_id
+                        )
+                        candidate_messages = list(view.messages) + [current_user_msg]
+                except Exception as exc:
+                    logger.warning(
+                        "[chat/history] pre-model summary failed; falling back to bounded projection error_type=%s",
+                        type(exc).__name__,
+                    )
+
+            prepared = prepare_model_context(
+                candidate_messages,
+                policy=chat_policy,
+                source_revision=f"{request.conversation_id}:r{view.raw_revision}",
+            )
+            if prepared.hard_budget_exceeded:
+                raise ContextBudgetExceeded(
+                    estimated_tokens=prepared.estimated_input_tokens,
+                    hard_budget=hard_budget,
+                    capability="chat",
+                )
+            candidate_messages = prepared.messages
+
+        response = await chat_history(candidate_messages, context_policy=chat_policy)
+        if response is None:
+            response = ""
+        new_raw_rev = await chat_history_store.complete_turn(
+            claim, request.message, response
+        )
+        committed = True
+
+        # Post-commit best-effort rolling summary maintenance: failures never roll back committed raw turns.
+        if summary_calls_used == 0:
+            uncovered_messages_count = (len(view.uncovered_turns) + 1) * 2
+            if uncovered_messages_count > COMPRESS_THRESHOLD:
+                keep_recent_turns = max(1, KEEP_RECENT // 2)
+                try:
+                    await _maintain_summary_checkpoint(
+                        subject=owner,
+                        conversation_id=request.conversation_id,
+                        expected_raw_revision=new_raw_rev,
+                        expected_checkpoint_revision=view.checkpoint_revision,
+                        prior_checkpoint=view.checkpoint,
+                        keep_recent_turns=keep_recent_turns,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "[chat/history] post-commit summary maintenance failed; raw turns preserved error_type=%s",
+                        type(exc).__name__,
+                    )
+        return response
+    except BaseException:
+        if not committed:
+            try:
+                await chat_history_store.fail_turn(claim)
+            except Exception as cleanup_exc:
+                logger.warning(
+                    "[chat/history] failed to release turn claim: error_type=%s",
+                    type(cleanup_exc).__name__,
+                )
+        raise
 
 
 # ═══════════════════════════════════════════════════════════════════════════

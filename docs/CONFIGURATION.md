@@ -330,6 +330,27 @@ The HTTP boundary returns stable provider errors:
 | Context policy unconfigured in `enforce` mode | `context_policy_unconfigured` | 503 |
 | Provider context overflow after shrink retry | `provider_context_overflow` | 503 |
 | Model output reached token limit | `model_output_truncated` | 503 |
+| Plain-chat Idempotency-Key payload mismatch | `idempotency_conflict` | 409 |
+| Plain-chat duplicate in-flight key | `request_in_progress` | 409 |
+| Plain-chat concurrent request on same conversation | `conversation_busy` | 409 |
+
+## Durable plain-chat history (`/chat/history`)
+
+`/chat/history` stores committed raw turns, request receipts, and rebuildable rolling
+summary checkpoints separately from learner profiles and agent pause snapshots:
+
+- Local SQLite path: `CHAT_HISTORY_DB_PATH` (default `./.chat_history.sqlite3`); uses
+  PostgreSQL automatically when `DATABASE_URL` is configured.
+- Request validation limits: `ChatRequest.message` and `HistoryRequest.message` accept
+  1–16000 characters; `HistoryRequest.conversation_id` accepts 1–128 characters without
+  ASCII control characters. Character limits are input hygiene only, not token guarantees.
+- Optional `Idempotency-Key` header follows the shared 8–128 character contract (invalid
+  keys return `400/invalid_idempotency_key`). Completed replays return the exact stored
+  string response.
+- Rolling summaries use the `structured` route budget (capped at 1024 output tokens,
+  summary ≤ 800 chars, ≤ 5 key points each ≤ 160 chars), are presented as labeled `user`
+  background messages (never `system`), and are saved via independent CAS without ever
+  rolling back committed raw turns.
 
 ## Context budget control
 
