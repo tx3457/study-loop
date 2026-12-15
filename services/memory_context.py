@@ -89,28 +89,51 @@ def _welcome_msg(session_count: int, last: dict, mastery, trend: str | None,
 
 async def build_returning_context(user_id: str, document_id: str) -> dict:
     """聚合跨会话上下文。新用户、暂停个性化或控制不可读时返回 {"is_returning": False}。"""
+    from services.memory_summaries import (
+        get_or_rebuild_doc_summary,
+        get_or_rebuild_global_summary,
+    )
+
     controls, controls_unavailable = await get_memory_controls_fail_closed(user_id)
     if controls_unavailable or is_document_personalization_paused(controls, document_id):
         return {"is_returning": False}
+
+    # Coalesce per-request reads using bounded rebuildable summaries (0 full scans on hit)
+    doc_summary = None
+    global_summary = None
     try:
-        briefs = await get_session_briefs(user_id, document_id=document_id)
+        doc_summary = await get_or_rebuild_doc_summary(user_id, document_id)
+        global_summary = await get_or_rebuild_global_summary(user_id)
     except Exception as e:
         logger.warning(
-            "[memory_context] get_session_briefs failed: error_type=%s",
+            "[memory_context] summary read failed; falling back to raw session reads error_type=%s",
             type(e).__name__,
         )
-        briefs = []
-    try:
-        session_count = await get_user_session_count(user_id)
-    except Exception:
-        session_count = len(briefs)
-    try:
-        document_session_count = await get_user_session_count(
-            user_id,
-            document_id=document_id,
-        )
-    except Exception:
-        document_session_count = len(briefs)
+
+    if doc_summary is not None and global_summary is not None:
+        briefs = list(doc_summary.get("recent_window") or [])
+        document_session_count = int(doc_summary.get("session_count", len(briefs)))
+        session_count = int(global_summary.get("total_sessions", document_session_count))
+    else:
+        try:
+            briefs = await get_session_briefs(user_id, document_id=document_id)
+        except Exception as e:
+            logger.warning(
+                "[memory_context] get_session_briefs failed: error_type=%s",
+                type(e).__name__,
+            )
+            briefs = []
+        try:
+            session_count = await get_user_session_count(user_id)
+        except Exception:
+            session_count = len(briefs)
+        try:
+            document_session_count = await get_user_session_count(
+                user_id,
+                document_id=document_id,
+            )
+        except Exception:
+            document_session_count = len(briefs)
 
     try:
         mastery = await get_mastery(user_id, document_id)

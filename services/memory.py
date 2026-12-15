@@ -1152,6 +1152,9 @@ def _append_session_brief_sync(user_id: str, brief: dict) -> None:
         stored_brief.setdefault("timestamp", _now_iso())
         _preserve_session_source_sync(user_id, key, stored_brief)
         store.put(namespace, key, stored_brief)
+        from services.memory_summaries import apply_session_to_summaries_sync
+
+        apply_session_to_summaries_sync(user_id, stored_brief, has_source=True)
 
 
 async def append_session_brief(user_id: str, brief: dict) -> None:
@@ -1356,13 +1359,21 @@ async def list_errors(user_id: str, document_id: str | None = None, limit: int =
 # ═══════════════════════════════════════════════════════════════════════════
 def _maybe_migrate_legacy_sync(user_id: str) -> None:
     """将 legacy profile / sessions 命名空间迁移到语义 bank，仅在目标为空时执行。"""
-    # 已有任何新 bank 数据则跳过
-    for bank in SEMANTIC_BANKS + EPISODIC_BANKS:
-        with _store_access_lock():
-            has_state = store.get(_bank_ns(user_id, bank), "current")
-            has_events = store.search(_bank_ns(user_id, bank))
-        if has_state or has_events:
+    from services.memory_summaries import GLOBAL_SUMMARY_BANK
+
+    # 快速路径：已有有界全局摘要或任意语义 bank 状态时，直接返回，避免额外 search 扫描。
+    with _store_access_lock():
+        if store.get(_bank_ns(user_id, GLOBAL_SUMMARY_BANK), "current"):
             return
+        for bank in SEMANTIC_BANKS:
+            if store.get(_bank_ns(user_id, bank), "current"):
+                return
+    for bank in EPISODIC_BANKS:
+        with _store_access_lock():
+            if store.get(_bank_ns(user_id, bank), "current"):
+                return
+            if store.search(_bank_ns(user_id, bank), limit=1):
+                return
 
     # 1. legacy profile → mastery + weak_points + preferences
     with _store_access_lock():
@@ -1506,24 +1517,50 @@ async def get_session_briefs(
 
 
 async def get_user_session_count(user_id: str, document_id: str | None = None) -> int:
-    """全局计数包含旧归档；文档计数只统计仍有原始依据的记录。"""
+    """全局计数包含旧归档；文档计数只统计仍有原始依据的记录。
+
+    优先读取有界可重建摘要（命中时 0 次全历史扫描），摘要异常时回退原始证据。
+    """
+    from services.memory_summaries import (
+        get_or_rebuild_doc_summary,
+        get_or_rebuild_global_summary,
+    )
+
     await _maybe_migrate_legacy(user_id)
     if document_id is not None:
-        return await _run_store_io(
-            lambda: len(_get_session_briefs_sync(user_id, document_id)),
-            operation_name="get_document_session_count",
+        try:
+            doc_summary = await get_or_rebuild_doc_summary(user_id, document_id)
+            return int(doc_summary.get("session_count", 0))
+        except Exception as exc:
+            logger.warning(
+                "[memory] doc summary read failed; falling back to raw scan error_type=%s",
+                type(exc).__name__,
+            )
+            return await _run_store_io(
+                lambda: len(_get_session_briefs_sync(user_id, document_id)),
+                operation_name="get_document_session_count",
+            )
+    try:
+        global_summary = await get_or_rebuild_global_summary(user_id)
+        return int(global_summary.get("total_sessions", 0))
+    except Exception as exc:
+        logger.warning(
+            "[memory] global summary read failed; falling back to raw scan error_type=%s",
+            type(exc).__name__,
         )
-    return await _run_store_io(
-        lambda: _count_sessions(
-            _search_all_items(_bank_ns(user_id, "session_briefs"))
-            + _search_all_items(_bank_ns(user_id, "session_sources"))
-        ),
-        operation_name="get_user_session_count",
-    )
+        return await _run_store_io(
+            lambda: _count_sessions(
+                _search_all_items(_bank_ns(user_id, "session_briefs"))
+                + _search_all_items(_bank_ns(user_id, "session_sources"))
+            ),
+            operation_name="get_user_session_count",
+        )
 
 
 async def get_user_profile(user_id: str) -> dict | None:
     """兼容 API：聚合 preferences + mastery + weak_points + session count。"""
+    from services.memory_summaries import get_or_rebuild_global_summary
+
     await _maybe_migrate_legacy(user_id)
 
     prefs = await get_preferences(user_id)
@@ -1533,13 +1570,22 @@ async def get_user_profile(user_id: str) -> dict | None:
     mastery_state.pop("_score_events", None)
     mastery_state.pop("_score_baselines", None)
     wp = await get_weak_points(user_id)
-    session_results = await _run_store_io(
-        lambda: (_search_all_items(_bank_ns(user_id, "session_briefs"))
-                 + _search_all_items(_bank_ns(user_id, "session_sources"))),
-        operation_name="get_user_profile_sessions",
-    )
-    session_count = _count_sessions(session_results)
-    average_correct_rate = _average_session_score(session_results)
+    try:
+        global_summary = await get_or_rebuild_global_summary(user_id)
+        session_count = int(global_summary.get("total_sessions", 0))
+        average_correct_rate = global_summary.get("average_correct_rate")
+    except Exception as exc:
+        logger.warning(
+            "[memory] profile summary read failed; falling back to raw scan error_type=%s",
+            type(exc).__name__,
+        )
+        session_results = await _run_store_io(
+            lambda: (_search_all_items(_bank_ns(user_id, "session_briefs"))
+                     + _search_all_items(_bank_ns(user_id, "session_sources"))),
+            operation_name="get_user_profile_sessions",
+        )
+        session_count = _count_sessions(session_results)
+        average_correct_rate = _average_session_score(session_results)
 
     if not (prefs or mastery_state or wp or session_count):
         return None
@@ -2287,41 +2333,80 @@ async def consolidate_session_extras(user_id: str, report: GradingReport, docume
                                     or previous.get("source_session_ids") or [])
             if effective_session_id in applied_sessions:
                 return current, ({}, False)
-            # 与状态修改共用用户锁，避免并发提交用旧的历史快照覆盖新建议。
-            all_briefs = _get_session_briefs_sync(user_id, document_id)
-            briefs = all_briefs[:3]
-            evidence = [
-                {"score": brief.get("correct_rate"),
-                 "knowledge_gaps": brief.get("knowledge_gaps") or []}
-                for brief in reversed(briefs)
-            ] if briefs else history or []
-            inferred = infer_preferences(
-                report, evidence, previous, question_type=question_type,
+            # 优先读取该文档的有界摘要（命中时 0 次全历史扫描），异常或缺失时回退原件扫描。
+            from services.memory_summaries import (
+                DOC_SUMMARY_BANK,
+                _is_valid_summary_header,
             )
-            type_perf = {}
-            for brief in reversed(all_briefs):
-                kind = brief.get("question_type")
-                if kind not in {"choice", "true_false", "short_answer"}:
-                    continue
-                before = type_perf.get(kind)
-                score = brief["correct_rate"]
-                type_perf[kind] = {
-                    "n": before["n"] + 1 if before else 1,
-                    "avg": round(before["avg"] * 0.6 + score * 0.4, 3) if before else score,
+
+            doc_sum_item = store.get(_bank_ns(user_id, DOC_SUMMARY_BANK), document_id)
+            doc_summary = (
+                doc_sum_item.value
+                if doc_sum_item is not None and _is_valid_summary_header(doc_sum_item.value)
+                else None
+            )
+            if doc_summary is not None:
+                recent_window = list(doc_summary.get("recent_window") or [])
+                briefs = recent_window[:3]
+                evidence = [
+                    {"score": brief.get("correct_rate"),
+                     "knowledge_gaps": brief.get("knowledge_gaps") or []}
+                    for brief in reversed(briefs)
+                ] if briefs else history or []
+                inferred = infer_preferences(
+                    report, evidence, previous, question_type=question_type,
+                )
+                type_perf = copy.deepcopy(doc_summary.get("type_perf") or {})
+                if type_perf:
+                    inferred["type_perf"] = type_perf
+                    eligible = {k: v for k, v in type_perf.items() if v["n"] >= 2}
+                    inferred["strongest_type"] = (
+                        max(eligible, key=lambda k: eligible[k]["avg"]) if eligible else None
+                    )
+                source_session_ids = [
+                    b["session_id"]
+                    for b in reversed(recent_window)
+                    if b.get("session_id") and b.get("has_source")
+                ]
+            else:
+                all_briefs = _get_session_briefs_sync(user_id, document_id)
+                briefs = all_briefs[:3]
+                evidence = [
+                    {"score": brief.get("correct_rate"),
+                     "knowledge_gaps": brief.get("knowledge_gaps") or []}
+                    for brief in reversed(briefs)
+                ] if briefs else history or []
+                inferred = infer_preferences(
+                    report, evidence, previous, question_type=question_type,
+                )
+                type_perf = {}
+                for brief in reversed(all_briefs):
+                    kind = brief.get("question_type")
+                    if kind not in {"choice", "true_false", "short_answer"}:
+                        continue
+                    before = type_perf.get(kind)
+                    score = brief["correct_rate"]
+                    type_perf[kind] = {
+                        "n": before["n"] + 1 if before else 1,
+                        "avg": round(before["avg"] * 0.6 + score * 0.4, 3) if before else score,
+                    }
+                if type_perf:
+                    inferred["type_perf"] = type_perf
+                    eligible = {k: v for k, v in type_perf.items() if v["n"] >= 2}
+                    inferred["strongest_type"] = (
+                        max(eligible, key=lambda k: eligible[k]["avg"]) if eligible else None
+                    )
+                retained_ids = {
+                    str(item.value.get("session_id") or item.key)
+                    for item in _search_all_items(
+                        _bank_ns(user_id, "session_sources"),
+                        event_filter={"document_id": document_id},
+                    )
                 }
-            if type_perf:
-                inferred["type_perf"] = type_perf
-                eligible = {k: v for k, v in type_perf.items() if v["n"] >= 2}
-                inferred["strongest_type"] = (
-                    max(eligible, key=lambda k: eligible[k]["avg"]) if eligible else None
-                )
-            retained_ids = {
-                str(item.value.get("session_id") or item.key)
-                for item in _search_all_items(
-                    _bank_ns(user_id, "session_sources"),
-                    event_filter={"document_id": document_id},
-                )
-            }
+                source_session_ids = [
+                    b["session_id"] for b in reversed(all_briefs)
+                    if b.get("session_id") in retained_ids
+                ]
             applied_sessions.append(effective_session_id)
             ts = _now_iso()
             signals[document_id] = {
@@ -2329,8 +2414,7 @@ async def consolidate_session_extras(user_id: str, report: GradingReport, docume
                 "kind": "inferred",
                 "document_id": document_id,
                 "_applied_session_ids": applied_sessions,
-                "source_session_ids": [b["session_id"] for b in reversed(all_briefs)
-                                       if b.get("session_id") in retained_ids],
+                "source_session_ids": source_session_ids,
                 "evidence_kind": "retained_history" if briefs else "legacy_history",
                 "recent_session_ids": [b["session_id"] for b in reversed(briefs)
                                        if b.get("session_id")],
