@@ -107,9 +107,16 @@ def collect_search_evidence(
 def resolve_citations(
     requested_ids: Iterable[str] | None,
     registry: EvidenceRegistry,
+    *,
+    observed_ids: Iterable[str] | None = None,
 ) -> CitationResolution:
-    """Resolve only IDs observed in this run; deduplicate in model order."""
+    """Resolve only IDs observed in this run; deduplicate in model order.
 
+    When ``observed_ids`` is provided, citations require the intersection of
+    ``registry`` and ``observed_ids`` so evidence never shown in full to the
+    model cannot be cited merely because it was registered earlier.
+    """
+    allowed_observed = set(observed_ids) if observed_ids is not None else None
     citations: list[CitationView] = []
     invalid_ids: list[str] = []
     seen: set[str] = set()
@@ -118,7 +125,9 @@ def resolve_citations(
             continue
         seen.add(raw_id)
         evidence = registry.get(raw_id)
-        if evidence is None:
+        if evidence is None or (
+            allowed_observed is not None and raw_id not in allowed_observed
+        ):
             invalid_ids.append(raw_id)
             continue
         index_match = _CHUNK_INDEX_RE.search(evidence.chunk_id)

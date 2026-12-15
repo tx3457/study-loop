@@ -75,6 +75,10 @@ class AutonomousSession:
     scope_version: int = 0
     logical_session_id: Optional[str] = None
     tool_result_provenance: dict[str, dict[str, object]] = field(default_factory=dict)
+    # 阶段 D：累计已呈现证据 ID 与上下文预算策略指纹。
+    observed_evidence_ids: list[str] = field(default_factory=list)
+    context_policy_version: Optional[str] = None
+    context_route_fingerprint: Optional[str] = None
 
 
 class StepRecord(BaseModel):
@@ -336,6 +340,11 @@ class _AutonomousSessionPayload(BaseModel):
     tool_result_provenance: dict[str, _ToolResultProvenancePayload] = Field(
         default_factory=dict,
         max_length=256,
+    )
+    observed_evidence_ids: list[str] = Field(default_factory=list, max_length=256)
+    context_policy_version: Optional[str] = Field(default=None, max_length=64)
+    context_route_fingerprint: Optional[str] = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$"
     )
 
     @model_validator(mode="after")
@@ -731,6 +740,9 @@ def session_to_payload(session: AutonomousSession) -> dict:
             call_id: _ToolResultProvenancePayload.model_validate(entry)
             for call_id, entry in remapped_provenance.items()
         },
+        observed_evidence_ids=list(dict.fromkeys(session.observed_evidence_ids)),
+        context_policy_version=session.context_policy_version,
+        context_route_fingerprint=session.context_route_fingerprint,
     )
     data = payload.model_dump(mode="json")
     # 未受污染时不写这个键：旧版本按 extra="forbid" 读快照，回滚后这些
@@ -740,6 +752,12 @@ def session_to_payload(session: AutonomousSession) -> dict:
     # 同理：没联网过的会话（联网开关关闭时总是如此）快照格式不变。
     if not data["web_search_attempted"]:
         del data["web_search_attempted"]
+    if not data["observed_evidence_ids"]:
+        del data["observed_evidence_ids"]
+    if data.get("context_policy_version") is None:
+        data.pop("context_policy_version", None)
+    if data.get("context_route_fingerprint") is None:
+        data.pop("context_route_fingerprint", None)
     if data["memory_mode"] is None:
         del data["memory_mode"]
         del data["effective_document_id"]
@@ -822,4 +840,7 @@ def session_from_payload(
             call_id: prov.model_dump(mode="json")
             for call_id, prov in snapshot.tool_result_provenance.items()
         },
+        observed_evidence_ids=list(snapshot.observed_evidence_ids),
+        context_policy_version=snapshot.context_policy_version,
+        context_route_fingerprint=snapshot.context_route_fingerprint,
     )

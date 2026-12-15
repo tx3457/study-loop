@@ -7,7 +7,9 @@ from fastapi.responses import StreamingResponse
 
 from models.chat import ChatRequest, HistoryRequest, ToolChatRequest, ToolChatResponse
 from services.auth import require_user_id
+from services.context_control import ModelOutputTruncatedError
 from services.llm import _client as _client, chat_stream, chat_history
+from services.provider_config import resolve_context_policy
 from services.compression import compress_chat_history, COMPRESS_THRESHOLD
 from services.tools import (
     DOCUMENT_NAVIGATION_TOOLS_ACTIVE,
@@ -57,6 +59,15 @@ async def llm_service_stream(request:ChatRequest):
         try:
             async for event in stream:
                 yield event
+        except ModelOutputTruncatedError:
+            logger.warning(
+                "[chat/stream] output truncated request_id=%s",
+                current_request_id(),
+            )
+            yield safe_sse_error(
+                detail="模型输出达到长度上限，请精简问题后重试",
+                code="model_output_truncated",
+            )
         except Exception as exc:
             logger.error(
                 "[chat/stream] execution failed request_id=%s error_type=%s",
@@ -183,12 +194,13 @@ async def _execute_chat_with_tools(
         allow_unbound_document_selection=False,
         tool_scope=tool_scope,
     )
+    active_context_policy = resolve_context_policy("chat")
     if idempotency_lease is None:
         tool_definitions, business_tool_allowlist = get_read_only_tool_capabilities()
     else:
         tool_definitions = None
         business_tool_allowlist = None
-    for _ in range(MAX_TOOL_ROUNDS):
+    for round_idx in range(MAX_TOOL_ROUNDS):
         if idempotency_lease is not None:
             renewed = await request_idempotency.renew(idempotency_lease)
             if renewed is None:
@@ -212,6 +224,8 @@ async def _execute_chat_with_tools(
             idempotency_lease=idempotency_lease,
             business_tool_guard=business_tool_guard,
             tool_scope=tool_scope,
+            context_policy=active_context_policy,
+            source_revision=f"{run_id}:r{round_idx}",
         )
 
         # 无 tool_calls → LLM 直接回复，执行第 4 层输出检查后返回

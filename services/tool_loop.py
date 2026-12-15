@@ -25,8 +25,16 @@ from dataclasses import dataclass, field
 from typing import Awaitable, Callable, Optional
 
 from services import memory
-from services.context_control import PROFILE_MAX_WEAK_POINTS, valid_unit_score
+from services.context_control import (
+    PROFILE_MAX_WEAK_POINTS,
+    ContextPolicy,
+    ModelOutputTruncatedError,
+    accept_model_response,
+    prepare_model_context,
+    valid_unit_score,
+)
 from services.llm import llm_chat
+from services.provider_config import resolve_context_policy
 from services.idempotency import IdempotencyConflictError
 from services.tool_registry import (
     EffectMode,
@@ -56,7 +64,7 @@ logger = logging.getLogger(__name__)
 _MISSING = object()
 
 
-class TruncatedModelOutputError(RuntimeError):
+class TruncatedModelOutputError(ModelOutputTruncatedError):
     """The provider stopped before a complete answer or tool batch existed."""
 
 
@@ -429,6 +437,56 @@ def _block_tool_call(
     ))
 
 
+def _protected_binding_call_ids(
+    messages: list,
+    allowed: set[str],
+    registry: ToolRegistry,
+) -> frozenset[str]:
+    """Protect the latest successful call ID for every upstream argument_binding source."""
+    needed_source_tools: set[str] = set()
+    for tool_name in allowed:
+        tool = registry.get(tool_name)
+        if tool is None:
+            continue
+        for binding in tool.metadata.argument_bindings:
+            needed_source_tools.add(binding.source_tool)
+        if tool_name in MEMORY_PLANNING_TOOLS:
+            needed_source_tools.update({"get_user_profile", "update_learning_profile", "grade_answer"})
+        elif tool_name in MEMORY_WRITE_TOOLS:
+            needed_source_tools.add("grade_answer")
+
+    if not needed_source_tools:
+        return frozenset()
+
+    call_tools: dict[str, str] = {}
+    latest_by_tool: dict[str, str] = {}
+    for msg in messages:
+        role = _field(msg, "role")
+        if role == "assistant":
+            for call in _field(msg, "tool_calls", []) or []:
+                cid = _field(call, "id")
+                fn = _field(call, "function", {})
+                name = _field(fn, "name")
+                if isinstance(cid, str) and cid and isinstance(name, str) and name:
+                    call_tools[cid] = name
+        elif role == "tool":
+            cid = _field(msg, "tool_call_id")
+            name = call_tools.get(cid)
+            if name not in needed_source_tools:
+                continue
+            content = _field(msg, "content")
+            if not isinstance(content, str):
+                continue
+            try:
+                parsed = json.loads(content)
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if isinstance(parsed, dict) and "error" in parsed:
+                continue
+            latest_by_tool[name] = cid
+    return frozenset(latest_by_tool.values())
+
+
 async def run_tool_round(
     messages: list,
     *,
@@ -452,6 +510,9 @@ async def run_tool_round(
     registry: ToolRegistry | None = None,
     reject_truncated_output: bool = False,
     allowed_gated_arguments: frozenset[str] = frozenset(),
+    context_policy: ContextPolicy | None = None,
+    seen_evidence_ids: set[str] | None = None,
+    source_revision: str = "0",
     **llm_kwargs,
 ) -> ToolRoundResult:
     """跑单轮 tool-calling 并把结果回灌进 messages（原地 append）。
@@ -551,9 +612,79 @@ async def run_tool_round(
         call_messages = list(messages) + list(extra_call_messages)
     else:
         call_messages = messages
-    response = await llm_chat(call_messages, client=client, max_retries=max_retries, **kwargs)
-    if reject_truncated_output and _field(response.choices[0], "finish_reason") == "length":
+
+    active_policy = (
+        context_policy
+        if context_policy is not None
+        else resolve_context_policy("chat")
+    )
+    protected_call_ids = _protected_binding_call_ids(messages, allowed, active_registry)
+    prepared_holder: list = []
+
+    def _build_round_context(*, aggressive: bool = False, target_budget: int | None = None):
+        prepared = prepare_model_context(
+            messages,
+            tools=tools,
+            response_format=kwargs.get("response_format"),
+            policy=active_policy,
+            protected_call_ids=protected_call_ids,
+            source_revision=source_revision,
+            extra_call_messages=extra_call_messages,
+            ephemeral_system_suffix=ephemeral_system_suffix,
+            aggressive=aggressive,
+            target_budget=target_budget,
+        )
+        if prepared_holder:
+            prepared_holder[0] = prepared
+        else:
+            prepared_holder.append(prepared)
+        return prepared
+
+    prepared_ctx = None
+    if active_policy.mode != "off" or seen_evidence_ids is not None:
+        prepared_ctx = _build_round_context()
+
+    llm_extra: dict[str, object] = {}
+    if active_policy.mode != "off":
+        llm_extra["context_policy"] = active_policy
+        llm_extra["prepared_context"] = prepared_ctx
+        llm_extra["context_rebuilder"] = lambda target: _build_round_context(
+            aggressive=True, target_budget=target
+        )
+        llm_extra["source_revision"] = source_revision
+
+    try:
+        response = await llm_chat(
+            call_messages,
+            client=client,
+            max_retries=max_retries,
+            reject_truncated_output=reject_truncated_output,
+            **llm_extra,
+            **kwargs,
+        )
+    except ModelOutputTruncatedError as exc:
+        if isinstance(exc, TruncatedModelOutputError):
+            raise
+        raise TruncatedModelOutputError(str(exc)) from exc
+    final_prepared = prepared_holder[0] if prepared_holder else prepared_ctx
+    enforce_truncation = reject_truncated_output or active_policy.mode == "enforce"
+    if enforce_truncation and _field(response.choices[0], "finish_reason") == "length":
         raise TruncatedModelOutputError("model output reached its token limit")
+
+    # Unified accept gate across ALL branches (final text, control, blocked, tool batch).
+    ownership_checked = False
+    if final_prepared is not None and (
+        seen_evidence_ids is not None or active_policy.mode == "enforce"
+    ):
+        await accept_model_response(
+            final_prepared,
+            response,
+            ownership_fence=on_before_tool_calls,
+            seen_evidence_ids=seen_evidence_ids,
+            reject_truncated=enforce_truncation,
+        )
+        if on_before_tool_calls is not None:
+            ownership_checked = True
     msg = response.choices[0].message
 
     if not msg.tool_calls:
@@ -757,7 +888,6 @@ async def run_tool_round(
 
     # Async batch precheck for learning-memory scope locking (after final args
     # are formed, before any handler or write reservation runs).
-    ownership_checked = False
     if tool_scope is not None and not (has_control and len(parsed_calls) > 1):
         tainted_run = run_id is not None and active_registry.has_untrusted_content(run_id)
         batch_memory_targets: set[tuple[str, str | None]] = set()

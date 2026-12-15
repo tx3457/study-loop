@@ -31,6 +31,7 @@ from langgraph.types import interrupt
 from agents.state import TutorState
 from services.injection import check_output_leak
 from services.memory_context import build_memory_context_block, build_profile_card
+from services.provider_config import resolve_context_policy
 from services.react_controls import (
     CONTROL_TOOL_NAMES,
     build_control_tools,
@@ -124,6 +125,7 @@ async def assistant_agent(state: TutorState) -> dict:
     tools_called: list[str] = list(state.get("tools_called") or [])
     client = _client_of(state)
     run_id = state.get("thread_id") or f"assist_{uuid.uuid4().hex[:12]}"
+    active_context_policy = resolve_context_policy("chat")
 
     for round_idx in range(MAX_ASSIST_ROUNDS):
         # 每轮注入 [Current state] 摘要防健忘（仅本次调用，不持久化）
@@ -142,6 +144,8 @@ async def assistant_agent(state: TutorState) -> dict:
                 user_id=state.get("user_id"),
                 tool_choice="auto",
                 extra_call_messages=state_msg,
+                context_policy=active_context_policy,
+                source_revision=f"{run_id}:r{round_idx}",
             )
         except SideEffectAmbiguousError as exc:
             logger.error(
@@ -225,6 +229,8 @@ async def assistant_agent(state: TutorState) -> dict:
             client=client,
             business_tool_allowlist=replay_safe_tool_names(),
             run_id=run_id,
+            context_policy=active_context_policy,
+            source_revision=f"{run_id}:finish",
         )
         final_answer = rr.content or "执行被截断。"
         is_leak, _ = check_output_leak(final_answer)

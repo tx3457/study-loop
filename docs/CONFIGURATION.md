@@ -326,6 +326,37 @@ The HTTP boundary returns stable provider errors:
 | Deadline exceeded | `provider_timeout` | 504 |
 | Other upstream failure | `provider_unavailable` | 503 |
 | Provider not configured | `provider_not_configured` | 503 |
+| Local context budget exceeded | `context_budget_exceeded` | 413 |
+| Context policy unconfigured in `enforce` mode | `context_policy_unconfigured` | 503 |
+| Provider context overflow after shrink retry | `provider_context_overflow` | 503 |
+| Model output reached token limit | `model_output_truncated` | 503 |
+
+## Context budget control
+
+Context budget control is opt-in and defaults to `CONTEXT_CONTROL_MODE=off` so
+existing `.env` setups keep running without interruption. Supported modes:
+
+- `off`: legacy pass-through (no local budget rejection).
+- `shadow`: estimates request tokens, records shadow calibration metrics, and
+  never rejects or modifies outgoing requests.
+- `enforce`: enforces explicit context-window budgets before provider calls,
+  projects a bounded model view without mutating canonical history, performs at
+  most one stricter shrink retry on recognizable provider context-overflow
+  errors, and classifies output truncation (`finish_reason="length"` /
+  `LengthFinishReasonError`) as `model_output_truncated`.
+
+When `CONTEXT_CONTROL_MODE=enforce`, StudyLoop never guesses context window
+sizes from model names and refuses startup if active capabilities lack explicit
+positive capacities:
+
+- `LLM_CONTEXT_WINDOW_TOKENS` (and optional `LLM_MAX_OUTPUT_TOKENS`,
+  `LLM_OUTPUT_PARAMETER=auto|max_tokens|max_completion_tokens`,
+  `LLM_REASONING_POLICY=default|disabled|explicit`).
+- `STRUCTURED_CONTEXT_WINDOW_TOKENS` (inherited from `LLM_CONTEXT_WINDOW_TOKENS`
+  only when `STRUCTURED_*` shares the exact same `base_url` and `model` as
+  `LLM_*`).
+- `KNOWLEDGE_QA_CONTEXT_WINDOW_TOKENS` (required when `KNOWLEDGE_BASES_ENABLED=true`
+  and `CONTEXT_CONTROL_MODE=enforce`).
 
 Every response carries a generated or strictly validated `X-Request-ID` so the
 Web UI can correlate a safe public message with protected server logs. Raw

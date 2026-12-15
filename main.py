@@ -29,10 +29,17 @@ from services.idempotency import (
     IdempotencyConflictError,
     InvalidIdempotencyKeyError,
 )
+from services.context_control import (
+    ContextBudgetExceeded,
+    ContextPolicyConfigurationError,
+    ModelOutputTruncatedError,
+    ProviderContextOverflow,
+)
 from services.provider_config import (
     ProviderDeadlineExceeded,
     ProviderConfigurationError,
     close_managed_provider_clients,
+    validate_context_control_configuration,
 )
 from services.retry import RetryExhausted
 from services.tool_registry import SideEffectAmbiguousError
@@ -150,6 +157,8 @@ async def lifespan(_app: FastAPI):
     try:
         # 令牌配置错误在这里就让进程起不来，而不是每个请求各报一次 500。
         verify_configuration()
+        # 显式开启上下文硬预算但缺少容量配置时，在启动阶段 fail-closed。
+        validate_context_control_configuration()
         # 页面放到本机以外却没设令牌，同样拒绝启动。
         require_token_for_remote_origins(_TRUSTED_ORIGINS, token_enabled=auth_enabled())
         await _start_vectorstore_io()
@@ -395,6 +404,83 @@ async def provider_configuration_handler(
             "error": "服务暂时不可用",
             "detail": "模型服务尚未正确配置",
             "code": "provider_not_configured",
+        },
+    )
+
+
+@app.exception_handler(ContextBudgetExceeded)
+async def context_budget_exceeded_handler(
+    request: Request, exc: ContextBudgetExceeded
+):
+    logger.warning(
+        "context budget exceeded request_id=%s capability=%s",
+        current_request_id(),
+        exc.capability,
+    )
+    return JSONResponse(
+        status_code=413,
+        content={
+            "error": "上下文超限",
+            "detail": "请求上下文超出当前模型窗口预算，请精简输入后重试",
+            "code": "context_budget_exceeded",
+        },
+    )
+
+
+@app.exception_handler(ContextPolicyConfigurationError)
+async def context_policy_configuration_handler(
+    request: Request, exc: ContextPolicyConfigurationError
+):
+    logger.warning(
+        "context policy unconfigured request_id=%s capability=%s reason=%s",
+        current_request_id(),
+        exc.capability,
+        exc.reason,
+    )
+    return JSONResponse(
+        status_code=503,
+        content={
+            "error": "服务暂时不可用",
+            "detail": "上下文预算策略尚未正确配置",
+            "code": "context_policy_unconfigured",
+        },
+    )
+
+
+@app.exception_handler(ProviderContextOverflow)
+async def provider_context_overflow_handler(
+    request: Request, exc: ProviderContextOverflow
+):
+    logger.warning(
+        "provider context overflow request_id=%s capability=%s",
+        current_request_id(),
+        exc.capability,
+    )
+    return JSONResponse(
+        status_code=503,
+        content={
+            "error": "服务暂时不可用",
+            "detail": "请求上下文超出模型服务限制，请精简后重试",
+            "code": "provider_context_overflow",
+        },
+    )
+
+
+@app.exception_handler(ModelOutputTruncatedError)
+async def model_output_truncated_handler(
+    request: Request, exc: ModelOutputTruncatedError
+):
+    logger.warning(
+        "model output truncated request_id=%s error_type=%s",
+        current_request_id(),
+        type(exc).__name__,
+    )
+    return JSONResponse(
+        status_code=503,
+        content={
+            "error": "服务暂时不可用",
+            "detail": "模型输出达到长度上限，未发布不完整结果；请重试",
+            "code": "model_output_truncated",
         },
     )
 
