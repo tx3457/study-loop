@@ -1,7 +1,7 @@
 """
 Memory Banks
 
-数据按 6 个语义 bank 存储：
+学习状态与事件按用途分 bank 存储：
 
   Semantic Layer（长期画像）:
     - preferences    用户偏好（题型、难度倾向、学习风格）
@@ -10,6 +10,7 @@ Memory Banks
 
   Episodic Layer（短期事件）:
     - session_briefs 单次答题摘要
+    - session_sources 不可变单次摘要原件（归档后的可追溯依据）
     - error_log      每个错题的详细记录（不聚合）
     - decision_log   Adapt Agent / Critic 的决策记录（why this difficulty/topic）
 
@@ -31,6 +32,7 @@ API 分两层：
 import asyncio
 import copy
 import hashlib
+import json
 import logging
 import math
 import os
@@ -98,6 +100,10 @@ _BACKGROUND_STORE_IO: set[asyncio.Task] = set()
 _STORE_IO_GATES_LOCK = threading.Lock()
 _STORE_IO_GATES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _T = TypeVar("_T")
+
+
+class MemorySessionConflictError(ValueError):
+    """A session identity was reused for different immutable grading evidence."""
 
 
 @dataclass(frozen=True)
@@ -610,9 +616,11 @@ async def _run_store_io(
             gate.release()
 
 
-# ── 6 个 bank 的命名空间 ──────────────────────────────────────────────────
+# ── 核心学习状态与事件的命名空间 ──────────────────────────────────────────
 SEMANTIC_BANKS = ("preferences", "mastery", "weak_points")
-EPISODIC_BANKS = ("session_briefs", "error_log", "decision_log")
+EPISODIC_BANKS = ("session_briefs", "session_sources", "error_log", "decision_log")
+TOOL_GRADE_EVENTS_BANK = "tool_grade_events"
+TOOL_GRADE_EVENT_PREFIX = "tge_"
 
 
 def _bank_ns(user_id: str, bank: str) -> tuple:
@@ -805,6 +813,8 @@ async def get_mastery(user_id: str, document_id: str | None = None):
     if document_id is not None:
         return state.get(document_id)
     state.pop("_applied_sessions", None)
+    state.pop("_score_events", None)
+    state.pop("_score_baselines", None)
     return state
 
 
@@ -814,6 +824,7 @@ def _update_mastery_sync(
     current_score: float,
     *,
     session_id: str | None = None,
+    observed_at: str | None = None,
 ) -> float:
     """单行状态内同时保存 EMA 和已应用 session，令部分失败后的重试幂等。"""
     state = _read_bank_state_sync(user_id, "mastery") or {}
@@ -823,9 +834,26 @@ def _update_mastery_sync(
         existing = state.get(document_id)
         return float(existing) if isinstance(existing, (int, float)) else current_score
 
-    old = state.get(document_id, current_score)   # 首次以本次分数为基准
-    new_val = round(old * 0.6 + current_score * 0.4, 3)
+    events_by_document = copy.deepcopy(state.get("_score_events") or {})
+    events = events_by_document.setdefault(document_id, {})
+    baselines = dict(state.get("_score_baselines") or {})
+    if document_id not in baselines:
+        baselines[document_id] = state.get(document_id)
+    resolved_observed_at = observed_at
+    if resolved_observed_at is None and session_id:
+        source = store.get(_bank_ns(user_id, "session_sources"), session_id)
+        resolved_observed_at = source.value.get("timestamp") if source else None
+    events[session_id or f"direct:{uuid.uuid4().hex}"] = {
+        "score": current_score, "timestamp": resolved_observed_at or _now_iso(),
+    }
+    # 保留旧画像作为基线；新观察按原件时间重放，迟到提交不能改写 EMA 的顺序。
+    new_val = baselines[document_id]
+    for _, event in sorted(events.items(), key=lambda item: (item[1]["timestamp"], item[0])):
+        score = event["score"]
+        new_val = score if new_val is None else round(new_val * 0.6 + score * 0.4, 3)
     state[document_id] = new_val
+    state["_score_events"] = events_by_document
+    state["_score_baselines"] = baselines
     if session_id:
         applied_sessions.append(session_id)
         applied_by_document[document_id] = applied_sessions
@@ -873,36 +901,64 @@ async def get_weak_points(user_id: str, document_id: str | None = None) -> list[
     if document_id is not None:
         # 缺失 document_id 字段的旧条目 e.get() 返回 None，视为「通用」一并返回
         points = [e for e in points if e.get("document_id") in (document_id, None)]
-    return [e["point"] for e in points if e.get("point")]
+    return [e["point"] for e in points
+            if e.get("point") and e.get("status") != "resolved"]
 
 
 def _append_weak_points_sync(
     user_id: str,
     new_points: list[str],
     document_id: str | None = None,
+    *,
+    session_id: str | None = None,
+    observed_at: str | None = None,
 ) -> None:
-    """去重追加薄弱点，新条目放最前。
-
-    按 document_id 分桶：
-      - 去重在 (document_id, point) 维度：不同文档的同名薄弱点各留一份
-      - WEAK_POINTS_MAX 上限按「每文档」算，避免医学薄弱点挤占数学的额度
-    """
+    """记录本次观察，按会话去重；重复出错刷新近度并保留来源。"""
     state = _read_bank_state_sync(user_id, "weak_points") or {"points": []}
+    applied = list(state.get("_applied_sessions") or [])
+    if session_id and session_id in applied:
+        return
     existing = state.get("points", [])
-    ts = _now_iso()
-
-    # 拆成「本文档」与「其他文档」两堆：只对本文档去重 + 限额，其他文档原样保留
+    resolved_observed_at = observed_at
+    if resolved_observed_at is None and session_id:
+        source = store.get(_bank_ns(user_id, "session_sources"), session_id)
+        resolved_observed_at = source.value.get("timestamp") if source else None
+    ts = resolved_observed_at or _now_iso()
     same_doc = [e for e in existing if e.get("document_id") == document_id]
     other_doc = [e for e in existing if e.get("document_id") != document_id]
-
-    same_doc_points = {e.get("point") for e in same_doc}
-    new_entries = [{"point": p.strip(), "ts": ts, "document_id": document_id}
-                   for p in new_points
-                   if p and p.strip() and p.strip() not in same_doc_points]
-
-    same_doc_merged = (new_entries + same_doc)[:WEAK_POINTS_MAX]
-    state["points"] = same_doc_merged + other_doc
-    state["last_updated"] = ts
+    by_point = {e["point"]: e for e in same_doc if e.get("point")}
+    observations = list(dict.fromkeys(p.strip() for p in new_points if p and p.strip()))
+    refreshed = []
+    for point in observations:
+        previous = by_point.get(point, {})
+        if (previous.get("status") == "resolved"
+                and previous.get("resolved_at", "") >= ts):
+            continue
+        by_point.pop(point, None)
+        sources = list(previous.get("source_session_ids") or [])
+        if session_id:
+            sources.append(session_id)
+        updated = {
+            "point": point,
+            "document_id": document_id,
+            "first_seen": min(previous.get("first_seen") or previous.get("ts") or ts, ts),
+            "last_seen": max(previous.get("last_seen") or previous.get("ts") or ts, ts),
+            "ts": max(previous.get("last_seen") or previous.get("ts") or ts, ts),
+            "occurrences": previous.get("occurrences", 1 if previous else 0) + 1,
+            "source_session_ids": sources,
+            "status": "active",
+        }
+        if previous.get("resolution_session_ids"):
+            updated["resolution_session_ids"] = previous["resolution_session_ids"]
+        refreshed.append(updated)
+    merged = sorted(refreshed + list(by_point.values()),
+                    key=lambda entry: entry.get("last_seen") or entry.get("ts", ""),
+                    reverse=True)
+    state["points"] = merged[:WEAK_POINTS_MAX] + other_doc
+    if session_id:
+        applied.append(session_id)
+        state["_applied_sessions"] = applied
+    state["last_updated"] = max(str(state.get("last_updated") or ""), ts)
     _write_bank_state_sync(user_id, "weak_points", state)
 
 
@@ -938,20 +994,129 @@ async def get_prioritized_weak_points(user_id: str, document_id: str | None = No
     points = state.get("points", [])
     if document_id is not None:
         points = [e for e in points if e.get("document_id") in (document_id, None)]
-    points = sorted(points, key=lambda e: e.get("ts", ""), reverse=True)
-    return [e["point"] for e in points if e.get("point")][:limit]
+    points = sorted(points, key=lambda e: e.get("last_seen") or e.get("ts", ""), reverse=True)
+    return [e["point"] for e in points
+            if e.get("point") and e.get("status") != "resolved"][:limit]
+
+
+async def get_scoped_weak_point_entries(
+    user_id: str,
+    document_id: str | None = None,
+    *,
+    global_only: bool = False,
+) -> list[dict] | None:
+    """Return recency-ordered active weak points with document vs legacy provenance.
+
+    Returns ``None`` when the user has no ``weak_points`` bank state at all.
+    When ``document_id`` is given, returns that document's active points plus
+    unscoped legacy points (tagged ``document`` vs ``legacy``). When
+    ``global_only`` is true (and ``document_id`` is None), returns only
+    unscoped legacy points so per-document points never leak into global views.
+    """
+    await _maybe_migrate_legacy(user_id)
+    state = await read_bank_state(user_id, "weak_points")
+    if state is None:
+        return None
+    points = state.get("points", [])
+    ordered = sorted(
+        points,
+        key=lambda e: e.get("last_seen") or e.get("ts", ""),
+        reverse=True,
+    )
+    entries: list[dict] = []
+    for entry in ordered:
+        point = entry.get("point")
+        if not isinstance(point, str) or not point.strip() or entry.get("status") == "resolved":
+            continue
+        entry_doc = entry.get("document_id")
+        if document_id is not None:
+            if entry_doc not in (document_id, None):
+                continue
+            source = "document" if entry_doc == document_id else "legacy"
+        elif global_only:
+            if entry_doc is not None:
+                continue
+            source = "legacy"
+        else:
+            source = "document" if entry_doc is not None else "legacy"
+        entries.append({"point": point.strip(), "source": source})
+    return entries
 
 
 # ═══════════════════════════════════════════════════════════════════════════
 # 高层语义 API（episodic banks）
 # ═══════════════════════════════════════════════════════════════════════════
+def _preserve_session_source_sync(user_id: str, key: str, brief: dict) -> None:
+    """原始观察只写一次；工作视图和归档摘要可以引用它。调用方持有用户锁。"""
+    namespace = _bank_ns(user_id, "session_sources")
+    key = str(brief.get("session_id") or key)
+    if store.get(namespace, key) is None:
+        store.put(namespace, key, copy.deepcopy(brief))
+
+
+def _report_sha256(report: GradingReport) -> str:
+    payload = json.dumps(report.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _questions_sha256(questions: list[Question] | None) -> str:
+    payload = [q.model_dump(mode="json") for q in questions] if questions is not None else None
+    serialized = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def _source_error_ids(questions: list[Question] | None) -> dict[str, str]:
+    return {
+        str(index): question.source.removeprefix(_WRONG_QUESTION_SOURCE_PREFIX)
+        for index, question in enumerate(questions or [])
+        if question.source.startswith(_WRONG_QUESTION_SOURCE_PREFIX)
+    }
+
+
+def _check_learning_report_sync(
+    user_id: str, report: GradingReport, document_id: str,
+    questions: list[Question] | None = None,
+    *, check_questions: bool = False,
+) -> dict | None:
+    """拒绝冲突的会话重放；原件先落地时，派生状态也必须服从该原件。"""
+    with _store_access_lock():
+        source = store.get(_bank_ns(user_id, "session_sources"), report.session_id)
+        if source is None:
+            source = store.get(_bank_ns(user_id, "session_briefs"), report.session_id)
+        if source is None:
+            return None
+        value = source.value
+        conflict = value.get("document_id") != document_id
+        if value.get("report_sha256"):
+            conflict |= value["report_sha256"] != _report_sha256(report)
+        else:
+            # 旧摘要只能核验其仍保留的字段，不能声称验证了已丢失的答案细节。
+            conflict |= value.get("correct_rate") != report.score
+            conflict |= value.get("total_questions", report.total) != report.total
+            if "knowledge_gaps" in value:
+                retained_gaps = sorted(gap.strip() for gap in value["knowledge_gaps"] if gap)
+                report_gaps = sorted(g.knowledge_gap.strip() for g in report.grades
+                                     if not g.is_correct and g.knowledge_gap)
+                conflict |= retained_gaps != report_gaps
+        if check_questions and value.get("questions_sha256"):
+            conflict |= value["questions_sha256"] != _questions_sha256(questions)
+        elif check_questions and questions is not None and "source_error_ids" in value:
+            conflict |= value["source_error_ids"] != _source_error_ids(questions)
+        if conflict:
+            raise MemorySessionConflictError("learning session conflicts with retained evidence")
+        return copy.deepcopy(value)
+
+
 def _append_session_brief_sync(user_id: str, brief: dict) -> None:
     key = brief.get("session_id") or f"sess_{uuid.uuid4().hex[:12]}"
     namespace = _bank_ns(user_id, "session_briefs")
+    source_namespace = _bank_ns(user_id, "session_sources")
     with _store_access_lock():
         # session_id 是不可变事件键：请求重试不能覆盖归档线程已经读取的值，
         # 否则 archive 写入旧统计后会删除刚覆盖的新值。
-        if brief.get("session_id") and store.get(namespace, key) is not None:
+        existing = store.get(namespace, key)
+        if brief.get("session_id") and existing is not None:
+            _preserve_session_source_sync(user_id, key, existing.value)
             return
         if brief.get("session_id"):
             # 已归档会话的迟到重试不应重新变成 raw brief 并重复计数。
@@ -961,8 +1126,10 @@ def _append_session_brief_sync(user_id: str, brief: dict) -> None:
             )
             if any(key in (item.value.get("session_ids") or []) for item in archives):
                 return
-        stored_brief = copy.deepcopy(brief)
+        source = store.get(source_namespace, key)
+        stored_brief = copy.deepcopy(source.value if source else brief)
         stored_brief.setdefault("timestamp", _now_iso())
+        _preserve_session_source_sync(user_id, key, stored_brief)
         store.put(namespace, key, stored_brief)
 
 
@@ -1022,13 +1189,61 @@ def _resolve_error_sync(
         if item is None:
             return False
         payload = copy.deepcopy(item.value)
-        if payload.get("resolved_at"):
-            return True
-        payload.update(
-            resolved_at=_now_iso(),
-            resolved_session_id=resolved_session_id,
+        resolution_source = store.get(
+            _bank_ns(user_id, "session_sources"), resolved_session_id,
         )
-        store.put(namespace, error_id, payload)
+        resolution_time = resolution_source.value.get("timestamp") if resolution_source else None
+        if not resolution_time and payload.get("resolved_session_id") == resolved_session_id:
+            resolution_time = payload.get("resolved_at")
+        resolution_time = resolution_time or _now_iso()
+        changed_error = False
+        if not payload.get("resolved_at"):
+            payload.update(
+                resolved_at=resolution_time,
+                resolved_session_id=resolved_session_id,
+            )
+            changed_error = True
+        if resolution_time > (payload.get("last_resolved_at") or ""):
+            payload.update(last_resolved_at=resolution_time,
+                           last_resolved_session_id=resolved_session_id)
+            changed_error = True
+        if changed_error:
+            store.put(namespace, error_id, payload)
+        # 重试仍修复薄弱点投影：上次可能在 error_log 写入后中断。
+        point = (payload.get("knowledge_gap") or "").strip()
+        document_id = payload.get("document_id")
+        if point:
+            unresolved = any(
+                not item.value.get("resolved_at")
+                and (item.value.get("knowledge_gap") or "").strip() == point
+                for item in _search_all_items(
+                    namespace, event_filter={"document_id": document_id},
+                )
+            )
+            if not unresolved:
+                state = _read_bank_state_sync(user_id, "weak_points") or {}
+                changed = False
+                for entry in state.get("points", []):
+                    resolutions = list(entry.get("resolution_session_ids") or [])
+                    if (entry.get("document_id") == document_id
+                            and entry.get("point") == point
+                            and entry.get("status") != "resolved"
+                            and resolved_session_id not in resolutions
+                            and (not resolution_time
+                                 or (entry.get("last_seen") or entry.get("ts") or "")
+                                 <= resolution_time)):
+                        resolutions.append(resolved_session_id)
+                        entry.update(
+                            status="resolved",
+                            resolved_at=resolution_time or _now_iso(),
+                            resolved_session_id=resolved_session_id,
+                            resolved_error_id=error_id,
+                            resolution_session_ids=resolutions,
+                        )
+                        changed = True
+                if changed:
+                    state["last_updated"] = _now_iso()
+                    _write_bank_state_sync(user_id, "weak_points", state)
     return True
 
 
@@ -1216,12 +1431,52 @@ def _average_session_score(results: list) -> float | None:
     return round(weighted_score / scored_count, 3) if scored_count else None
 
 
-async def get_user_session_count(user_id: str) -> int:
-    """返回包含归档内容的精确会话数，不受历史展示上限影响。"""
+def _brief_sort_key(brief: dict) -> tuple[str, str, str]:
+    timestamp = brief.get("timestamp") or ""
+    return (brief.get("date") or timestamp[:10], timestamp,
+            str(brief.get("session_id") or ""))
+
+
+def _get_session_briefs_sync(user_id: str, document_id: str | None = None) -> list[dict]:
+    """按来源 ID 合并原件与尚未归档的旧记录，不从旧统计摘要编造细节。"""
+    with _store_access_lock():
+        sources = _search_all_items(_bank_ns(user_id, "session_sources"))
+        working = _search_all_items(_bank_ns(user_id, "session_briefs"))
+        by_id = {}
+        for item in working + sources:
+            value = item.value
+            if value.get("type") == "archive":
+                continue
+            if document_id is not None and value.get("document_id") != document_id:
+                continue
+            by_id[str(value.get("session_id") or item.key)] = copy.deepcopy(value)
+    return sorted(by_id.values(), key=_brief_sort_key, reverse=True)
+
+
+async def get_session_briefs(
+    user_id: str, document_id: str | None = None, limit: int = 200,
+) -> list[dict]:
+    """召回有原始依据的单次学习记录，包括新归档引用的原件。"""
     await _maybe_migrate_legacy(user_id)
+    items = await _run_store_io(
+        lambda: _get_session_briefs_sync(user_id, document_id),
+        operation_name="get_session_briefs",
+    )
+    return items[:max(0, limit)]
+
+
+async def get_user_session_count(user_id: str, document_id: str | None = None) -> int:
+    """全局计数包含旧归档；文档计数只统计仍有原始依据的记录。"""
+    await _maybe_migrate_legacy(user_id)
+    if document_id is not None:
+        return await _run_store_io(
+            lambda: len(_get_session_briefs_sync(user_id, document_id)),
+            operation_name="get_document_session_count",
+        )
     return await _run_store_io(
         lambda: _count_sessions(
             _search_all_items(_bank_ns(user_id, "session_briefs"))
+            + _search_all_items(_bank_ns(user_id, "session_sources"))
         ),
         operation_name="get_user_session_count",
     )
@@ -1235,9 +1490,12 @@ async def get_user_profile(user_id: str) -> dict | None:
     mastery_state = (await read_bank_state(user_id, "mastery") or {}).copy()
     mastery_state.pop("last_updated", None)
     mastery_state.pop("_applied_sessions", None)
+    mastery_state.pop("_score_events", None)
+    mastery_state.pop("_score_baselines", None)
     wp = await get_weak_points(user_id)
     session_results = await _run_store_io(
-        lambda: _search_all_items(_bank_ns(user_id, "session_briefs")),
+        lambda: (_search_all_items(_bank_ns(user_id, "session_briefs"))
+                 + _search_all_items(_bank_ns(user_id, "session_sources"))),
         operation_name="get_user_profile_sessions",
     )
     session_count = _count_sessions(session_results)
@@ -1261,7 +1519,8 @@ async def get_user_sessions(user_id: str) -> list[dict]:
     """兼容 API：从 session_briefs bank 读取，按日期倒序。"""
     await _maybe_migrate_legacy(user_id)
     results = await _run_store_io(
-        lambda: _search_all_items(_bank_ns(user_id, "session_briefs")),
+        lambda: (_search_all_items(_bank_ns(user_id, "session_briefs"))
+                 + _search_all_items(_bank_ns(user_id, "session_sources"))),
         operation_name="get_user_sessions",
     )
     archived_ids = {
@@ -1270,13 +1529,15 @@ async def get_user_sessions(user_id: str) -> list[dict]:
         if result.value.get("type") == "archive"
         for session_id in (result.value.get("session_ids") or [])
     }
-    items = [
-        copy.deepcopy(result.value)
-        for result in results
-        if result.value.get("type") == "archive"
-        or str(result.value.get("session_id") or result.key) not in archived_ids
-    ]
-    items.sort(key=lambda x: x.get("date") or x.get("timestamp", ""), reverse=True)
+    archives = [copy.deepcopy(result.value) for result in results
+                if result.value.get("type") == "archive"]
+    raw = {
+        str(result.value.get("session_id") or result.key): copy.deepcopy(result.value)
+        for result in results if result.value.get("type") != "archive"
+        and str(result.value.get("session_id") or result.key) not in archived_ids
+    }
+    items = archives + list(raw.values())
+    items.sort(key=_brief_sort_key, reverse=True)
     return items[:200]
 
 
@@ -1296,7 +1557,24 @@ async def write_episodic_memory(
         "correct_rate": report.score,
         "total_questions": report.total,
         "knowledge_gaps": knowledge_gaps,
+        "report_sha256": _report_sha256(report),
+        "questions_sha256": _questions_sha256(questions),
+        "source_error_ids": _source_error_ids(questions),
+        "question_type": (
+            questions[0].type if questions and len({q.type for q in questions}) == 1 else None
+        ),
     })
+    try:
+        await _run_store_io(
+            lambda: _check_learning_report_sync(
+                user_id, report, document_id, questions, check_questions=True,
+            ),
+            operation_name="check_episodic_report",
+        )
+    except MemorySessionConflictError:
+        # 兼容的 episodic-only API 对已有 session 是 no-op，不能处理重放的新正文。
+        # 公共提交和 semantic API 会拒绝该冲突，阻止产生矛盾画像。
+        return
 
     # 每个错题单独入 error_log（便于错题本 / 间隔重复）
     for g in report.grades:
@@ -1347,6 +1625,225 @@ async def write_episodic_memory(
             "source_error_id": source_error_id,
         })
 
+def _tool_grade_event_digest(
+    user_id: str,
+    document_id: str,
+    score: float,
+    gaps: list[str],
+    grade_digest: str,
+) -> str:
+    canonical = json.dumps(
+        {
+            "user_id": user_id,
+            "document_id": document_id,
+            "score": round(float(score), 3),
+            "gaps": [str(g).strip() for g in gaps if g and str(g).strip()],
+            "grade_digest": grade_digest,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _apply_tool_grade_event_record_sync(user_id: str, record: dict) -> dict:
+    """Apply one persisted pending tool_grade_event record idempotently inside the user lock."""
+    event_id = str(record["event_id"])
+    document_id = str(record["document_id"])
+    score = float(record["score"])
+    gaps = list(record.get("gaps") or [])
+    observed_at = str(record["observed_at"])
+
+    mastery = _update_mastery_sync(
+        user_id,
+        document_id,
+        score,
+        session_id=event_id,
+        observed_at=observed_at,
+    )
+    if gaps:
+        _append_weak_points_sync(
+            user_id,
+            gaps,
+            document_id,
+            session_id=event_id,
+            observed_at=observed_at,
+        )
+    response = {
+        "user_id": user_id,
+        "document_id": document_id,
+        "score": round(float(score), 3),
+        "mastery": mastery,
+        "weak_points_added": gaps,
+        "mode": "memory_bank_update",
+        "event_id": event_id,
+    }
+    completed = {
+        **copy.deepcopy(record),
+        "status": "complete",
+        "response": copy.deepcopy(response),
+        "completed_at": _now_iso(),
+    }
+    store.put(_bank_ns(user_id, TOOL_GRADE_EVENTS_BANK), event_id, completed)
+    return response
+
+
+def _repair_pending_tool_grade_events_sync(
+    user_id: str,
+    *,
+    skip_event_id: str | None = None,
+) -> int:
+    """Repair any pending single-question grade events for this user using stored immutable payloads."""
+    namespace = _bank_ns(user_id, TOOL_GRADE_EVENTS_BANK)
+    items = _search_all_items(namespace)
+    pending = [
+        item.value
+        for item in items
+        if isinstance(item.value, dict)
+        and item.value.get("status") == "pending"
+        and item.key != skip_event_id
+    ]
+    if not pending:
+        return 0
+    pending.sort(
+        key=lambda rec: (str(rec.get("observed_at") or ""), str(rec.get("event_id") or ""))
+    )
+    repaired = 0
+    for record in pending:
+        _apply_tool_grade_event_record_sync(user_id, record)
+        repaired += 1
+    return repaired
+
+
+def _commit_tool_grade_event_sync(
+    *,
+    user_id: str,
+    document_id: str,
+    score: float,
+    gaps: list[str],
+    event_id: str,
+    grade_digest: str,
+    observed_at: str,
+    logical_session_id: str,
+    grade_call_id: str,
+) -> dict:
+    if not isinstance(event_id, str) or not event_id.startswith(TOOL_GRADE_EVENT_PREFIX):
+        raise ValueError("tool grade event_id must carry the tge_ prefix")
+    if not isinstance(observed_at, str) or not observed_at.strip():
+        raise ValueError("tool grade event requires an initial observed_at timestamp")
+
+    cleaned_gaps = [str(g).strip() for g in gaps if g and str(g).strip()]
+    normalized_score = 0.0 if float(score) == 0 else float(score)
+    payload_digest = _tool_grade_event_digest(
+        user_id,
+        document_id,
+        normalized_score,
+        cleaned_gaps,
+        grade_digest,
+    )
+    namespace = _bank_ns(user_id, TOOL_GRADE_EVENTS_BANK)
+
+    with _store_access_lock():
+        existing_item = store.get(namespace, event_id)
+        if existing_item is not None:
+            existing = copy.deepcopy(existing_item.value)
+            if (
+                existing.get("payload_digest") != payload_digest
+                or existing.get("document_id") != document_id
+                or existing.get("user_id") != user_id
+            ):
+                raise MemorySessionConflictError(
+                    "tool grade event conflicts with retained event payload"
+                )
+            if existing.get("status") == "complete" and isinstance(
+                existing.get("response"), dict
+            ):
+                return copy.deepcopy(existing["response"])
+            _repair_pending_tool_grade_events_sync(user_id, skip_event_id=event_id)
+            return _apply_tool_grade_event_record_sync(user_id, existing)
+
+        # Repair any earlier pending events before admitting a new write; if
+        # repair fails, fail closed so new conflicting writes cannot advance.
+        _repair_pending_tool_grade_events_sync(user_id, skip_event_id=event_id)
+
+        pending_record = {
+            "event_id": event_id,
+            "user_id": user_id,
+            "document_id": document_id,
+            "logical_session_id": logical_session_id,
+            "grade_call_id": grade_call_id,
+            "score": round(normalized_score, 3),
+            "gaps": cleaned_gaps,
+            "grade_digest": grade_digest,
+            "payload_digest": payload_digest,
+            "observed_at": observed_at,
+            "status": "pending",
+            "response": None,
+        }
+        store.put(namespace, event_id, pending_record)
+        return _apply_tool_grade_event_record_sync(user_id, pending_record)
+
+
+async def commit_tool_grade_event(
+    *,
+    user_id: str,
+    document_id: str,
+    score: float,
+    gaps: list[str],
+    event_id: str,
+    grade_digest: str,
+    observed_at: str,
+    logical_session_id: str,
+    grade_call_id: str,
+    persist_fn: Callable[[], Awaitable[bool]] | None = None,
+) -> dict:
+    """Commit one single-question tool grade event with provenance, idempotency, and B1 durability."""
+    if DATABASE_URL:
+        result: list[dict] = []
+
+        def operation() -> None:
+            result.append(
+                _commit_tool_grade_event_sync(
+                    user_id=user_id,
+                    document_id=document_id,
+                    score=score,
+                    gaps=gaps,
+                    event_id=event_id,
+                    grade_digest=grade_digest,
+                    observed_at=observed_at,
+                    logical_session_id=logical_session_id,
+                    grade_call_id=grade_call_id,
+                )
+            )
+
+        await _run_store_io(
+            lambda: _run_with_postgres_session_archive_lock(
+                user_id,
+                DATABASE_URL,
+                operation,
+            ),
+            operation_name="commit_tool_grade_event",
+        )
+        response = result[0]
+    else:
+        response = _commit_tool_grade_event_sync(
+            user_id=user_id,
+            document_id=document_id,
+            score=score,
+            gaps=gaps,
+            event_id=event_id,
+            grade_digest=grade_digest,
+            observed_at=observed_at,
+            logical_session_id=logical_session_id,
+            grade_call_id=grade_call_id,
+        )
+
+    await ensure_durable_memory_persistence(persist_fn=persist_fn)
+    return response
+
+
 def _update_semantic_memory_sync(
     user_id: str,
     report: GradingReport,
@@ -1354,19 +1851,33 @@ def _update_semantic_memory_sync(
 ) -> None:
     """在一个用户级临界区中提交幂等 mastery 与可重试 weak-points。"""
     with _store_access_lock():
+        _repair_pending_tool_grade_events_sync(user_id)
+        source = _check_learning_report_sync(user_id, report, document_id)
         _update_mastery_sync(
             user_id,
             document_id,
             report.score,
             session_id=report.session_id,
         )
-        new_gaps = [
-            grade.knowledge_gap
-            for grade in report.grades
-            if not grade.is_correct and grade.knowledge_gap
-        ]
+        new_gaps = []
+        for grade in report.grades:
+            if grade.is_correct or not grade.knowledge_gap:
+                continue
+            error = store.get(
+                _bank_ns(user_id, "error_log"),
+                (source or {}).get("source_error_ids", {}).get(str(grade.index))
+                or f"{report.session_id}:{grade.index}",
+            )
+            observed_at = (source or {}).get("timestamp") or ""
+            resolved_at = (
+                error.value.get("last_resolved_at") or error.value.get("resolved_at")
+            ) if error else None
+            if not resolved_at or (observed_at and observed_at > resolved_at):
+                new_gaps.append(grade.knowledge_gap)
         if new_gaps:
-            _append_weak_points_sync(user_id, new_gaps, document_id)
+            _append_weak_points_sync(
+                user_id, new_gaps, document_id, session_id=report.session_id,
+            )
 
 
 async def update_semantic_memory(user_id: str, report: GradingReport, document_id: str) -> None:
@@ -1396,6 +1907,22 @@ async def persist_memory_snapshot() -> bool:
             type(exc).__name__,
         )
         return False
+
+
+async def ensure_durable_memory_persistence(
+    *,
+    persist_fn: Callable[[], Awaitable[bool]] | None = None,
+) -> None:
+    """Enforce backend-appropriate durable persistence before confirming a write.
+
+    Local InMemoryStore mode requires a confirmed snapshot flush (True).
+    PostgreSQL mode relies on the Store write itself succeeding, where the
+    local snapshot helper legitimately returns False (no-op).
+    """
+    fn = persist_memory_snapshot if persist_fn is None else persist_fn
+    snapshot_written = await fn()
+    if not DATABASE_URL and not snapshot_written:
+        raise RuntimeError("learner-memory snapshot was not persisted")
 
 
 async def _complete_memory_commit(operation: Awaitable[None]) -> None:
@@ -1471,7 +1998,26 @@ async def commit_learning_memory(
             document_id,
             questions=questions,
         )
+        await _run_store_io(
+            lambda: _check_learning_report_sync(
+                user_id, report, document_id, questions, check_questions=True,
+            ),
+            operation_name="check_learning_report",
+        )
         await update_semantic_memory(user_id, report, document_id)
+        question_types = {q.type for q in questions or []}
+        try:
+            await consolidate_session_extras(
+                user_id, report, document_id,
+                question_type=next(iter(question_types)) if len(question_types) == 1 else None,
+                session_id=report.session_id,
+                persist=False,
+            )
+        except Exception as exc:
+            logger.warning(
+                "learner-memory optional consolidation failed: error_type=%s",
+                type(exc).__name__,
+            )
         if after_write is not None:
             try:
                 await after_write()
@@ -1481,9 +2027,7 @@ async def commit_learning_memory(
                     type(exc).__name__,
                 )
         await maybe_archive_session_briefs(user_id)
-        snapshot_written = await persist_memory_snapshot()
-        if not DATABASE_URL and not snapshot_written:
-            raise RuntimeError("learner-memory snapshot was not persisted")
+        await ensure_durable_memory_persistence()
         if on_core_written is not None:
             on_core_written()
 
@@ -1493,83 +2037,102 @@ async def commit_learning_memory(
 async def consolidate_session_extras(user_id: str, report: GradingReport, document_id: str,
                                      history: list[dict] | None = None,
                                      question_type: str | None = None,
-                                     session_id: str | None = None) -> dict:
-    """会话结束的增量 consolidation（adapt_writer 之外），全程零 LLM。
+                                     session_id: str | None = None,
+                                     *, persist: bool = True) -> dict:
+    """按文档推断可修正的教学建议；不覆盖已保存设置，失败不阻断核心记忆。
 
-    与 adapt_writer 分工（避免重复写）：
-      adapt_writer 已写 mastery(EMA) / weak_points / session_briefs / error_log / decision_log；
-      这里只补它没做的两件事：
-        ① 填 preferences "只读不写" 缺口：从 report + history 规则推断偏好并 update_preferences
-        ② 刷新可读"学习者画像卡"存入 preferences.profile_card（随快照持久、供前端/注入展示）
-      最后落盘本机快照（仅 InMemoryStore；Postgres no-op）。
-
-    全程 fail-soft：任一步异常都不抛出（grader_worker 已在外层 try，这里再兜一层）。
-    返回写入的 preferences patch（便于 grader_worker 回填 state / 测试断言）。
-
-    延迟导入 preference_learning / memory_context / memory_persist：避免与本模块的模块级循环依赖。
+    公共提交路径提供持久化屏障；兼容独立调用默认仍刷新快照。Tutor 的再次调用
+    按 session 去重。没有可追溯 brief 的旧调用可使用传入 history，但不伪造来源。
     """
     from services.memory_context import build_profile_card
     from services.preference_learning import infer_preferences
 
     patch: dict = {}
-    applied = True
-    # ① 偏好推断 → 填 preferences 只读不写缺口。Tutor 重放按 session 幂等。
     try:
-        if session_id:
-            def apply_once(current: dict | None) -> tuple[dict, tuple[dict, bool]]:
-                current = current or {}
-                applied_sessions = list(current.get("_consolidated_sessions") or [])
-                if session_id in applied_sessions:
-                    return current, ({}, False)
-                inferred = infer_preferences(
-                    report,
-                    history or [],
-                    current,
-                    question_type=question_type,
-                )
-                updated = {**current, **inferred}
-                applied_sessions.append(session_id)
-                updated["_consolidated_sessions"] = applied_sessions
-                updated["last_updated"] = _now_iso()
-                return updated, (inferred, True)
+        await _maybe_migrate_legacy(user_id)
+        effective_session_id = session_id or report.session_id
 
-            patch, applied = await mutate_bank_state(
-                user_id,
-                "preferences",
-                apply_once,
+        def apply_once(current: dict | None) -> tuple[dict, tuple[dict, bool]]:
+            current = current or {}
+            signals = copy.deepcopy(current.get("learning_signals") or {})
+            previous = signals.get(document_id) or {}
+            applied_sessions = list(previous.get("_applied_session_ids")
+                                    or previous.get("source_session_ids") or [])
+            if effective_session_id in applied_sessions:
+                return current, ({}, False)
+            # 与状态修改共用用户锁，避免并发提交用旧的历史快照覆盖新建议。
+            all_briefs = _get_session_briefs_sync(user_id, document_id)
+            briefs = all_briefs[:3]
+            evidence = [
+                {"score": brief.get("correct_rate"),
+                 "knowledge_gaps": brief.get("knowledge_gaps") or []}
+                for brief in reversed(briefs)
+            ] if briefs else history or []
+            inferred = infer_preferences(
+                report, evidence, previous, question_type=question_type,
             )
-        else:
-            current = await get_preferences(user_id)
-            patch = infer_preferences(
-                report,
-                history or [],
-                current,
-                question_type=question_type,
-            )
-            if patch:
-                await update_preferences(user_id, patch)
+            type_perf = {}
+            for brief in reversed(all_briefs):
+                kind = brief.get("question_type")
+                if kind not in {"choice", "true_false", "short_answer"}:
+                    continue
+                before = type_perf.get(kind)
+                score = brief["correct_rate"]
+                type_perf[kind] = {
+                    "n": before["n"] + 1 if before else 1,
+                    "avg": round(before["avg"] * 0.6 + score * 0.4, 3) if before else score,
+                }
+            if type_perf:
+                inferred["type_perf"] = type_perf
+                eligible = {k: v for k, v in type_perf.items() if v["n"] >= 2}
+                inferred["strongest_type"] = (
+                    max(eligible, key=lambda k: eligible[k]["avg"]) if eligible else None
+                )
+            retained_ids = {
+                str(item.value.get("session_id") or item.key)
+                for item in _search_all_items(
+                    _bank_ns(user_id, "session_sources"),
+                    event_filter={"document_id": document_id},
+                )
+            }
+            applied_sessions.append(effective_session_id)
+            ts = _now_iso()
+            signals[document_id] = {
+                **previous, **inferred,
+                "kind": "inferred",
+                "document_id": document_id,
+                "_applied_session_ids": applied_sessions,
+                "source_session_ids": [b["session_id"] for b in reversed(all_briefs)
+                                       if b.get("session_id") in retained_ids],
+                "evidence_kind": "retained_history" if briefs else "legacy_history",
+                "recent_session_ids": [b["session_id"] for b in reversed(briefs)
+                                       if b.get("session_id")],
+                "rule_version": 1,
+                "last_updated": ts,
+            }
+            return {**current, "learning_signals": signals, "last_updated": ts}, (inferred, True)
+
+        patch, _ = await mutate_bank_state(user_id, "preferences", apply_once)
     except Exception as e:
         logger.warning(
             "[consolidate] infer/update preferences 失败: error_type=%s",
             type(e).__name__,
         )
 
-    if not applied:
-        return patch
-
-    # ② 刷新画像卡（在偏好更新之后构建，含最新 preferred_*）
     try:
-        card = await build_profile_card(user_id)
+        card = await build_profile_card(user_id, document_id=document_id)
         if card:
-            await update_preferences(user_id, {"profile_card": card})
+            await update_preferences(user_id, {
+                "profile_card": card, "profile_card_document_id": document_id,
+            })
     except Exception as e:
         logger.warning(
             "[consolidate] build/store profile_card 失败: error_type=%s",
             type(e).__name__,
         )
 
-    # ③ 本机快照落盘（原子写；Postgres 后端 no-op）
-    await persist_memory_snapshot()
+    if persist:
+        await persist_memory_snapshot()
 
     return patch
 
@@ -1634,6 +2197,8 @@ def _archive_session_briefs_unlocked(user_id: str) -> None:
         if result.value.get("type") == "archive":
             continue
         session_id = str(result.value.get("session_id") or result.key)
+        # 旧版本写入的 raw brief 也必须在删除前留下原件。
+        _preserve_session_source_sync(user_id, result.key, result.value)
         if session_id in archived_ids:
             # archive 先写后删；若上次进程在删除途中退出，这里完成清理。
             store.delete(namespace, result.key)
@@ -1655,6 +2220,8 @@ def _archive_session_briefs_unlocked(user_id: str) -> None:
 
     episodes = [(result.key, result.value) for result in to_archive]
     archive_entry = _aggregate_episodes(episodes)
+    archive_entry["source_bank"] = "session_sources"
+    archive_entry["source_session_ids"] = archive_entry["session_ids"]
     digest = hashlib.sha256(
         "\x1f".join(archive_entry["session_ids"]).encode("utf-8")
     ).hexdigest()[:20]

@@ -16,7 +16,7 @@ import hashlib
 import json
 import re
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal, Optional
 
 from pydantic import (
@@ -30,9 +30,17 @@ from pydantic import (
 from models.knowledge_evidence import KnowledgeRunState
 
 from services.citations import EvidenceChunk, EvidenceRegistry
+from services.context_control import is_valid_projected_profile_payload
 from services.injection import check_output_leak
 from services.react_controls import CONTROL_TOOL_NAMES
 from services.tool_registry import tool_registry
+from services.tool_scope import (
+    PROVENANCE_REQUIRED_TOOLS,
+    TOOL_GRADE_EVENT_PREFIX,
+    MemoryScopeMode,
+    _valid_scope_value,
+    canonical_grade_digest,
+)
 
 # 同一个上限同时约束"能执行几轮"和"快照能存几轮"。分开定义迟早会漂移，
 # 变成跑得完却存不下的会话。
@@ -61,6 +69,12 @@ class AutonomousSession:
     untrusted_content: bool = False
     # 本次运行已用掉唯一一次联网（search_document 的 include_web），结果如何都算。
     web_search_attempted: bool = False
+    # 学习记忆范围状态机与可信工具来源（独立于原始 document_id 检索约束）。
+    memory_mode: Optional[MemoryScopeMode] = None
+    effective_document_id: Optional[str] = None
+    scope_version: int = 0
+    logical_session_id: Optional[str] = None
+    tool_result_provenance: dict[str, dict[str, object]] = field(default_factory=dict)
 
 
 class StepRecord(BaseModel):
@@ -231,6 +245,62 @@ class _EvidenceChunkPayload(BaseModel):
         return data
 
 
+class _ToolResultProvenancePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    tool_name: str = Field(min_length=1, max_length=128)
+    subject: str = Field(min_length=1, max_length=128)
+    memory_mode: Literal["undecided", "global", "document"]
+    document_id: Optional[str] = Field(default=None, max_length=512)
+    scope_version: int = Field(ge=0)
+    grade_event_id: Optional[str] = Field(default=None, max_length=128)
+    grade_digest: Optional[str] = Field(default=None, max_length=64)
+    observed_at: Optional[str] = Field(default=None, max_length=64)
+    logical_session_id: Optional[str] = Field(default=None, max_length=128)
+
+    @model_serializer(mode="wrap")
+    def omit_optional_grade_fields(self, handler):
+        data = handler(self)
+        for key in ("grade_event_id", "grade_digest", "observed_at", "logical_session_id"):
+            if data.get(key) is None:
+                data.pop(key, None)
+        return data
+
+    @model_validator(mode="after")
+    def validate_scope_fields(self):
+        if self.memory_mode == "document":
+            if not _valid_scope_value(self.document_id, max_length=512):
+                raise ValueError("document provenance requires a valid document_id")
+        elif self.document_id is not None:
+            raise ValueError("non-document provenance must not carry document_id")
+        grade_fields = (
+            self.grade_event_id,
+            self.grade_digest,
+            self.observed_at,
+            self.logical_session_id,
+        )
+        if any(field is not None for field in grade_fields):
+            if self.tool_name != "grade_answer" or self.memory_mode != "document":
+                raise ValueError(
+                    "grade event provenance is only valid for document-mode grade_answer"
+                )
+            if not all(isinstance(field, str) and field.strip() for field in grade_fields):
+                raise ValueError(
+                    "grade event provenance fields must all be present and non-blank"
+                )
+            if not self.grade_event_id.startswith(TOOL_GRADE_EVENT_PREFIX):
+                raise ValueError("grade_event_id must use the tool grade event prefix")
+            if re.fullmatch(r"[0-9a-f]{64}", self.grade_digest) is None:
+                raise ValueError("grade_digest must be a 64-char hex sha256")
+            if not _valid_scope_value(self.logical_session_id, max_length=128):
+                raise ValueError("grade provenance logical_session_id is invalid")
+        elif self.tool_name == "grade_answer" and self.memory_mode == "document":
+            raise ValueError(
+                "document-mode grade_answer provenance requires server-minted grade_event_id"
+            )
+        return self
+
+
 class _AutonomousSessionPayload(BaseModel):
     """Versioned JSON boundary for durable pause snapshots."""
 
@@ -258,6 +328,15 @@ class _AutonomousSessionPayload(BaseModel):
     untrusted_content: bool = False
     # 暂停前本次运行是否已发起过联网检索；续跑后不再提供 include_web。
     web_search_attempted: bool = False
+    # 学习记忆范围状态机与工具结果服务端来源。
+    memory_mode: Literal["undecided", "global", "document"] | None = None
+    effective_document_id: Optional[str] = Field(default=None, max_length=512)
+    scope_version: int = Field(default=0, ge=0)
+    logical_session_id: Optional[str] = Field(default=None, max_length=128)
+    tool_result_provenance: dict[str, _ToolResultProvenancePayload] = Field(
+        default_factory=dict,
+        max_length=256,
+    )
 
     @model_validator(mode="after")
     def validate_pause_boundary(self):
@@ -276,6 +355,39 @@ class _AutonomousSessionPayload(BaseModel):
                 raise ValueError("knowledge snapshot has invalid authority")
             if self.semantic_reservation_digests:
                 raise ValueError("knowledge snapshot must not contain write reservations")
+            if (
+                self.memory_mode is not None
+                or self.effective_document_id is not None
+                or self.scope_version != 0
+                or self.logical_session_id is not None
+                or self.tool_result_provenance
+            ):
+                raise ValueError("knowledge snapshot must not contain learner memory scope")
+        else:
+            if self.memory_mode is None:
+                if (
+                    self.effective_document_id is not None
+                    or self.scope_version != 0
+                    or self.logical_session_id is not None
+                    or self.tool_result_provenance
+                ):
+                    raise ValueError("memory scope fields require an explicit memory_mode")
+            else:
+                if self.logical_session_id is not None and not _valid_scope_value(
+                    self.logical_session_id, max_length=128
+                ):
+                    raise ValueError("logical_session_id is invalid")
+                if self.document_id is not None:
+                    if (
+                        self.memory_mode != "document"
+                        or self.effective_document_id != self.document_id
+                    ):
+                        raise ValueError("bound snapshot memory scope mismatches document_id")
+                elif self.memory_mode == "document":
+                    if not _valid_scope_value(self.effective_document_id, max_length=512):
+                        raise ValueError("document memory_mode requires effective_document_id")
+                elif self.effective_document_id is not None:
+                    raise ValueError("non-document memory_mode must not carry effective_document_id")
         for tool_name, digest in self.semantic_reservation_digests:
             if not tool_name or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
                 raise ValueError("semantic reservation digest is invalid")
@@ -302,6 +414,67 @@ class _AutonomousSessionPayload(BaseModel):
             for evidence in self.evidence_registry.values()
         ):
             raise ValueError("evidence registry escapes the persisted document scope")
+
+        # Validate persisted profile/memory tool messages and provenance proofs.
+        call_tools: dict[str, str] = {}
+        for message in self.messages:
+            if not isinstance(message, dict):
+                continue
+            if message.get("role") == "assistant":
+                for tool_call in message.get("tool_calls") or []:
+                    if not isinstance(tool_call, dict):
+                        continue
+                    call_id = tool_call.get("id")
+                    function = tool_call.get("function")
+                    tool_name = function.get("name") if isinstance(function, dict) else None
+                    if isinstance(call_id, str) and call_id and isinstance(tool_name, str) and tool_name:
+                        call_tools[call_id] = tool_name
+            elif message.get("role") == "tool":
+                call_id = message.get("tool_call_id")
+                tool_name = call_tools.get(call_id) if isinstance(call_id, str) else None
+                if tool_name not in PROVENANCE_REQUIRED_TOOLS:
+                    continue
+                content = message.get("content")
+                if not isinstance(content, str):
+                    continue
+                try:
+                    parsed = json.loads(content)
+                except (json.JSONDecodeError, TypeError):
+                    continue
+                if isinstance(parsed, dict) and "error" in parsed:
+                    continue
+                if tool_name == "get_user_profile" and not is_valid_projected_profile_payload(parsed):
+                    raise ValueError("legacy snapshot contains unprojected learner profile")
+                if self.memory_mode is None or call_id not in self.tool_result_provenance:
+                    raise ValueError("session snapshot is missing tool scope provenance")
+                if tool_name == "grade_answer":
+                    prov = self.tool_result_provenance[call_id]
+                    if prov.grade_digest is not None:
+                        if (
+                            not isinstance(parsed, dict)
+                            or canonical_grade_digest(parsed) != prov.grade_digest
+                        ):
+                            raise ValueError("grade_answer snapshot payload digest mismatch")
+
+        for call_id, prov in self.tool_result_provenance.items():
+            if call_tools.get(call_id) != prov.tool_name:
+                raise ValueError("tool result provenance does not match persisted tool calls")
+            if prov.subject != self.user_id:
+                raise ValueError("tool result provenance subject mismatch")
+            if prov.scope_version > self.scope_version:
+                raise ValueError("tool result provenance version exceeds session scope version")
+            if prov.logical_session_id is not None:
+                if (
+                    self.logical_session_id is None
+                    or prov.logical_session_id != self.logical_session_id
+                ):
+                    raise ValueError("grade provenance logical_session_id mismatch")
+            if prov.memory_mode == "document":
+                if self.memory_mode != "document" or prov.document_id != self.effective_document_id:
+                    raise ValueError("tool result provenance conflicts with session document scope")
+            elif prov.memory_mode == "global":
+                if self.memory_mode != "global":
+                    raise ValueError("global tool result provenance cannot coexist with non-global scope")
 
         question = pending_ask_question(
             self.messages, self.pending_ask_call_id
@@ -386,7 +559,7 @@ def _sanitize_snapshot_messages(
     raw_messages: list[dict[str, object]],
     pending_ask_call_id: str,
     business_tool_names: set[str] | None = None,
-) -> tuple[list[dict[str, object]], str]:
+) -> tuple[list[dict[str, object]], str, dict[str, str]]:
     """Return the minimum safe tool-call history needed for HITL resume."""
 
     messages = deepcopy(raw_messages)
@@ -492,11 +665,23 @@ def _sanitize_snapshot_messages(
             and raw_call_id in unknown_call_ids
         ) or (isinstance(content, str) and check_output_leak(content)[0]):
             message["content"] = '{"error":"blocked_tool"}'
-    return messages, safe_pending_ask_call_id
+    return messages, safe_pending_ask_call_id, redacted_ids
+
+
+def _remap_provenance(
+    raw_provenance: dict[str, dict[str, object]] | None,
+    redacted_ids: dict[str, str],
+) -> dict[str, dict[str, object]]:
+    if not raw_provenance:
+        return {}
+    return {
+        redacted_ids.get(call_id, call_id): deepcopy(entry)
+        for call_id, entry in raw_provenance.items()
+    }
 
 
 def session_to_payload(session: AutonomousSession) -> dict:
-    messages, pending_ask_call_id = _sanitize_snapshot_messages(
+    messages, pending_ask_call_id, redacted_ids = _sanitize_snapshot_messages(
         session.messages, session.pending_ask_call_id,
         session.knowledge_state.tool_names() if session.knowledge_state else None,
     )
@@ -509,6 +694,7 @@ def session_to_payload(session: AutonomousSession) -> dict:
         snapshot_steps,
         list(session.semantic_reservation_digests),
     )
+    remapped_provenance = _remap_provenance(session.tool_result_provenance, redacted_ids)
     payload = _AutonomousSessionPayload(
         schema_version=_SESSION_SCHEMA_VERSION,
         messages=messages,
@@ -537,6 +723,14 @@ def session_to_payload(session: AutonomousSession) -> dict:
         ),
         untrusted_content=session.untrusted_content,
         web_search_attempted=session.web_search_attempted,
+        memory_mode=session.memory_mode,
+        effective_document_id=session.effective_document_id,
+        scope_version=session.scope_version,
+        logical_session_id=session.logical_session_id,
+        tool_result_provenance={
+            call_id: _ToolResultProvenancePayload.model_validate(entry)
+            for call_id, entry in remapped_provenance.items()
+        },
     )
     data = payload.model_dump(mode="json")
     # 未受污染时不写这个键：旧版本按 extra="forbid" 读快照，回滚后这些
@@ -546,6 +740,14 @@ def session_to_payload(session: AutonomousSession) -> dict:
     # 同理：没联网过的会话（联网开关关闭时总是如此）快照格式不变。
     if not data["web_search_attempted"]:
         del data["web_search_attempted"]
+    if data["memory_mode"] is None:
+        del data["memory_mode"]
+        del data["effective_document_id"]
+        del data["scope_version"]
+        del data["logical_session_id"]
+        del data["tool_result_provenance"]
+    elif data.get("logical_session_id") is None:
+        data.pop("logical_session_id", None)
     return data
 
 
@@ -572,10 +774,14 @@ def session_from_payload(
     if source_schema_version in {1, 2}:
         migrated["registry_sha256"] = current_registry_sha256()
         migrated["semantic_reservation_digests"] = []
-    migrated["messages"], migrated["pending_ask_call_id"] = _sanitize_snapshot_messages(
+    migrated["messages"], migrated["pending_ask_call_id"], redacted_ids = _sanitize_snapshot_messages(
         snapshot.messages, snapshot.pending_ask_call_id,
         snapshot.knowledge_state.tool_names() if snapshot.knowledge_state else None,
     )
+    if migrated.get("tool_result_provenance"):
+        migrated["tool_result_provenance"] = _remap_provenance(
+            migrated["tool_result_provenance"], redacted_ids
+        )
     migrated["steps"] = [
         step.model_dump(mode="json") for step in public_steps(
             snapshot.steps,
@@ -608,4 +814,12 @@ def session_from_payload(
         ),
         untrusted_content=snapshot.untrusted_content,
         web_search_attempted=snapshot.web_search_attempted,
+        memory_mode=snapshot.memory_mode,
+        effective_document_id=snapshot.effective_document_id,
+        scope_version=snapshot.scope_version,
+        logical_session_id=snapshot.logical_session_id,
+        tool_result_provenance={
+            call_id: prov.model_dump(mode="json")
+            for call_id, prov in snapshot.tool_result_provenance.items()
+        },
     )

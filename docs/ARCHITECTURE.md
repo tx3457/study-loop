@@ -90,6 +90,41 @@ eight-round budget on top of it.
   interrupt/resume.
 - `services/memory.py` stores learner profiles, mastery, weak points, preferences,
   and session events across conversations.
+  Quiz and Agent quiz generation select weak points within the current document
+  (plus unscoped legacy points). Returning context uses document-local history;
+  its `session_count` is the global lifetime count and `document_session_count`
+  counts document records whose original detail is still available.
+  New briefs are first retained immutably in `session_sources`; the bounded
+  `session_briefs` view can aggregate older records while retaining source IDs.
+  Raw briefs from earlier versions are preserved before their next archive pass.
+  Old aggregates whose source briefs were already deleted cannot recover those
+  details, so their per-document counts remain unknown.
+  Weak points retain first/last observation, frequency and source sessions;
+  report replay does not refresh them. Correct source-error practice removes a
+  point from active recall only when no other unresolved error for that document
+  and point remains. New wrong evidence reactivates it; an old resolution replay
+  cannot hide the newer evidence. Point matching is exact trimmed text, not
+  semantic concept matching.
+  A retained report digest rejects conflicting reuse of a session identity before
+  deriving learning state. New mastery observations replay in source timestamp
+  order over the existing legacy baseline; question-type EMA is rebuilt from
+  ordered retained briefs. Late retries therefore preserve chronological EMA
+  semantics. Source-only crash windows are included in compatibility profile and
+  history reads even before the working brief projection is repaired.
+  The common learning-memory commit also derives optional document-local
+  `preferences.learning_signals`: recommended difficulty, strongest observed
+  question type and a reversible explanation recommendation, with source IDs
+  and a rule version. These are inferences, not declared preferences; they never
+  overwrite existing `preferred_*` records. Legacy records retain their original
+  values and are labeled as provenance unknown. Source history is used for the
+  recent evidence window; standalone legacy callers without source briefs can
+  still supply history, without acquiring invented source references. Replay
+  bookkeeping is separate from resolvable source references. A replay still
+  attempts to repair a missing cached profile card. Recommendation failures
+  do not discard core learning results, and the local snapshot remains the
+  completion barrier. Source retention and replay ledgers grow with learning
+  history; this design targets a personal learner rather than bounded-size
+  storage for unlimited events.
 - `services/memory_persist.py` is a local JSON snapshot fallback when PostgreSQL
   is not configured. This fallback is intentionally single-worker; multi-worker
   memory storage must configure PostgreSQL rather than share one snapshot file.

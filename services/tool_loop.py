@@ -16,12 +16,16 @@ white-list 默认来自 services.tools.allowed_tool_names()（registry 派生）
 interrupt-capable 调用方可传更窄的 business_tool_allowlist。
 LLM 调用统一走 services.llm.llm_chat（带 retry 横切）。
 """
+import asyncio
 import copy
 import json
 import logging
+import uuid
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable, Optional
 
+from services import memory
+from services.context_control import PROFILE_MAX_WEAK_POINTS, valid_unit_score
 from services.llm import llm_chat
 from services.idempotency import IdempotencyConflictError
 from services.tool_registry import (
@@ -31,7 +35,21 @@ from services.tool_registry import (
     ToolRegistry,
     tool_registry,
 )
+from services.tool_scope import (
+    GRADE_TOOLS,
+    MEMORY_LOCKING_TOOLS,
+    MEMORY_PLANNING_TOOLS,
+    MEMORY_SCOPED_TOOLS,
+    MEMORY_WRITE_TOOLS,
+    PROFILE_READ_TOOLS,
+    TOOL_GRADE_EVENT_PREFIX,
+    RequestToolScope,
+    ToolResultProvenance,
+    TrustedToolGradeContext,
+    canonical_grade_digest,
+)
 from services.tools import allowed_tool_names, dispatch_tool
+from services.vectorstore import ensure_document_available
 
 logger = logging.getLogger(__name__)
 
@@ -130,6 +148,191 @@ def _successful_tool_results(messages: list) -> dict[str, object]:
             continue
         results[name] = copy.deepcopy(parsed)
     return results
+
+
+def _successful_tool_results_with_provenance(
+    messages: list,
+    tool_scope: RequestToolScope,
+) -> dict[str, tuple[object, ToolResultProvenance]]:
+    """Resolve successful JSON results verified against server-owned provenance."""
+    call_tools: dict[str, str] = {}
+    invalid_call_ids: set[str] = set()
+    results: dict[str, tuple[object, ToolResultProvenance]] = {}
+    for message in messages:
+        role = _field(message, "role")
+        if role == "assistant":
+            for call in _field(message, "tool_calls", []) or []:
+                call_id = _field(call, "id")
+                function = _field(call, "function", {})
+                name = _field(function, "name")
+                if not call_id or not name:
+                    continue
+                if call_id in call_tools or call_id in invalid_call_ids:
+                    previous_name = call_tools.pop(call_id, None)
+                    invalid_call_ids.add(call_id)
+                    if previous_name:
+                        results.pop(previous_name, None)
+                    results.pop(name, None)
+                else:
+                    call_tools[call_id] = name
+            continue
+        if role != "tool":
+            continue
+
+        call_id = _field(message, "tool_call_id")
+        name = call_tools.get(call_id)
+        if not name:
+            continue
+        content = _field(message, "content")
+        if not isinstance(content, str):
+            results.pop(name, None)
+            continue
+        try:
+            parsed = json.loads(content)
+        except (json.JSONDecodeError, TypeError):
+            results.pop(name, None)
+            continue
+        if isinstance(parsed, dict) and "error" in parsed:
+            results.pop(name, None)
+            continue
+        provenance = tool_scope.tool_result_provenance.get(call_id)
+        if (
+            provenance is None
+            or provenance.tool_name != name
+            or provenance.subject != tool_scope.subject
+        ):
+            results.pop(name, None)
+            continue
+        results[name] = (copy.deepcopy(parsed), provenance)
+    return results
+
+
+def _merge_profile_and_update(profile: dict, update: dict) -> dict:
+    """Supplement a full scoped profile with a same-scope profile update without erasing weak points."""
+    merged = copy.deepcopy(profile)
+    updated_mastery = valid_unit_score(update.get("mastery"))
+    if updated_mastery is not None:
+        merged["mastery"] = round(updated_mastery, 3)
+        doc_id = update.get("document_id")
+        if isinstance(doc_id, str) and doc_id and isinstance(merged.get("topic_mastery"), dict):
+            merged["topic_mastery"][doc_id] = round(updated_mastery, 3)
+    added = [
+        item.strip()
+        for item in (update.get("weak_points_added") or [])
+        if isinstance(item, str) and item.strip()
+    ]
+    existing = [
+        item.strip()
+        for item in (merged.get("weak_points") or [])
+        if isinstance(item, str) and item.strip()
+    ]
+    combined = list(dict.fromkeys([*added, *existing]))[:PROFILE_MAX_WEAK_POINTS]
+    merged["weak_points"] = combined
+    if added:
+        merged["weak_points_added"] = added
+    return merged
+
+
+def _apply_scoped_argument_bindings(
+    name: str,
+    args: dict,
+    metadata,
+    prior_provenance_results: dict[str, tuple[object, ToolResultProvenance]],
+    tool_scope: RequestToolScope,
+) -> tuple[bool, str | None, TrustedToolGradeContext | None]:
+    """Bind authoritative upstream results only when subject and memory scope match."""
+
+    def matching_result(source_tool: str) -> object:
+        entry = prior_provenance_results.get(source_tool)
+        if entry is None:
+            return _MISSING
+        payload, provenance = entry
+        if (
+            provenance.subject != tool_scope.subject
+            or provenance.memory_mode != tool_scope.memory_mode
+            or provenance.document_id != tool_scope.effective_document_id
+        ):
+            return _MISSING
+        return payload
+
+    if name in MEMORY_PLANNING_TOOLS:
+        profile_payload = matching_result("get_user_profile")
+        update_payload = matching_result("update_learning_profile")
+        grade_payload = matching_result("grade_answer")
+
+        # Never let model-authored profiles or scores masquerade as trusted history.
+        if isinstance(profile_payload, dict) and isinstance(update_payload, dict):
+            trusted_profile: dict = _merge_profile_and_update(profile_payload, update_payload)
+        elif isinstance(profile_payload, dict):
+            trusted_profile = copy.deepcopy(profile_payload)
+        elif isinstance(update_payload, dict):
+            trusted_profile = copy.deepcopy(update_payload)
+        else:
+            trusted_profile = {}
+
+        if isinstance(grade_payload, dict):
+            trusted_last_result: dict = copy.deepcopy(grade_payload)
+        elif isinstance(update_payload, dict):
+            trusted_last_result = {
+                "score": update_payload.get("score"),
+                "knowledge_gaps": list(update_payload.get("weak_points_added") or []),
+            }
+        elif isinstance(profile_payload, dict):
+            trusted_last_result = {"score": profile_payload.get("mastery")}
+        else:
+            trusted_last_result = {}
+
+        args["profile"] = trusted_profile
+        args["last_result"] = trusted_last_result
+        return True, None, None
+
+    if name in MEMORY_WRITE_TOOLS:
+        target_doc = args.get("document_id")
+        grade_entry = prior_provenance_results.get("grade_answer")
+        if grade_entry is None:
+            return False, "missing_grade_event_source", None
+        grade_payload, grade_prov = grade_entry
+        if (
+            grade_prov.subject != tool_scope.subject
+            or grade_prov.memory_mode != "document"
+            or grade_prov.document_id != target_doc
+        ):
+            return False, "unbound_grade_result", None
+        if (
+            not isinstance(grade_payload, dict)
+            or not isinstance(grade_prov.grade_event_id, str)
+            or not grade_prov.grade_event_id.startswith(TOOL_GRADE_EVENT_PREFIX)
+            or not isinstance(grade_prov.grade_digest, str)
+            or not grade_prov.grade_digest
+            or not isinstance(grade_prov.observed_at, str)
+            or not grade_prov.observed_at
+            or grade_prov.logical_session_id != tool_scope.logical_session_id
+        ):
+            return False, "stale_grade_event_identity", None
+        if canonical_grade_digest(grade_payload) != grade_prov.grade_digest:
+            return False, "grade_event_payload_mismatch", None
+        args["grade_result"] = copy.deepcopy(grade_payload)
+        trusted_ctx = TrustedToolGradeContext(
+            event_id=grade_prov.grade_event_id,
+            subject=grade_prov.subject,
+            document_id=grade_prov.document_id,
+            logical_session_id=grade_prov.logical_session_id,
+            grade_call_id=grade_prov.call_id,
+            grade_digest=grade_prov.grade_digest,
+            observed_at=grade_prov.observed_at,
+        )
+        return True, None, trusted_ctx
+
+    filtered_results = {
+        tool_name: payload
+        for tool_name, (payload, provenance) in prior_provenance_results.items()
+        if (
+            provenance.subject == tool_scope.subject
+            and provenance.memory_mode == tool_scope.memory_mode
+            and provenance.document_id == tool_scope.effective_document_id
+        )
+    }
+    return _apply_argument_bindings(args, metadata, filtered_results), None, None
 
 
 def _apply_argument_bindings(args: dict, metadata, results: dict[str, object]) -> bool:
@@ -244,6 +447,8 @@ async def run_tool_round(
     on_before_tool_calls: Callable[[], Awaitable[None]] | None = None,
     on_before_tool_dispatch: Callable[[], Awaitable[None]] | None = None,
     business_tool_guard: Callable[[str, dict], Optional[str]] | None = None,
+    tool_scope: RequestToolScope | None = None,
+    document_verifier: Callable[..., Awaitable[None]] | None = None,
     registry: ToolRegistry | None = None,
     reject_truncated_output: bool = False,
     allowed_gated_arguments: frozenset[str] = frozenset(),
@@ -291,7 +496,19 @@ async def run_tool_round(
     )
     # Snapshot lineage before the provider request. Current-batch tool results
     # must never become implicit inputs to later calls in that parallel batch.
-    prior_tool_results = _successful_tool_results(list(messages))
+    round_start_scope_mode = tool_scope.memory_mode if tool_scope is not None else None
+    round_start_document_id = tool_scope.effective_document_id if tool_scope is not None else None
+    round_start_scope_version = tool_scope.version if tool_scope is not None else 0
+    prior_provenance_results = (
+        _successful_tool_results_with_provenance(list(messages), tool_scope)
+        if tool_scope is not None
+        else None
+    )
+    prior_tool_results = (
+        _successful_tool_results(list(messages))
+        if tool_scope is None
+        else {}
+    )
     replay_safe_bindings = None
     if business_tool_allowlist is not None:
         safe_modes = {EffectMode.READ_ONLY, EffectMode.IDEMPOTENT}
@@ -395,7 +612,7 @@ async def run_tool_round(
             logger.warning("[tool_loop] non-object tool arguments blocked")
             args = {}
             args_error = True
-        parsed_calls.append((tc, name, args, args_error, None, None))
+        parsed_calls.append((tc, name, args, args_error, None, None, None))
 
     outcomes: list[ToolCallOutcome] = []
 
@@ -403,13 +620,14 @@ async def run_tool_round(
     # control 与任何其他调用混用时整批拒绝，避免把 [write, ask_user/finalize]
     # 误解为“先写后暂停/结束”，也避免最终回答声称未实际发生的副作用。
     has_control = any(
-        name in control_tools for _, name, _, _, _, _ in parsed_calls
+        name in control_tools for _, name, _, _, _, _, _ in parsed_calls
     )
     guarded_calls = []
-    for tc, name, args, args_error, _, _ in parsed_calls:
+    for tc, name, args, args_error, _, _, _ in parsed_calls:
         binding_reason = None
         metadata_tool = None
         bindings_applied = False
+        trusted_grade_ctx: TrustedToolGradeContext | None = None
         can_bind = (
             not args_error
             and name not in control_tools
@@ -437,16 +655,23 @@ async def run_tool_round(
             and name not in control_tools
             and name in allowed
             and binding_reason is None
-            and business_tool_guard is not None
+            and (business_tool_guard is not None or tool_scope is not None)
         )
         if can_reach_guard:
             try:
                 # Check the model-authored scope before authoritative bindings
-                # can replace an attempted cross-user/document argument.
-                guard_reason = business_tool_guard(
-                    name,
-                    copy.deepcopy(args),
-                )
+                # or server-side document injection can replace an attempted
+                # cross-user/document or invalid argument.
+                if business_tool_guard is not None:
+                    guard_reason = business_tool_guard(
+                        name,
+                        copy.deepcopy(args),
+                    )
+                if guard_reason is None and tool_scope is not None:
+                    guard_reason = tool_scope.check_call(
+                        name,
+                        copy.deepcopy(args),
+                    )
             except Exception as exc:
                 logger.warning(
                     "[tool_loop] business tool guard failed closed: "
@@ -455,20 +680,62 @@ async def run_tool_round(
                     type(exc).__name__,
                 )
                 guard_reason = "business_tool_guard_error"
-        if guard_reason is None and metadata_tool is not None:
-            bindings_applied = _apply_argument_bindings(
-                args,
-                metadata_tool.metadata,
-                prior_tool_results,
-            )
+        # Fill omitted document_id ONLY for profile read tools in document mode.
+        if (
+            guard_reason is None
+            and not (has_control and len(parsed_calls) > 1)
+            and not args_error
+            and name in PROFILE_READ_TOOLS
+            and name in allowed
+            and binding_reason is None
+            and tool_scope is not None
+            and tool_scope.memory_mode == "document"
+            and "document_id" not in args
+        ):
+            args["document_id"] = tool_scope.effective_document_id
+            bindings_applied = True
+        is_tainted_write = (
+            run_id is not None
+            and active_registry.has_untrusted_content(run_id)
+            and metadata_tool is not None
+            and metadata_tool.metadata.effect_mode in {EffectMode.NON_IDEMPOTENT, EffectMode.UNKNOWN}
+        )
+        if guard_reason is None and metadata_tool is not None and not is_tainted_write:
+            if tool_scope is not None and prior_provenance_results is not None:
+                scoped_bound, scoped_reason, trusted_grade_ctx = _apply_scoped_argument_bindings(
+                    name,
+                    args,
+                    metadata_tool.metadata,
+                    prior_provenance_results,
+                    tool_scope,
+                )
+                bindings_applied = bindings_applied or scoped_bound
+                if scoped_reason is not None:
+                    guard_reason = scoped_reason
+                    trusted_grade_ctx = None
+            else:
+                bindings_applied = (
+                    _apply_argument_bindings(
+                        args,
+                        metadata_tool.metadata,
+                        prior_tool_results,
+                    )
+                    or bindings_applied
+                )
         if can_reach_guard and guard_reason is None and bindings_applied:
             try:
                 # Re-check the effective server-bound arguments so neither the
                 # model nor transcript lineage can bypass request scope.
-                guard_reason = business_tool_guard(
-                    name,
-                    copy.deepcopy(args),
-                )
+                if business_tool_guard is not None:
+                    guard_reason = business_tool_guard(
+                        name,
+                        copy.deepcopy(args),
+                    )
+                if guard_reason is None and tool_scope is not None:
+                    guard_reason = tool_scope.check_call(
+                        name,
+                        copy.deepcopy(args),
+                    )
             except Exception as exc:
                 logger.warning(
                     "[tool_loop] effective business tool guard failed closed: "
@@ -484,8 +751,102 @@ async def run_tool_round(
             args_error,
             guard_reason,
             binding_reason,
+            trusted_grade_ctx,
         ))
     parsed_calls = guarded_calls
+
+    # Async batch precheck for learning-memory scope locking (after final args
+    # are formed, before any handler or write reservation runs).
+    ownership_checked = False
+    if tool_scope is not None and not (has_control and len(parsed_calls) > 1):
+        tainted_run = run_id is not None and active_registry.has_untrusted_content(run_id)
+        batch_memory_targets: set[tuple[str, str | None]] = set()
+        for _, name, args, args_error, guard_reason, binding_reason, _ in parsed_calls:
+            if (
+                args_error
+                or guard_reason is not None
+                or binding_reason is not None
+                or name in control_tools
+                or name not in allowed
+                or name not in MEMORY_LOCKING_TOOLS
+            ):
+                continue
+            tool_obj = active_registry.get(name)
+            if (
+                tainted_run
+                and tool_obj is not None
+                and tool_obj.metadata.effect_mode in {EffectMode.NON_IDEMPOTENT, EffectMode.UNKNOWN}
+            ):
+                # Do not probe document storage or alter scope for a write already tainted.
+                continue
+            if name in PROFILE_READ_TOOLS:
+                if "document_id" in args and isinstance(args["document_id"], str):
+                    batch_memory_targets.add(("document", args["document_id"]))
+                else:
+                    batch_memory_targets.add(("global", None))
+            elif isinstance(args.get("document_id"), str) and args["document_id"].strip():
+                batch_memory_targets.add(("document", args["document_id"]))
+
+        batch_memory_block_reason: str | None = None
+        if len(batch_memory_targets) > 1:
+            batch_memory_block_reason = "memory_scope_batch_conflict"
+        elif len(batch_memory_targets) == 1:
+            target_mode, target_doc = next(iter(batch_memory_targets))
+            if tool_scope.memory_mode == "undecided":
+                expected_version = tool_scope.version
+                if target_mode == "document":
+                    verifier = (
+                        document_verifier
+                        if document_verifier is not None
+                        else ensure_document_available
+                    )
+                    try:
+                        await verifier(target_doc, owner_id=tool_scope.subject)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning(
+                            "[tool_loop] dynamic document verification failed: error_type=%s",
+                            type(exc).__name__,
+                        )
+                        batch_memory_block_reason = "memory_document_unavailable"
+                    else:
+                        if on_before_tool_calls is not None:
+                            await on_before_tool_calls()
+                            ownership_checked = True
+                        if not tool_scope.lock_document(
+                            target_doc, expected_version=expected_version
+                        ):
+                            batch_memory_block_reason = "memory_scope_version_conflict"
+                else:
+                    if on_before_tool_calls is not None:
+                        await on_before_tool_calls()
+                        ownership_checked = True
+                    if not tool_scope.lock_global(expected_version=expected_version):
+                        batch_memory_block_reason = "memory_scope_version_conflict"
+            elif tool_scope.memory_mode == "global" and target_mode == "document":
+                batch_memory_block_reason = "memory_scope_global_locked"
+            elif tool_scope.memory_mode == "document" and (
+                target_mode != "document"
+                or target_doc != tool_scope.effective_document_id
+            ):
+                batch_memory_block_reason = "document_scope_mismatch"
+
+        if batch_memory_block_reason is not None:
+            updated_calls = []
+            for tc, name, args, args_error, guard_reason, binding_reason, grade_ctx in parsed_calls:
+                if (
+                    guard_reason is None
+                    and binding_reason is None
+                    and not args_error
+                    and name in MEMORY_SCOPED_TOOLS
+                ):
+                    guard_reason = batch_memory_block_reason
+                updated_calls.append(
+                    (tc, name, args, args_error, guard_reason, binding_reason, grade_ctx)
+                )
+            parsed_calls = updated_calls
+
     dispatch_may_start = (
         not (has_control and len(parsed_calls) > 1)
         and any(
@@ -494,10 +855,10 @@ async def run_tool_round(
             and name in allowed
             and guard_reason is None
             and binding_reason is None
-            for _, name, _, args_error, guard_reason, binding_reason in parsed_calls
+            for _, name, _, args_error, guard_reason, binding_reason, _ in parsed_calls
         )
     )
-    if dispatch_may_start and on_before_tool_calls is not None:
+    if dispatch_may_start and on_before_tool_calls is not None and not ownership_checked:
         await on_before_tool_calls()
 
     # Only after the durable dispatch barrier has succeeded may the in-memory
@@ -518,7 +879,7 @@ async def run_tool_round(
     if has_control and len(parsed_calls) > 1:
         reason = "mixed_control_batch_rejected"
         logger.warning("[tool_loop] rejected multi-call batch containing control tool")
-        for tc, name, args, _, _, _ in parsed_calls:
+        for tc, name, args, _, _, _, _ in parsed_calls:
             _block_tool_call(
                 messages, outcomes,
                 call_id=tc.id, name=name, arguments=args,
@@ -538,6 +899,7 @@ async def run_tool_round(
         args_error,
         precomputed_guard_reason,
         precomputed_binding_reason,
+        trusted_grade_ctx,
     ) in parsed_calls:
         if args_error:
             reason = "invalid_tool_arguments"
@@ -580,7 +942,7 @@ async def run_tool_round(
 
         # 调用级范围约束必须发生在 dispatch 前，避免模型先看到越界工具输出，
         # 再由上层在响应阶段被动丢弃。
-        if business_tool_guard is not None:
+        if business_tool_guard is not None or tool_scope is not None:
             guard_reason = precomputed_guard_reason
             if guard_reason:
                 _block_tool_call(
@@ -625,10 +987,11 @@ async def run_tool_round(
             # Only callers that offered a gated argument this round pass it on;
             # everyone else dispatches exactly as before, and the registry then
             # refuses the argument (see ToolMetadata.taint_gated_argument).
-            gated = (
-                {"allowed_gated_arguments": allowed_gated_arguments}
-                if allowed_gated_arguments else {}
-            )
+            extra_dispatch: dict[str, object] = {}
+            if allowed_gated_arguments:
+                extra_dispatch["allowed_gated_arguments"] = allowed_gated_arguments
+            if trusted_grade_ctx is not None:
+                extra_dispatch["execution_context"] = trusted_grade_ctx
             result = await dispatcher(
                 name,
                 args,
@@ -637,7 +1000,7 @@ async def run_tool_round(
                 idempotency_key=idempotency_key,
                 idempotency_lease=idempotency_lease,
                 on_before_handler=on_before_tool_dispatch,
-                **gated,
+                **extra_dispatch,
             )
             blocked_reason = None
             # observation 即将被回灌进 messages。若工具报告这次取回的是可疑的
@@ -645,6 +1008,45 @@ async def run_tool_round(
             # 都可能是被那段正文操纵的，注册表据此拒绝非幂等写入。
             if run_id is not None:
                 _mark_untrusted_observation(run_id, result, registry=active_registry)
+            if tool_scope is not None:
+                try:
+                    parsed_result = json.loads(result) if isinstance(result, str) else None
+                except (json.JSONDecodeError, TypeError):
+                    parsed_result = None
+                is_error_result = (
+                    parsed_result is None and result != "null"
+                ) or (isinstance(parsed_result, dict) and "error" in parsed_result)
+                if not is_error_result:
+                    if name in GRADE_TOOLS:
+                        # A grade call emitted in an undecided round stays unbound
+                        # and cannot retroactively attach to a sibling lock.
+                        if (
+                            round_start_scope_mode == "document"
+                            and round_start_document_id is not None
+                            and isinstance(parsed_result, dict)
+                        ):
+                            grade_event_id = f"{TOOL_GRADE_EVENT_PREFIX}{uuid.uuid4().hex}"
+                            grade_digest = canonical_grade_digest(parsed_result)
+                            observed_at = memory._now_iso()
+                        else:
+                            grade_event_id = None
+                            grade_digest = None
+                            observed_at = None
+                        tool_scope.record_tool_result(
+                            call_id=tc.id,
+                            tool_name=name,
+                            memory_mode=round_start_scope_mode,
+                            document_id=round_start_document_id,
+                            scope_version=round_start_scope_version,
+                            grade_event_id=grade_event_id,
+                            grade_digest=grade_digest,
+                            observed_at=observed_at,
+                        )
+                    else:
+                        tool_scope.record_tool_result(
+                            call_id=tc.id,
+                            tool_name=name,
+                        )
         except IdempotencyConflictError:
             # Ownership loss is a request-level fencing event, not a tool
             # result that may be fed back to the model and ignored.

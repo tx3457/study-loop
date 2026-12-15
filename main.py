@@ -54,16 +54,13 @@ logger = logging.getLogger(__name__)
 
 
 async def _load_memory_snapshot():
-    """本机记忆快照兜底：InMemoryStore 重启后从 JSON 回灌（生产 DATABASE_URL→PostgresStore 时 no-op）。"""
-    try:
-        n = load_snapshot()
-        if n:
-            logger.info("[startup] 跨会话记忆：从本机快照恢复 %s 条", n)
-    except Exception as exc:
-        logger.warning(
-            "[startup] load_snapshot failed; continuing error_type=%s",
-            type(exc).__name__,
-        )
+    """本机记忆快照兜底：InMemoryStore 重启后从 JSON 完整恢复（生产 DATABASE_URL→PostgresStore 时 no-op）。
+
+    损坏或不可读的本地快照必须拒绝启动并传播到 lifespan，防止空内存 Store 在退出时覆盖原文件。
+    """
+    n = load_snapshot()
+    if n:
+        logger.info("[startup] 跨会话记忆：从本机快照恢复 %s 条", n)
 
 
 async def _save_memory_snapshot():

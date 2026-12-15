@@ -62,16 +62,31 @@ class AgentV2ToolHandlerContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(schema["properties"]["profile"]["default"], {})
 
     async def test_profile_update_keeps_durable_snapshot_flush(self):
-        with patch.object(
-            tools, "update_mastery", AsyncMock(return_value=0.75)
+        from langgraph.store.memory import InMemoryStore
+        import services.memory as memory
+        from services.tool_scope import (
+            TrustedToolGradeContext,
+            canonical_grade_digest,
+            trusted_tool_grade_context,
+        )
+
+        grade_payload = {"score": 0.75, "knowledge_gap": "RRF"}
+        ctx = TrustedToolGradeContext(
+            event_id="tge_contract_test_1",
+            subject="u",
+            document_id="doc-1",
+            logical_session_id="ls_contract_test",
+            grade_call_id="g1",
+            grade_digest=canonical_grade_digest(grade_payload),
+            observed_at="2026-12-10T10:00:00",
+        )
+        with patch.object(memory, "store", InMemoryStore()), patch.object(
+            memory, "DATABASE_URL", None
         ), patch.object(
-            tools, "append_weak_points", AsyncMock()
-        ), patch.object(
-            tools, "persist_memory_snapshot", AsyncMock()
+            tools, "persist_memory_snapshot", AsyncMock(return_value=True)
         ) as persist:
-            await tools._update_learning_profile(
-                "u", "doc-1", {"score": 0.75, "knowledge_gap": "RRF"}
-            )
+            with trusted_tool_grade_context(ctx):
+                await tools._update_learning_profile("u", "doc-1", grade_payload)
 
         persist.assert_awaited_once_with()
 

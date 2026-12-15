@@ -20,16 +20,21 @@ import unicodedata
 from typing import Any, Awaitable, Callable, Optional
 from urllib.parse import quote, unquote, urlsplit
 
+from services.context_control import (
+    project_learner_profile,
+    serialize_tool_json,
+    valid_unit_score,
+)
 from services.document_outline import build_outline
 from services.learning_path import generate_learning_path
 from services.injection import scan_untrusted_content
 from services.mcp_client import mcp_registry
 from services.mcp_servers import mcp_live_enabled
 from services.memory import (
-    append_weak_points,
+    commit_tool_grade_event,
+    get_scoped_weak_point_entries,
     get_user_profile,
     persist_memory_snapshot,
-    update_mastery,
 )
 from services.rag import generate_question
 from services.session import adaptive_generation_params
@@ -38,7 +43,13 @@ from services.tool_registry import (
     Tool,
     ToolArgumentBinding,
     ToolMetadata,
+    ToolPolicyViolation,
     tool_registry,
+)
+from services.tool_scope import (
+    TOOL_GRADE_EVENT_PREFIX,
+    canonical_grade_digest,
+    current_tool_grade_context,
 )
 from services.retry import with_retry
 from services.vectorstore import (
@@ -671,36 +682,23 @@ async def _get_user_profile(
     document_id: str | None = None,
 ) -> str:
     profile = await get_user_profile(user_id)
+    if profile is None:
+        return serialize_tool_json(None)
     if not isinstance(profile, dict):
-        return json.dumps(profile, ensure_ascii=False, default=str)
+        return serialize_tool_json(project_learner_profile(profile, user_id=user_id))
 
-    topic_mastery = profile.get("topic_mastery")
-    mastery_values = {
-        str(topic): float(value)
-        for topic, value in (
-            topic_mastery.items() if isinstance(topic_mastery, dict) else []
-        )
-        if isinstance(value, (int, float)) and not isinstance(value, bool)
-    }
-    if document_id and document_id in mastery_values:
-        mastery = mastery_values[document_id]
-        mastery_scope = document_id
-    elif mastery_values:
-        mastery = sum(mastery_values.values()) / len(mastery_values)
-        mastery_scope = "all_topics"
-    else:
-        mastery = None
-        mastery_scope = document_id or "all_topics"
-
-    return json.dumps(
-        {
-            **profile,
-            "mastery": round(mastery, 3) if mastery is not None else None,
-            "mastery_scope": mastery_scope,
-        },
-        ensure_ascii=False,
-        default=str,
+    scoped_entries = await get_scoped_weak_point_entries(
+        user_id,
+        document_id=document_id,
+        global_only=(document_id is None),
     )
+    projected = project_learner_profile(
+        profile,
+        document_id=document_id,
+        scoped_weak_points=scoped_entries,
+        user_id=user_id,
+    )
+    return serialize_tool_json(projected)
 
 
 async def _get_learning_path(document_id: str, user_id: str) -> str:
@@ -810,20 +808,34 @@ async def _grade_answer(
 
 async def _update_learning_profile(user_id: str, document_id: str, grade_result: dict | str) -> str:
     """Write a single-question grade result into the learner memory banks."""
-    _, score, gaps = _profile_update_values(grade_result)
-    mastery = await update_mastery(user_id, document_id, score)
-    if gaps:
-        await append_weak_points(user_id, gaps, document_id)
-    await persist_memory_snapshot()
+    ctx = current_tool_grade_context()
+    if ctx is None:
+        raise ToolPolicyViolation("missing_grade_event_context", "update_learning_profile")
+    if (
+        not isinstance(ctx.event_id, str)
+        or not ctx.event_id.startswith(TOOL_GRADE_EVENT_PREFIX)
+        or ctx.subject != user_id
+        or ctx.document_id != document_id
+    ):
+        raise ToolPolicyViolation("grade_event_context_mismatch", "update_learning_profile")
 
-    return json.dumps({
-        "user_id": user_id,
-        "document_id": document_id,
-        "score": round(float(score), 3),
-        "mastery": mastery,
-        "weak_points_added": gaps,
-        "mode": "memory_bank_update",
-    }, ensure_ascii=False)
+    result_dict, score, gaps = _profile_update_values(grade_result)
+    if canonical_grade_digest(result_dict) != ctx.grade_digest:
+        raise ToolPolicyViolation("grade_event_payload_mismatch", "update_learning_profile")
+
+    response = await commit_tool_grade_event(
+        user_id=user_id,
+        document_id=document_id,
+        score=score,
+        gaps=gaps,
+        event_id=ctx.event_id,
+        grade_digest=ctx.grade_digest,
+        observed_at=ctx.observed_at,
+        logical_session_id=ctx.logical_session_id,
+        grade_call_id=ctx.grade_call_id,
+        persist_fn=persist_memory_snapshot,
+    )
+    return json.dumps(response, ensure_ascii=False)
 
 
 async def _plan_next_step(
@@ -833,12 +845,37 @@ async def _plan_next_step(
     """Deterministic next-step planner for trace display."""
     profile_data = _coerce_dict(profile)
     result = _coerce_dict(last_result)
-    score = result.get("score")
-    if not isinstance(score, (int, float)):
-        score = 1.0 if result.get("is_correct") else 0.0
-    weak_points = profile_data.get("weak_points") or []
-    if result.get("knowledge_gap"):
-        weak_points = [result["knowledge_gap"], *weak_points]
+
+    # Priority: explicit valid score -> explicit bool is_correct -> matched-scope mastery.
+    # Never substitute global average_correct_rate or turn missing score into 0.0.
+    score = valid_unit_score(result.get("score"))
+    if score is None and isinstance(result.get("is_correct"), bool):
+        score = 1.0 if result["is_correct"] else 0.0
+    if score is None:
+        score = valid_unit_score(profile_data.get("mastery"))
+
+    raw_points: list[str] = []
+    gap = result.get("knowledge_gap")
+    if isinstance(gap, str) and gap.strip():
+        raw_points.append(gap.strip())
+    for extra_gap in result.get("knowledge_gaps") or []:
+        if isinstance(extra_gap, str) and extra_gap.strip():
+            raw_points.append(extra_gap.strip())
+    for added in profile_data.get("weak_points_added") or []:
+        if isinstance(added, str) and added.strip():
+            raw_points.append(added.strip())
+    for existing in profile_data.get("weak_points") or []:
+        if isinstance(existing, str) and existing.strip():
+            raw_points.append(existing.strip())
+    weak_points = list(dict.fromkeys(raw_points))
+
+    if score is None:
+        return json.dumps({
+            "action": "diagnose",
+            "recommendation": "当前范围暂无可用作答或掌握度记录，建议先做一次基础诊断练习。",
+            "focus": weak_points[:3],
+            "based_on_score": None,
+        }, ensure_ascii=False)
 
     if score >= 0.8:
         action = "advance"
@@ -993,6 +1030,7 @@ def _register_all() -> None:
             max_retries=0,
             effect_mode=EffectMode.UNKNOWN,
             owner_argument="user_id",
+            contract_version="profile_projection_v2",
         ),
     ))
 
@@ -1087,6 +1125,7 @@ def _register_all() -> None:
                     target_argument="grade_result",
                 ),
             ),
+            contract_version="profile_projection_v2",
         ),
     ))
 
@@ -1140,6 +1179,7 @@ def _register_all() -> None:
                     target_argument="last_result.score",
                 ),
             ),
+            contract_version="profile_projection_v2",
         ),
     ))
 
@@ -1372,16 +1412,18 @@ async def dispatch_tool(
     idempotency_lease=None,
     on_before_handler: Callable[[], Awaitable[None]] | None = None,
     allowed_gated_arguments: frozenset[str] = frozenset(),
+    execution_context: object | None = None,
 ) -> str:
     """根据 tool_call 名字调用工具，返回 JSON 字符串。
 
     可选 run_id / user_id 用于 audit 关联，省略时按无关联标识执行。
     """
     logger.info("[tools] dispatch tool=%s arg_count=%d", name, len(arguments))
-    gated = (
-        {"allowed_gated_arguments": allowed_gated_arguments}
-        if allowed_gated_arguments else {}
-    )
+    extra: dict[str, Any] = {}
+    if allowed_gated_arguments:
+        extra["allowed_gated_arguments"] = allowed_gated_arguments
+    if execution_context is not None:
+        extra["execution_context"] = execution_context
     return await tool_registry.invoke(
         name,
         arguments,
@@ -1390,5 +1432,5 @@ async def dispatch_tool(
         idempotency_key=idempotency_key,
         idempotency_lease=idempotency_lease,
         on_before_handler=on_before_handler,
-        **gated,
+        **extra,
     )

@@ -36,8 +36,9 @@ async def _read_profile(state: OrchestratorState) -> dict:
 
     优先级：
       1. mastery（per-doc）有数据 → difficulty_score = mastery + 0.15（最近发展区）
-      2. preferences.preferred_difficulty 有声明 → 用偏好（_DIFFICULTY_MAP 映射）
-      3. 都没有 → state.difficulty fallback（前端传入或 'medium' 默认）
+      2. preferences.preferred_difficulty 有历史记录 → 兼容读取（旧来源未知）
+      3. 当前文档 learning_signals.recommended_difficulty → 用表现推断的建议
+      4. 都没有 → state.difficulty fallback（前端传入或 'medium' 默认）
     """
     user_id = state["user_id"]
     document_id = state["document_id"]
@@ -47,6 +48,12 @@ async def _read_profile(state: OrchestratorState) -> dict:
     mastery_val = await get_mastery(user_id, document_id)
     weak_points = await get_weak_points(user_id, document_id)
     prefs = await get_preferences(user_id)
+    signals = (prefs.get("learning_signals") or {}).get(document_id) or {}
+    inferred_difficulty = (
+        signals.get("recommended_difficulty")
+        if signals.get("kind") == "inferred"
+        else None
+    )
 
     # 决策推理（可写入 decision_log）
     if mastery_val is not None:
@@ -55,8 +62,19 @@ async def _read_profile(state: OrchestratorState) -> dict:
         source = "mastery"
     elif prefs.get("preferred_difficulty") in _DIFFICULTY_MAP:
         difficulty_score = _DIFFICULTY_MAP[prefs["preferred_difficulty"]]
-        rationale = f"no mastery, fallback to preferences.preferred_difficulty='{prefs['preferred_difficulty']}'"
+        rationale = (
+            "no mastery, legacy preference record (provenance unspecified): "
+            f"preferred_difficulty='{prefs['preferred_difficulty']}'"
+        )
         source = "preferences"
+    elif inferred_difficulty in _DIFFICULTY_MAP:
+        difficulty_score = _DIFFICULTY_MAP[inferred_difficulty]
+        rationale = (
+            "no mastery or saved difficulty record, fallback to "
+            f"learning_signals[{document_id!r}].recommended_difficulty="
+            f"'{inferred_difficulty}'"
+        )
+        source = "learning_signals"
     else:
         fallback = state.get("difficulty", "medium")
         difficulty_score = _DIFFICULTY_MAP.get(fallback, 0.5)

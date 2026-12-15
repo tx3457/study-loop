@@ -104,7 +104,9 @@ async def assistant_agent(state: TutorState) -> dict:
         messages = _initial_messages(state)
         # 注入跨会话画像卡（栅栏防注入）：assist 模式不走 diagnostic，这里现场构建，让 assistant 也"记得你"
         try:
-            block = build_memory_context_block(await build_profile_card(state.get("user_id", "")))
+            block = build_memory_context_block(await build_profile_card(
+                state.get("user_id", ""), document_id=state.get("document_id"),
+            ))
             if block:
                 messages.insert(1, {"role": "system", "content": block})
         except SideEffectAmbiguousError as exc:

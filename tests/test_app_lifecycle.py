@@ -278,7 +278,7 @@ class TestApplicationLifespan(unittest.TestCase):
         self.assertTrue(factory.clients[1].closed)
         self.assertFalse(managed.is_initialized)
 
-    def test_startup_helpers_fail_soft_and_shutdown_still_runs(self):
+    def test_mcp_startup_helper_fails_soft_and_shutdown_still_runs(self):
         from services import mcp_servers
 
         connect_mcp = AsyncMock(side_effect=RuntimeError("offline"))
@@ -287,7 +287,7 @@ class TestApplicationLifespan(unittest.TestCase):
         close_providers = AsyncMock()
 
         with patch.object(
-            main, "load_snapshot", side_effect=RuntimeError("corrupt snapshot")
+            main, "load_snapshot", return_value=0
         ), patch.object(
             mcp_servers, "connect_and_register_all", new=connect_mcp
         ), patch.object(
@@ -304,6 +304,35 @@ class TestApplicationLifespan(unittest.TestCase):
         connect_mcp.assert_awaited_once_with()
         cleanup_mcp.assert_awaited_once_with()
         save_memory.assert_awaited_once_with()
+        close_providers.assert_awaited_once_with()
+
+    def test_corrupt_snapshot_refuses_startup_and_skips_shutdown_save(self):
+        from services.memory_persist import SnapshotIntegrityError
+
+        save_memory = AsyncMock()
+        shutdown_vectorstore = AsyncMock()
+        close_providers = AsyncMock()
+
+        async def run_lifespan():
+            async with main.lifespan(main.app):
+                self.fail("corrupt snapshot must refuse startup before yielding")
+
+        with patch.object(
+            main,
+            "load_snapshot",
+            side_effect=SnapshotIntegrityError("invalid_json", "corrupt snapshot"),
+        ), patch.object(
+            main, "_save_memory_snapshot", new=save_memory
+        ), patch.object(
+            main, "_shutdown_vectorstore_io", new=shutdown_vectorstore
+        ), patch.object(
+            main, "close_managed_provider_clients", new=close_providers
+        ):
+            with self.assertRaises(SnapshotIntegrityError):
+                asyncio.run(run_lifespan())
+
+        save_memory.assert_not_awaited()
+        shutdown_vectorstore.assert_awaited_once_with()
         close_providers.assert_awaited_once_with()
 
     def test_startup_cancellation_releases_resources(self):

@@ -26,7 +26,7 @@ from services.idempotency import (
     request_idempotency,
 )
 from services.request_context import current_request_id, safe_sse_error
-from services.tool_scope import build_business_tool_scope_guard
+from services.tool_scope import RequestToolScope, build_business_tool_scope_guard
 
 # 进程内对话历史：只在单 worker 拓扑下成立，进程重启即丢失，不跨副本共享。
 # 用有界 LRU 限制会话数——没有上限的话，每个新出现的 conversation_id 都会
@@ -172,10 +172,16 @@ async def _execute_chat_with_tools(
     ]
 
     tools_called: list[str] = []
+    tool_scope = RequestToolScope.for_request(
+        subject=req.user_id,
+        document_id=req.document_id,
+        allow_unbound_document_selection=False,
+    )
     business_tool_guard = build_business_tool_scope_guard(
         user_id=req.user_id,
         document_id=req.document_id,
         allow_unbound_document_selection=False,
+        tool_scope=tool_scope,
     )
     if idempotency_lease is None:
         tool_definitions, business_tool_allowlist = get_read_only_tool_capabilities()
@@ -205,6 +211,7 @@ async def _execute_chat_with_tools(
             ),
             idempotency_lease=idempotency_lease,
             business_tool_guard=business_tool_guard,
+            tool_scope=tool_scope,
         )
 
         # 无 tool_calls → LLM 直接回复，执行第 4 层输出检查后返回

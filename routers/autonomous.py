@@ -83,7 +83,12 @@ from services.tools import (
 )
 from services.tool_registry import SideEffectAmbiguousError, tool_registry
 from services.tool_loop import TruncatedModelOutputError, run_tool_round
-from services.tool_scope import build_business_tool_scope_guard
+from services.tool_scope import (
+    RequestToolScope,
+    ToolResultProvenance,
+    build_business_tool_scope_guard,
+)
+from services.vectorstore import NotFoundError, ensure_document_available
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -837,6 +842,7 @@ async def _run_react_loop(
     ] | None = None,
     initial_conversation_id: str | None = None,
     knowledge_context: KnowledgeAgentContext | None = None,
+    tool_scope: RequestToolScope | None = None,
 ) -> AutonomousResponse:
     """从 starting_round 开始跑 ReAct 循环。命中 finalize / ask_user / max_rounds 时返回。"""
     truncated = False
@@ -864,10 +870,24 @@ async def _run_react_loop(
         if on_before_tool_dispatch is not None:
             await on_before_tool_dispatch()
 
+    active_tool_scope = (
+        None
+        if knowledge_context is not None
+        else (
+            tool_scope
+            if tool_scope is not None
+            else RequestToolScope.for_request(
+                subject=user_id,
+                document_id=document_id,
+                allow_unbound_document_selection=True,
+            )
+        )
+    )
     guard_business_tool = build_business_tool_scope_guard(
         user_id=user_id,
         document_id=document_id,
         allow_unbound_document_selection=True,
+        tool_scope=active_tool_scope,
     )
 
     for round_idx in range(starting_round, MAX_AUTONOMOUS_ROUNDS):
@@ -941,6 +961,10 @@ async def _run_react_loop(
                 ),
                 business_tool_guard=(
                     None if knowledge_context else guard_business_tool
+                ),
+                tool_scope=active_tool_scope,
+                document_verifier=(
+                    None if knowledge_context else ensure_document_available
                 ),
                 **({"registry": active_registry} if knowledge_context else {}),
                 **(
@@ -1132,6 +1156,31 @@ async def _run_react_loop(
                     knowledge_state=knowledge_context.state if knowledge_context else None,
                     untrusted_content=untrusted_content,
                     web_search_attempted=active_registry.has_gated_attempt(run_id),
+                    memory_mode=(
+                        active_tool_scope.memory_mode
+                        if active_tool_scope is not None
+                        else None
+                    ),
+                    effective_document_id=(
+                        active_tool_scope.effective_document_id
+                        if active_tool_scope is not None
+                        else None
+                    ),
+                    scope_version=(
+                        active_tool_scope.version
+                        if active_tool_scope is not None
+                        else 0
+                    ),
+                    logical_session_id=(
+                        active_tool_scope.logical_session_id
+                        if active_tool_scope is not None
+                        else None
+                    ),
+                    tool_result_provenance=(
+                        active_tool_scope.serialize_provenance()
+                        if active_tool_scope is not None
+                        else {}
+                    ),
                 )
                 response = AutonomousResponse(
                     plan=_public_plan(plan),
@@ -2000,6 +2049,64 @@ async def continue_autonomous(
             status_code=410,
             detail="暂停会话安全状态无效，已终止；请重新开始",
         ) from exc
+    resume_tool_scope: RequestToolScope | None = None
+    if knowledge_context is None:
+        try:
+            if session.memory_mode is not None:
+                resume_scope_kwargs: dict[str, object] = {}
+                if session.logical_session_id is not None:
+                    resume_scope_kwargs["logical_session_id"] = session.logical_session_id
+                resume_tool_scope = RequestToolScope(
+                    subject=session.user_id,
+                    request_document_id=session.document_id,
+                    memory_mode=session.memory_mode,
+                    effective_document_id=session.effective_document_id,
+                    version=session.scope_version,
+                    allow_unbound_document_selection=True,
+                    tool_result_provenance={
+                        call_id: ToolResultProvenance.from_dict(call_id, entry)
+                        for call_id, entry in session.tool_result_provenance.items()
+                    },
+                    **resume_scope_kwargs,
+                )
+            else:
+                resume_tool_scope = RequestToolScope.for_request(
+                    subject=session.user_id,
+                    document_id=session.document_id,
+                    allow_unbound_document_selection=True,
+                )
+        except (TypeError, ValueError, KeyError) as exc:
+            await autonomous_sessions.consume(req.conversation_id, claim_token)
+            await _abort_receipt(receipt_lease)
+            tool_registry.clear_run_policy_state(run_id)
+            raise HTTPException(
+                status_code=410,
+                detail="暂停会话范围状态无效，已终止；请重新开始",
+            ) from exc
+
+        if (
+            resume_tool_scope.memory_mode == "document"
+            and resume_tool_scope.effective_document_id is not None
+        ):
+            try:
+                await ensure_document_available(
+                    resume_tool_scope.effective_document_id,
+                    owner_id=session.user_id,
+                )
+            except (NotFoundError, PermissionError, ValueError) as exc:
+                await autonomous_sessions.consume(req.conversation_id, claim_token)
+                await _abort_receipt(receipt_lease)
+                tool_registry.clear_run_policy_state(run_id)
+                raise HTTPException(
+                    status_code=410,
+                    detail="暂停会话关联的文档已不可用，已终止；请重新开始",
+                ) from exc
+            except BaseException:
+                await autonomous_sessions.release(req.conversation_id, claim_token)
+                await _abort_receipt(receipt_lease)
+                tool_registry.clear_run_policy_state(run_id)
+                raise
+
     baseline = (
         len(resume_messages),
         len(resume_steps),
@@ -2026,6 +2133,7 @@ async def continue_autonomous(
             on_before_tool_dispatch=mark_progress_before_tool_calls,
             pause_session_saver=handoff_to_next_pause,
             knowledge_context=knowledge_context,
+            tool_scope=resume_tool_scope,
         )
         if not outcome_committed:
             outcome_commit_attempted = True

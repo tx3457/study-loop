@@ -52,7 +52,7 @@ async def diagnostic_worker(state: TutorState) -> dict:
         )
         rc = {"is_returning": False}
     try:
-        card = await build_profile_card(user_id)
+        card = await build_profile_card(user_id, document_id=document_id)
     except Exception:
         card = ""
     update["returning_context"] = rc

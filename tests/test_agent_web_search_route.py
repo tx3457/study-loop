@@ -58,10 +58,11 @@ MAIN_SEARCH_CONTRACT = {
 }
 MAIN_SEARCH_DESCRIPTION = "搜索已上传文档的相关段落（Hybrid BM25 + 向量 + RRF + 改写）"
 
-# Recorded on main (a002c97) with the test environment's defaults (navigation
-# tools on, outline off). Change a pin only when a tool contract or prompt
-# changes on purpose: these are what paused sessions and evaluations depend on.
-MAIN_REGISTRY_SHA256 = "e5670276a392b73c59e6f9570834333bc8f3e2dfc8ec76164b6cc3213c16f270"
+# Recorded with the test environment's defaults (navigation tools on, outline
+# off) and Stage A's versioned profile/planning tool contracts. Change a pin
+# only when a tool contract or prompt changes on purpose: these are what
+# paused sessions and evaluations depend on.
+MAIN_REGISTRY_SHA256 = "3328eafaa44034ea01cd30d9882362d3c547ed79ce0bb569b71f4e4666bdaef9"
 MAIN_DIGESTS = {
     "get_tool_definitions": "cbd7a62c00a4a9cb",
     "TOOL_DEFINITIONS": "cbd7a62c00a4a9cb",
@@ -819,7 +820,8 @@ class TestAutonomousUsesTheWebRoute(unittest.IsolatedAsyncioTestCase, _WebToolRe
             _assistant_msg([_tool_call("c3", "finalize", {"final_answer": "答", "reason": "完"})]),
         ])
         with patch.object(au, "_client", resumed_client), \
-             patch.object(au, "check_injection", AsyncMock(return_value=(False, ""))):
+             patch.object(au, "check_injection", AsyncMock(return_value=(False, ""))), \
+             patch.object(au, "ensure_document_available", AsyncMock()):
             out = await au.continue_autonomous(ContinueRequest(
                 conversation_id=paused.conversation_id, user_reply="不用了",
             ))

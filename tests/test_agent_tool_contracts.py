@@ -52,10 +52,10 @@ def test_quiz_tool_aims_at_the_learners_weak_and_due_points():
 
     generated = SimpleNamespace(model_dump_json=lambda **_kwargs: '{"ok":true}')
     generate_question = AsyncMock(return_value=generated)
-    profile = {"topic_mastery": {"doc_graph": 0.5}, "weak_points": ["BFS", "DFS"]}
-
     with patch.object(tools, "generate_question", generate_question), \
-            patch.object(session_service, "get_user_profile", AsyncMock(return_value=profile)), \
+            patch.object(session_service, "get_mastery", AsyncMock(return_value=0.5)), \
+            patch.object(session_service, "get_weak_points",
+                         AsyncMock(return_value=["BFS", "DFS"])), \
             patch.object(session_service, "get_due_reviews", AsyncMock(return_value=["DFS", "拓扑排序"])):
         asyncio.run(tools._generate_quiz("doc_graph", "learner"))
 
@@ -73,8 +73,9 @@ def test_quiz_tool_still_generates_when_the_profile_store_fails():
     generate_question = AsyncMock(return_value=generated)
 
     with patch.object(tools, "generate_question", generate_question), \
-            patch.object(session_service, "get_user_profile",
+            patch.object(session_service, "get_mastery",
                          AsyncMock(side_effect=RuntimeError("store down"))), \
+            patch.object(session_service, "get_weak_points", AsyncMock()), \
             patch.object(session_service, "get_due_reviews", AsyncMock(return_value=[])):
         result = asyncio.run(tools._generate_quiz("doc_graph", "learner", difficulty="hard"))
 

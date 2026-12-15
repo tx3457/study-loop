@@ -6,7 +6,8 @@ from collections.abc import Awaitable, Callable
 from models.grader import GradingReport, QuestionGrade
 from services.memory import (
     commit_learning_memory,
-    get_user_profile,
+    get_mastery,
+    get_weak_points,
 )
 from models.quiz import Question
 from models.session import (
@@ -115,22 +116,21 @@ async def adaptive_generation_params(
     成为出题的前提。
     """
     try:
-        profile = await get_user_profile(user_id)
+        mastery = await get_mastery(user_id, document_id)
+        weak_points = await get_weak_points(user_id, document_id)
     except Exception as exc:
         logger.warning(
             "learner profile unavailable for question targeting: error_type=%s",
             type(exc).__name__,
         )
-        profile = None
-    if profile and document_id in profile.get("topic_mastery", {}):
-        # 有该文档的历史成绩：难度 = 掌握度 + 0.15（略高于当前水平，触发学习区间）
-        mastery = profile["topic_mastery"][document_id]
-        difficulty_score = round(min(mastery + 0.15, 1.0), 2)
-        weak_points = list(profile.get("weak_points", []))
-    else:
-        # 新用户或新文档：将文字难度转换为连续值，无薄弱知识点
-        difficulty_score = _DIFFICULTY_SCORE.get(difficulty, 0.5)
+        mastery = None
         weak_points = []
+    if mastery is not None:
+        # 有该文档的历史成绩：难度 = 掌握度 + 0.15（略高于当前水平，触发学习区间）
+        difficulty_score = round(min(mastery + 0.15, 1.0), 2)
+    else:
+        # 新用户或新文档：将文字难度转换为连续值；仍可使用本文档已有薄弱点。
+        difficulty_score = _DIFFICULTY_SCORE.get(difficulty, 0.5)
 
     # 到期的复习点优先于历史薄弱点：遗忘曲线上的今天就是最该重练的时机。
     # 调度本来只喂给模型上下文，日常出题并不知道它的存在，于是"该复习了"和
