@@ -341,8 +341,7 @@ class TestGraderWorker(unittest.IsolatedAsyncioTestCase):
         with patch.object(gw.grader_agent, "ainvoke", AsyncMock(return_value={"grading_report": report})), \
              patch.object(gw.adapt_writer, "ainvoke", AsyncMock(return_value={})), \
              patch.object(gw, "get_mastery", AsyncMock(return_value=0.62)), \
-             patch.object(gw, "consolidate_session_extras", AsyncMock()), \
-             patch.object(gw, "update_after_session", AsyncMock()):
+             patch.object(gw, "consolidate_session_extras", AsyncMock()):
             out = await gw.grader_worker({
                 "user_id": "u1", "document_id": "doc1", "session_id": "s",
                 "turn": 3, "last_action": "remediate", "description": "图论",
@@ -373,12 +372,12 @@ class TestGraderWorker(unittest.IsolatedAsyncioTestCase):
 
         async def mark_profile_written(_state):
             sessions["s"].profile_written = True
+            sessions["s"].review_schedule_written = True
             return {}
 
         writer.side_effect = mark_profile_written
         mastery = AsyncMock(return_value=0.62)
         consolidate = AsyncMock()
-        update_srs = AsyncMock()
         state = {
             "user_id": "spoofed-user",
             "document_id": "spoofed-doc",
@@ -396,10 +395,11 @@ class TestGraderWorker(unittest.IsolatedAsyncioTestCase):
             gw, "get_mastery", mastery
         ), patch.object(
             gw, "consolidate_session_extras", consolidate
-        ), patch.object(gw, "update_after_session", update_srs):
+        ):
             await gw.grader_worker(state)
             await gw.grader_worker(state)
 
+        writer.assert_awaited_once()
         writer_state = writer.await_args.args[0]
         self.assertEqual(writer_state["user_id"], "u1")
         self.assertEqual(writer_state["document_id"], "doc1")
@@ -410,13 +410,8 @@ class TestGraderWorker(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(consolidate.await_args.args[2], "doc1")
         self.assertEqual(consolidate.await_args.kwargs["question_type"], "choice")
         self.assertEqual(consolidate.await_args.kwargs["session_id"], "s")
-        update_srs.assert_awaited_once_with(
-            "u1",
-            "doc1",
-            reviewed_points=[],
-            wrong_gaps=["最短路"],
-            session_id="s",
-        )
+        self.assertTrue(sessions["s"].profile_written)
+        self.assertTrue(sessions["s"].review_schedule_written)
 
     async def test_restores_post_answer_checkpoint_before_grading(self):
         import agents.grader_worker as gw
@@ -465,7 +460,7 @@ class TestGraderWorker(unittest.IsolatedAsyncioTestCase):
             gw, "get_mastery", AsyncMock(return_value=1.0)
         ), patch.object(
             gw, "consolidate_session_extras", AsyncMock()
-        ), patch.object(gw, "update_after_session", AsyncMock()):
+        ):
             result = await gw.grader_worker(state)
 
         self.assertEqual(result["grading_report"]["session_id"], state["session_id"])

@@ -268,8 +268,14 @@ async def submit_answer(
     return response
 
 
-async def write_objective_profile(session: QuizSession, session_id: str) -> None:
-    """会话完成后把成绩写回画像（session_briefs / error_log / mastery EMA / weak_points）。
+async def write_objective_profile(
+    session: QuizSession,
+    session_id: str,
+    *,
+    session_origin: str = "standard",
+    question_provenance=None,
+) -> None:
+    """会话完成后把成绩写回画像（session_briefs / error_log / mastery EMA / weak_points / SRS）。
 
     与 adapt_writer 走同一套 commit_learning_memory，
     保证两条轨道（/session/* 与 /agent/stream grade）的记忆口径一致。
@@ -299,12 +305,19 @@ async def write_objective_profile(session: QuizSession, session_id: str) -> None
         score=round(correct_count / total, 2) if total else 0.0,
         grades=grades,
     )
+
+    def mark_written() -> None:
+        session.profile_written = True
+        session.review_schedule_written = True
+
     await commit_learning_memory(
         session.user_id,
         report,
         session.document_id,
         questions=session.questions,
-        on_core_written=lambda: setattr(session, "profile_written", True),
+        session_origin=session_origin,
+        question_provenance=question_provenance,
+        on_core_written=mark_written,
     )
 
 

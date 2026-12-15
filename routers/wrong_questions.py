@@ -18,6 +18,7 @@ from services.quiz_sessions import (
 )
 from services.session import question_views
 from services.wrong_questions import (
+    build_repractice_provenance,
     get_wrong_questions,
     prepare_repractice_session,
 )
@@ -103,7 +104,11 @@ async def repractice(
     except ValueError as exc:
         raise HTTPException(status_code=404, detail="该文档暂无可重练错题") from exc
 
-    aggregate = QuizSessionAggregate(origin="wrong_question", session=session)
+    aggregate = QuizSessionAggregate(
+        origin="wrong_question",
+        session=session,
+        question_provenance=build_repractice_provenance(session),
+    )
     try:
         decision = await quiz_sessions.create(
             aggregate,

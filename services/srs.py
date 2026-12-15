@@ -6,13 +6,21 @@ SM-2（SuperMemo-2，Anki 同源算法）：每个知识点维护 (复习次数 
 >=3（答对）→ 间隔按 ef 指数拉长、逐渐淡出。开场时 supervisor 优先安排"到期"知识点
 复习——这正是遗忘曲线下的最优复习时机，是 Anki / 多邻国级学习产品的核心。
 
-与现有记忆的衔接：复习项来自 error_log / weak_points 暴露的 knowledge_gap；
+与现有记忆的衔接：复习项必须来自已核实的作答证据（答错或服务端证明考查了目标点）；
 存储用 memory Store 的 review_schedule bank（key='current'），全程纯规则、零 LLM。
 
 差异化：知码是"代码沙盒判题"，本项目这条是"学习者侧的遗忘曲线复习调度"，互不重叠。
 """
-from datetime import date, timedelta
+from __future__ import annotations
 
+import copy
+import json
+from datetime import date, timedelta
+from typing import Any, Literal
+
+from models.grader import GradingReport
+from models.quiz import Question
+from models.session import QuestionProvenanceSidecar
 from services.memory import (
     mutate_bank_state,
     persist_memory_snapshot,
@@ -24,6 +32,9 @@ _DEFAULT_EF = 2.5
 _MIN_EF = 1.3
 # 答错（含复习又错）的质量分：<3 触发 SM-2 重置
 _QUALITY_WRONG = 2
+
+REVIEW_RULE_VERSION = 1
+_SCHEDULE_KEY_VERSION = 2
 
 
 def sm2_update(state: dict, quality: int) -> dict:
@@ -62,7 +73,394 @@ def _quality_correct(score: float | None = None) -> int:
 
 
 def _key(document_id: str | None, point: str) -> str:
+    """Legacy composite key retained only for backward-compatible update_after_session."""
     return f"{document_id or '_'}::{point}"
+
+
+def encode_schedule_key(
+    document_id: str | None,
+    point: str,
+    *,
+    kind: Literal["concept", "error"] = "concept",
+    source_error_id: str | None = None,
+) -> str:
+    """Collision-free versioned tuple key encoded as canonical JSON array."""
+    if kind == "error":
+        if not source_error_id:
+            raise ValueError("error schedule key requires source_error_id")
+        return json.dumps(
+            ["srs", _SCHEDULE_KEY_VERSION, "error", document_id, source_error_id],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+    return json.dumps(
+        ["srs", _SCHEDULE_KEY_VERSION, "concept", document_id, point],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
+def is_low_confidence_stem_fallback(gap: str | None, question_text: str | None) -> bool:
+    """Detect the 40-char question-stem truncation fallback used by objective auto-grading."""
+    clean_gap = (gap or "").strip()
+    stem = (question_text or "").strip()
+    if not clean_gap or not stem:
+        return False
+    return len(stem) > 40 and clean_gap == stem[:40].strip()
+
+
+def _parse_iso_date(raw: str | None) -> date:
+    if isinstance(raw, str) and len(raw) >= 10:
+        try:
+            return date.fromisoformat(raw[:10])
+        except ValueError:
+            pass
+    return date.today()
+
+
+def build_session_review_observations(
+    *,
+    user_id: str,
+    document_id: str,
+    session_origin: Literal["standard", "wrong_question"],
+    report: GradingReport,
+    questions: list[Question] | None,
+    question_provenance: QuestionProvenanceSidecar | None,
+    verified_errors_by_id: dict[str, dict[str, Any]],
+    observed_at: str,
+    review_date: str | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Pure function producing per-point SRS observations from verified session evidence.
+
+    Separates generation hints (prompt / due / weak_points) from proven tested evidence:
+      - Standard wrong answer with usable gap -> register/reset (40-char stem fallback
+        keyed by original error_id so distinct same-prefix questions do not collide).
+      - Server wrong-question repractice with verified same-subject/same-doc source error
+        -> uses original error point (correct advances, wrong resets, different feedback
+        never creates a duplicate schedule entry).
+      - Standard correct answer -> advances ONLY when backed by a verified server-side
+        ``concept_target`` provenance mapping.
+      - Unproved hints, skipped/ungraded items, invalid/expired mappings -> ignored and
+        counted in ``unprovable_count``.
+      - Multiple graded questions mapping to the same target in one session collapse into
+        one observation: any wrong => wrong; all graded correct => passed.
+    """
+    business_date = (
+        review_date
+        if isinstance(review_date, str) and len(review_date) == 10
+        else _parse_iso_date(observed_at).isoformat()
+    )
+    unprovable_count = 0
+
+    prov_by_index: dict[int, Any] = {}
+    if question_provenance is not None:
+        if (
+            question_provenance.subject == user_id
+            and question_provenance.document_id == document_id
+            and question_provenance.origin == session_origin
+        ):
+            for entry in question_provenance.entries:
+                prov_by_index[entry.question_index] = entry
+        else:
+            unprovable_count += max(1, len(question_provenance.entries))
+
+    # Aggregate outcomes per canonical schedule key within this session.
+    grouped: dict[str, dict[str, Any]] = {}
+
+    def record_target(
+        *,
+        schedule_key: str,
+        kind: Literal["concept", "error"],
+        point: str,
+        source_error_id: str | None,
+        question_index: int,
+        is_correct: bool,
+    ) -> None:
+        bucket = grouped.get(schedule_key)
+        if bucket is None:
+            grouped[schedule_key] = {
+                "schedule_key": schedule_key,
+                "kind": kind,
+                "point": point,
+                "document_id": document_id,
+                "source_error_id": source_error_id,
+                "min_question_index": question_index,
+                "all_correct": bool(is_correct),
+                "has_wrong": not bool(is_correct),
+            }
+        else:
+            bucket["min_question_index"] = min(bucket["min_question_index"], question_index)
+            bucket["all_correct"] = bucket["all_correct"] and bool(is_correct)
+            bucket["has_wrong"] = bucket["has_wrong"] or (not bool(is_correct))
+
+    for grade in sorted(report.grades, key=lambda item: item.index):
+        if grade.is_correct is None:
+            # Pending AI grading or skipped -> never advance or reset.
+            continue
+        question = (
+            questions[grade.index]
+            if questions is not None and 0 <= grade.index < len(questions)
+            else None
+        )
+        prov = prov_by_index.get(grade.index)
+
+        if session_origin == "wrong_question":
+            if prov is None or prov.kind != "wrong_question" or not prov.source_error_id:
+                unprovable_count += 1
+                continue
+            error_id = prov.source_error_id
+            err = verified_errors_by_id.get(error_id)
+            if err is None or err.get("document_id") != document_id:
+                unprovable_count += 1
+                continue
+            orig_gap = (err.get("knowledge_gap") or "").strip()
+            orig_stem = (err.get("question") or "").strip()
+            if orig_gap and not is_low_confidence_stem_fallback(orig_gap, orig_stem):
+                schedule_key = encode_schedule_key(document_id, orig_gap, kind="concept")
+                record_target(
+                    schedule_key=schedule_key,
+                    kind="concept",
+                    point=orig_gap,
+                    source_error_id=None,
+                    question_index=grade.index,
+                    is_correct=bool(grade.is_correct),
+                )
+            else:
+                display_point = orig_gap or orig_stem[:40].strip()
+                if not display_point:
+                    unprovable_count += 1
+                    continue
+                schedule_key = encode_schedule_key(
+                    document_id,
+                    display_point,
+                    kind="error",
+                    source_error_id=error_id,
+                )
+                record_target(
+                    schedule_key=schedule_key,
+                    kind="error",
+                    point=display_point,
+                    source_error_id=error_id,
+                    question_index=grade.index,
+                    is_correct=bool(grade.is_correct),
+                )
+            continue
+
+        # Standard session (Quiz, Adaptive, Tutor)
+        if prov is not None and prov.kind == "concept_target" and prov.target_point:
+            target_point = prov.target_point.strip()
+            if target_point:
+                schedule_key = encode_schedule_key(document_id, target_point, kind="concept")
+                record_target(
+                    schedule_key=schedule_key,
+                    kind="concept",
+                    point=target_point,
+                    source_error_id=None,
+                    question_index=grade.index,
+                    is_correct=bool(grade.is_correct),
+                )
+                continue
+
+        if grade.is_correct:
+            # Standard correct answer without verified server concept_target -> do not infer.
+            continue
+
+        gap = (grade.knowledge_gap or "").strip()
+        if not gap:
+            continue
+        stem = (question.question if question is not None else grade.question) or ""
+        if is_low_confidence_stem_fallback(gap, stem):
+            error_id = f"{report.session_id}:{grade.index}"
+            schedule_key = encode_schedule_key(
+                document_id,
+                gap,
+                kind="error",
+                source_error_id=error_id,
+            )
+            record_target(
+                schedule_key=schedule_key,
+                kind="error",
+                point=gap,
+                source_error_id=error_id,
+                question_index=grade.index,
+                is_correct=False,
+            )
+        else:
+            schedule_key = encode_schedule_key(document_id, gap, kind="concept")
+            record_target(
+                schedule_key=schedule_key,
+                kind="concept",
+                point=gap,
+                source_error_id=None,
+                question_index=grade.index,
+                is_correct=False,
+            )
+
+    observations: list[dict[str, Any]] = []
+    for bucket in sorted(
+        grouped.values(),
+        key=lambda item: (item["min_question_index"], item["schedule_key"]),
+    ):
+        passed = bool(bucket["all_correct"] and not bucket["has_wrong"])
+        quality = _quality_correct(report.score) if passed else _QUALITY_WRONG
+        observations.append(
+            {
+                "schedule_key": bucket["schedule_key"],
+                "kind": bucket["kind"],
+                "point": bucket["point"],
+                "document_id": bucket["document_id"],
+                "source_error_id": bucket["source_error_id"],
+                "session_id": report.session_id,
+                "rule_version": REVIEW_RULE_VERSION,
+                "observed_at": observed_at,
+                "review_date": business_date,
+                "min_question_index": bucket["min_question_index"],
+                "passed": passed,
+                "quality": quality,
+            }
+        )
+    return observations, unprovable_count
+
+
+def recompute_schedule_item(
+    baseline: dict[str, Any] | None,
+    observations: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Pure deterministic replay of one point's SM-2 schedule from its pre-upgrade baseline."""
+    cur: dict[str, Any] = (
+        {
+            "n": baseline.get("n", 0),
+            "ef": baseline.get("ef", _DEFAULT_EF),
+            "interval": baseline.get("interval", 0),
+        }
+        if isinstance(baseline, dict)
+        else {"n": 0, "ef": _DEFAULT_EF, "interval": 0}
+    )
+    ordered = sorted(
+        observations,
+        key=lambda obs: (
+            str(obs.get("observed_at") or ""),
+            str(obs.get("session_id") or ""),
+            int(obs.get("min_question_index", 0)),
+        ),
+    )
+    last_item: dict[str, Any] | None = copy.deepcopy(baseline) if isinstance(baseline, dict) else None
+    for obs in ordered:
+        upd = sm2_update(cur, int(obs["quality"]))
+        cur = upd
+        review_day = _parse_iso_date(obs.get("review_date") or obs.get("observed_at"))
+        last_item = {
+            **upd,
+            "point": obs["point"],
+            "document_id": obs.get("document_id"),
+            "due": (review_day + timedelta(days=upd["interval"])).isoformat(),
+            "last": review_day.isoformat(),
+            "rule_version": int(obs.get("rule_version", REVIEW_RULE_VERSION)),
+        }
+        if obs.get("source_error_id") is not None:
+            last_item["source_error_id"] = obs["source_error_id"]
+    if last_item is None:
+        raise ValueError("recompute_schedule_item requires a baseline or at least one observation")
+    return last_item
+
+
+def _find_legacy_matching_keys(
+    items: dict[str, dict[str, Any]],
+    *,
+    v2_key: str,
+    document_id: str | None,
+    point: str,
+    kind: str,
+) -> list[str]:
+    """Locate pre-Stage-C legacy entries by inspecting stored record fields (never key splitting)."""
+    if kind != "concept":
+        return []
+    matched: list[str] = []
+    for existing_key, entry in items.items():
+        if existing_key == v2_key or not isinstance(entry, dict):
+            continue
+        if (
+            entry.get("document_id") == document_id
+            and entry.get("point") == point
+            and entry.get("source_error_id") is None
+        ):
+            matched.append(existing_key)
+    return matched
+
+
+async def apply_session_review_observations(
+    user_id: str,
+    session_id: str,
+    observations: list[dict[str, Any]],
+    *,
+    persist: bool = False,
+) -> dict[str, Any] | None:
+    """Atomically apply one session's verified review observations to ``review_schedule``.
+
+    Uses a single ``mutate_bank_state`` critical section (never nested inside another
+    user PG lock). Only recomputes points touched by ``observations`` so out-of-order
+    delivery never disturbs unrelated points.
+    """
+    if not observations:
+        return None
+
+    def update_schedule(current: dict | None) -> tuple[dict, dict]:
+        state = copy.deepcopy(current) if isinstance(current, dict) else {"items": {}}
+        applied_sessions = list(state.get("_applied_sessions") or [])
+        if session_id in applied_sessions:
+            return state, state
+
+        items: dict[str, dict[str, Any]] = dict(state.get("items") or {})
+        baselines: dict[str, Any] = dict(state.get("_baselines") or {})
+        obs_by_key: dict[str, dict[str, dict[str, Any]]] = copy.deepcopy(
+            state.get("_observations") or {}
+        )
+
+        latest_date = str(state.get("last_updated") or "")
+        for obs in observations:
+            v2_key = str(obs["schedule_key"])
+            if v2_key not in baselines:
+                legacy_keys = _find_legacy_matching_keys(
+                    items,
+                    v2_key=v2_key,
+                    document_id=obs.get("document_id"),
+                    point=str(obs["point"]),
+                    kind=str(obs.get("kind", "concept")),
+                )
+                if legacy_keys:
+                    # Capture pre-upgrade legacy item as baseline and retire legacy key.
+                    legacy_baseline = copy.deepcopy(items[legacy_keys[0]])
+                    baselines[v2_key] = legacy_baseline
+                    for legacy_key in legacy_keys:
+                        items.pop(legacy_key, None)
+                elif v2_key in items:
+                    baselines[v2_key] = copy.deepcopy(items[v2_key])
+                else:
+                    baselines[v2_key] = None
+
+            point_obs = obs_by_key.setdefault(v2_key, {})
+            point_obs[session_id] = copy.deepcopy(obs)
+            items[v2_key] = recompute_schedule_item(
+                baselines[v2_key],
+                list(point_obs.values()),
+            )
+            obs_date = str(obs.get("review_date") or "")
+            if obs_date > latest_date:
+                latest_date = obs_date
+
+        applied_sessions.append(session_id)
+        state["items"] = items
+        state["_baselines"] = baselines
+        state["_observations"] = obs_by_key
+        state["_applied_sessions"] = applied_sessions
+        if latest_date:
+            state["last_updated"] = latest_date
+        return state, state
+
+    updated = await mutate_bank_state(user_id, _REVIEW_BANK, update_schedule)
+    if persist:
+        await persist_memory_snapshot()
+    return updated
 
 
 def _apply(items: dict, document_id: str | None, point: str, quality: int, today: date) -> None:
@@ -86,12 +484,14 @@ async def get_due_reviews(user_id: str, document_id: str | None = None,
     items = (await read_bank_state(user_id, _REVIEW_BANK) or {}).get("items", {})
     due = []
     for it in items.values():
+        if not isinstance(it, dict):
+            continue
         if document_id is not None and it.get("document_id") not in (document_id, None):
             continue
-        if it.get("due", "") <= today.isoformat():
+        if it.get("due", "") and it.get("due", "") <= today.isoformat():
             due.append(it)
-    due.sort(key=lambda x: x.get("due", ""))
-    return [it["point"] for it in due if it.get("point")][:limit]
+    due.sort(key=lambda x: (x.get("due", ""), x.get("point", "")))
+    return list(dict.fromkeys(it["point"] for it in due if it.get("point")))[:limit]
 
 
 async def get_due_review_items(user_id: str, document_id: str | None = None,
@@ -100,14 +500,16 @@ async def get_due_review_items(user_id: str, document_id: str | None = None,
     """到期复习项的完整视图,供界面使用。
 
     get_due_reviews 只返回知识点名——够模型用,不够界面用:界面还要说明逾期多久、
-    属于哪份材料、已经复习过几次。这些字段 _apply 本来就写进了 items,这里只是
-    完整读出来,不改存储格式,也不碰调度逻辑。
+    属于哪份材料、已经复习过几次。这些字段 _apply 和 apply_session_review_observations
+    本来就写进了 items,这里统一按记录内 document_id 与 point 读取旧键和新键。
     """
     today = today or date.today()
     items = (await read_bank_state(user_id, _REVIEW_BANK) or {}).get("items", {})
     horizon = today.isoformat()
     due: list[dict] = []
     for it in items.values():
+        if not isinstance(it, dict):
+            continue
         point = it.get("point")
         if not point:
             continue
@@ -121,7 +523,7 @@ async def get_due_review_items(user_id: str, document_id: str | None = None,
         except ValueError:
             # A corrupt date must not hide the rest of the queue.
             overdue_days = 0
-        due.append({
+        row = {
             "point": point,
             "document_id": it.get("document_id"),
             "due": due_on,
@@ -131,9 +533,12 @@ async def get_due_review_items(user_id: str, document_id: str | None = None,
             # a wrong answer resets it to 0. Naming it "reviews" would read as
             # "reviewed 0 times" for a point just answered wrong.
             "streak": it.get("n", 0),
-        })
-    # Most overdue first; the point name only breaks ties so the order is stable.
-    due.sort(key=lambda row: (row["due"], row["point"]))
+        }
+        if it.get("source_error_id") is not None:
+            row["source_error_id"] = it["source_error_id"]
+        due.append(row)
+    # Most overdue first; point & optional source_error_id break ties deterministically.
+    due.sort(key=lambda row: (row["due"], row["point"], row.get("source_error_id") or ""))
     return due[:max(1, min(limit, 100))]
 
 
@@ -141,14 +546,13 @@ async def update_after_session(user_id: str, document_id: str | None,
                                reviewed_points: list[str], wrong_gaps: list[str],
                                today: date | None = None,
                                session_id: str | None = None) -> dict:
-    """批改后更新调度（零 LLM）：
+    """批改后更新调度（零 LLM，保留旧直接调用兼容接口）。
 
-      - reviewed_points（本轮 supervisor 针对复习的点）中未再错的 → 复习通过（间隔拉长）；又错的 → 重置
-      - wrong_gaps 中不在复习集的新错点 → 新增 / 重置（明天到期）
-
-    返回更新后的 review_schedule state（便于测试断言）。
+    正式 Quiz / Adaptive / Tutor 均已通过 ``commit_learning_memory`` 内部的
+    ``apply_session_review_observations`` 基于核实后的作答证据统一更新。
     """
     today = today or date.today()
+
     def update_schedule(current: dict | None) -> tuple[dict, dict]:
         state = current or {"items": {}}
         applied_sessions = list(state.get("_applied_sessions") or [])

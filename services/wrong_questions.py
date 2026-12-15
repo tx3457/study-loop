@@ -5,9 +5,14 @@ import uuid
 from pydantic import ValidationError
 
 from models.quiz import Question
-from models.session import QuestionView, QuizSession
+from models.session import (
+    QuestionProvenanceEntry,
+    QuestionProvenanceSidecar,
+    QuestionView,
+    QuizSession,
+)
 from models.wrong_questions import WrongEntry, WrongQuestionBank
-from services.memory import list_errors
+from services.memory import _WRONG_QUESTION_SOURCE_PREFIX, list_errors
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +98,44 @@ def _question_views(session: QuizSession) -> list[QuestionView]:
         )
         for index, question in enumerate(session.questions)
     ]
+
+
+def build_repractice_provenance(
+    session: QuizSession,
+    *,
+    entries: list[WrongEntry] | None = None,
+) -> QuestionProvenanceSidecar:
+    """Build a signed server-side provenance sidecar for a wrong-question repractice session."""
+    provenance_entries: list[QuestionProvenanceEntry] = []
+    if entries is not None:
+        for index, entry in enumerate(entries):
+            gap = (entry.knowledge_gap or "").strip() or None
+            provenance_entries.append(
+                QuestionProvenanceEntry(
+                    question_index=index,
+                    kind="wrong_question",
+                    source_error_id=entry.entry_id,
+                    target_point=gap,
+                )
+            )
+    else:
+        for index, question in enumerate(session.questions):
+            if question.source.startswith(_WRONG_QUESTION_SOURCE_PREFIX):
+                error_id = question.source.removeprefix(_WRONG_QUESTION_SOURCE_PREFIX).strip()
+                if error_id:
+                    provenance_entries.append(
+                        QuestionProvenanceEntry(
+                            question_index=index,
+                            kind="wrong_question",
+                            source_error_id=error_id,
+                        )
+                    )
+    return QuestionProvenanceSidecar.build(
+        subject=session.user_id,
+        document_id=session.document_id,
+        origin="wrong_question",
+        entries=provenance_entries,
+    )
 
 
 async def prepare_repractice_session(

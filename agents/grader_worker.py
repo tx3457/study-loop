@@ -23,7 +23,6 @@ from agents.state import TutorState
 from models.grader import GradingReport
 from services.memory import consolidate_session_extras, get_mastery
 from services.session import sessions
-from services.srs import update_after_session
 from services.tutor_sessions import restore_completed_tutor_session
 
 logger = logging.getLogger(__name__)
@@ -87,13 +86,14 @@ async def grader_worker(state: TutorState) -> dict:
     postprocess_lock = _postprocess_locks.setdefault(report.session_id, asyncio.Lock())
 
     async with postprocess_lock:
-        # ② 画像 EMA 写回（adapt_writer 复用：write_episodic_memory + update_semantic_memory）
-        if not session.profile_written:
+        # ② 画像 EMA + 证据核实后的 SRS 调度统一在 adapt_writer/commit_learning_memory 中完成；
+        # 失败时 profile_written 与 review_schedule_written 均保持 False 以便同进程重试修复。
+        if not session.profile_written or not session.review_schedule_written:
             try:
                 await adapt_writer.ainvoke(writer_state)
             except Exception as e:
                 logger.warning(
-                    "[grader_worker] adapt_writer 画像写回失败（不中断闭环）: "
+                    "[grader_worker] adapt_writer 画像/调度写回失败（保留待修复状态）: "
                     "error_type=%s",
                     type(e).__name__,
                 )
@@ -133,27 +133,6 @@ async def grader_worker(state: TutorState) -> dict:
                 logger.warning(
                     "[grader_worker] consolidate_session_extras 失败（不中断闭环）: "
                     "error_type=%s",
-                    type(e).__name__,
-                )
-
-        # ⑤ SRS 调度按会话幂等；身份错配时不采用调用方携带的旧复习点。
-        if not session.review_schedule_written:
-            try:
-                await update_after_session(
-                    user_id,
-                    document_id,
-                    reviewed_points=(
-                        list(state.get("weak_points", []) or [])
-                        if ownership_matches
-                        else []
-                    ),
-                    wrong_gaps=gaps,
-                    session_id=report.session_id,
-                )
-                session.review_schedule_written = True
-            except Exception as e:
-                logger.warning(
-                    "[grader_worker] SRS 调度更新失败（不中断闭环）: error_type=%s",
                     type(e).__name__,
                 )
 

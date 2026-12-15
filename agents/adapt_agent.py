@@ -136,13 +136,18 @@ async def _write_profile(state: OrchestratorState) -> dict:
             ),
         })
 
+    def mark_written() -> None:
+        session.profile_written = True
+        session.review_schedule_written = True
+
     await commit_learning_memory(
         user_id,
         report,
         document_id,
         questions=session.questions,
+        session_origin="standard",
         after_write=record_decision,
-        on_core_written=lambda: setattr(session, "profile_written", True),
+        on_core_written=mark_written,
     )
     return {}
 

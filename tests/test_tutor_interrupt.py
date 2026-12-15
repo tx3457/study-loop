@@ -106,8 +106,7 @@ class TestTutorInterrupt(unittest.IsolatedAsyncioTestCase):
              patch.object(gw.grader_agent, "ainvoke", AsyncMock(side_effect=_perfect_grade)), \
              patch.object(gw.adapt_writer, "ainvoke", AsyncMock(return_value={})), \
              patch.object(gw, "get_mastery", AsyncMock(return_value=0.9)), \
-             patch.object(gw, "consolidate_session_extras", AsyncMock()), \
-             patch.object(gw, "update_after_session", AsyncMock()):
+             patch.object(gw, "consolidate_session_extras", AsyncMock()):
 
             async with open_sqlite_checkpointer(self.db_path) as cp:
                 graph = compile_tutor_graph(cp)
@@ -137,8 +136,7 @@ class TestTutorInterrupt(unittest.IsolatedAsyncioTestCase):
              patch.object(gw.grader_agent, "ainvoke", AsyncMock(side_effect=_perfect_grade)), \
              patch.object(gw.adapt_writer, "ainvoke", AsyncMock(return_value={})), \
              patch.object(gw, "get_mastery", AsyncMock(return_value=0.9)), \
-             patch.object(gw, "consolidate_session_extras", AsyncMock()), \
-             patch.object(gw, "update_after_session", AsyncMock()):
+             patch.object(gw, "consolidate_session_extras", AsyncMock()):
 
             # 第一段进程：跑到 interrupt 暂停后"崩溃"（退出 async with）
             async with open_sqlite_checkpointer(self.db_path) as cp:

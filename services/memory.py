@@ -1076,7 +1076,10 @@ def _source_error_ids(questions: list[Question] | None) -> dict[str, str]:
 def _check_learning_report_sync(
     user_id: str, report: GradingReport, document_id: str,
     questions: list[Question] | None = None,
-    *, check_questions: bool = False,
+    *,
+    check_questions: bool = False,
+    session_origin: str | None = None,
+    question_provenance=None,
 ) -> dict | None:
     """拒绝冲突的会话重放；原件先落地时，派生状态也必须服从该原件。"""
     with _store_access_lock():
@@ -1100,8 +1103,26 @@ def _check_learning_report_sync(
                 conflict |= retained_gaps != report_gaps
         if check_questions and value.get("questions_sha256"):
             conflict |= value["questions_sha256"] != _questions_sha256(questions)
-        elif check_questions and questions is not None and "source_error_ids" in value:
+        elif (
+            check_questions
+            and questions is not None
+            and "source_error_ids" in value
+            and value.get("review_observations_version") is None
+        ):
             conflict |= value["source_error_ids"] != _source_error_ids(questions)
+        if check_questions and "provenance_sha256" in value:
+            expected_prov_sha = (
+                question_provenance.provenance_sha256
+                if question_provenance is not None
+                else None
+            )
+            conflict |= value.get("provenance_sha256") != expected_prov_sha
+        if (
+            check_questions
+            and "session_origin" in value
+            and session_origin is not None
+        ):
+            conflict |= value.get("session_origin") != session_origin
         if conflict:
             raise MemorySessionConflictError("learning session conflicts with retained evidence")
         return copy.deepcopy(value)
@@ -1182,11 +1203,18 @@ def _resolve_error_sync(
     user_id: str,
     error_id: str,
     resolved_session_id: str,
+    *,
+    expected_document_id: str | None = None,
 ) -> bool:
     namespace = _bank_ns(user_id, "error_log")
     with _store_access_lock():
         item = store.get(namespace, error_id)
         if item is None:
+            return False
+        if (
+            expected_document_id is not None
+            and item.value.get("document_id") != expected_document_id
+        ):
             return False
         payload = copy.deepcopy(item.value)
         resolution_source = store.get(
@@ -1251,6 +1279,8 @@ async def resolve_error(
     user_id: str,
     error_id: str,
     resolved_session_id: str,
+    *,
+    expected_document_id: str | None = None,
 ) -> bool:
     """把重练答对的错题标为已解决，同时保留原始事件供审计。"""
     if DATABASE_URL:
@@ -1258,7 +1288,12 @@ async def resolve_error(
 
         def operation() -> None:
             result.append(
-                _resolve_error_sync(user_id, error_id, resolved_session_id)
+                _resolve_error_sync(
+                    user_id,
+                    error_id,
+                    resolved_session_id,
+                    expected_document_id=expected_document_id,
+                )
             )
 
         await _run_store_io(
@@ -1270,7 +1305,12 @@ async def resolve_error(
             operation_name="resolve_error",
         )
         return result[0]
-    return _resolve_error_sync(user_id, error_id, resolved_session_id)
+    return _resolve_error_sync(
+        user_id,
+        error_id,
+        resolved_session_id,
+        expected_document_id=expected_document_id,
+    )
 
 
 async def append_decision(user_id: str, decision: dict) -> None:
@@ -1541,33 +1581,180 @@ async def get_user_sessions(user_id: str) -> list[dict]:
     return items[:200]
 
 
+def _verify_session_provenance_sync(
+    user_id: str,
+    document_id: str,
+    session_origin: str,
+    questions: list[Question] | None,
+    question_provenance,
+) -> tuple[object, dict[str, str], dict[str, dict]]:
+    """Verify server-side wrong-question/concept provenance against error_log.
+
+    Model-authored ``Question.source`` prefixes are NEVER trusted on standard
+    sessions. On server-marked ``wrong_question`` sessions, every referenced
+    source error must belong to the same user and document in ``error_log``.
+    """
+    verified_source_error_ids: dict[str, str] = {}
+    verified_errors_by_id: dict[str, dict] = {}
+    effective_provenance = question_provenance
+
+    with _store_access_lock():
+        error_ns = _bank_ns(user_id, "error_log")
+        if session_origin == "wrong_question":
+            if (
+                question_provenance is not None
+                and question_provenance.subject == user_id
+                and question_provenance.document_id == document_id
+                and question_provenance.origin == "wrong_question"
+            ):
+                for entry in question_provenance.entries:
+                    if entry.kind != "wrong_question" or not entry.source_error_id:
+                        continue
+                    if questions is not None and not (0 <= entry.question_index < len(questions)):
+                        continue
+                    err_item = store.get(error_ns, entry.source_error_id)
+                    if err_item is None or err_item.value.get("document_id") != document_id:
+                        continue
+                    verified_source_error_ids[str(entry.question_index)] = entry.source_error_id
+                    verified_errors_by_id[entry.source_error_id] = copy.deepcopy(err_item.value)
+            elif question_provenance is None and questions is not None:
+                # Backward-compatible path for in-flight pre-Stage-C server-marked
+                # wrong_question sessions: still require matching error_log ownership,
+                # document_id, and question/answer identity.
+                from models.session import QuestionProvenanceEntry, QuestionProvenanceSidecar
+
+                inferred_entries = []
+                for idx, question in enumerate(questions):
+                    if not question.source.startswith(_WRONG_QUESTION_SOURCE_PREFIX):
+                        continue
+                    err_id = question.source.removeprefix(_WRONG_QUESTION_SOURCE_PREFIX).strip()
+                    if not err_id:
+                        continue
+                    err_item = store.get(error_ns, err_id)
+                    if (
+                        err_item is None
+                        or err_item.value.get("document_id") != document_id
+                        or err_item.value.get("question") != question.question
+                        or err_item.value.get("correct_answer") != question.answer
+                    ):
+                        continue
+                    verified_source_error_ids[str(idx)] = err_id
+                    verified_errors_by_id[err_id] = copy.deepcopy(err_item.value)
+                    inferred_entries.append(
+                        QuestionProvenanceEntry(
+                            question_index=idx,
+                            kind="wrong_question",
+                            source_error_id=err_id,
+                        )
+                    )
+                if inferred_entries:
+                    effective_provenance = QuestionProvenanceSidecar.build(
+                        subject=user_id,
+                        document_id=document_id,
+                        origin="wrong_question",
+                        entries=inferred_entries,
+                    )
+    return effective_provenance, verified_source_error_ids, verified_errors_by_id
+
+
+def _legacy_error_already_resolved_by_session_sync(
+    user_id: str,
+    error_id: str,
+    document_id: str,
+    session_id: str,
+) -> bool:
+    with _store_access_lock():
+        item = store.get(_bank_ns(user_id, "error_log"), error_id)
+        if item is None or item.value.get("document_id") != document_id:
+            return False
+        return (
+            item.value.get("resolved_session_id") == session_id
+            or item.value.get("last_resolved_session_id") == session_id
+        )
+
+
 async def write_episodic_memory(
     user_id: str,
     report: GradingReport,
     document_id: str,
     questions: list[Question] | None = None,
+    *,
+    session_origin: str = "standard",
+    question_provenance=None,
 ) -> None:
     """兼容 API：写入 session_briefs（聚合摘要）+ error_log（每错题单条）。"""
+    from services.srs import REVIEW_RULE_VERSION, build_session_review_observations
+
+    if session_origin not in {"standard", "wrong_question"}:
+        raise ValueError(f"unsupported session_origin: {session_origin!r}")
+
+    observed_at = _now_iso()
+    review_date = observed_at[:10] if len(observed_at) >= 10 else date.today().isoformat()
+    effective_provenance, verified_source_error_ids, verified_errors_by_id = await _run_store_io(
+        lambda: _verify_session_provenance_sync(
+            user_id,
+            document_id,
+            session_origin,
+            questions,
+            question_provenance,
+        ),
+        operation_name="verify_session_provenance",
+    )
+    review_observations, unprovable_count = build_session_review_observations(
+        user_id=user_id,
+        document_id=document_id,
+        session_origin=session_origin,
+        report=report,
+        questions=questions,
+        question_provenance=effective_provenance,
+        verified_errors_by_id=verified_errors_by_id,
+        observed_at=observed_at,
+        review_date=review_date,
+    )
+    if unprovable_count:
+        logger.info(
+            "[memory] skipped unprovable review attributions: session_id=%s count=%d",
+            report.session_id,
+            unprovable_count,
+        )
+
     knowledge_gaps = [g.knowledge_gap for g in report.grades
                       if not g.is_correct and g.knowledge_gap]
     await append_session_brief(user_id, {
         "session_id": report.session_id,
         "document_id": document_id,
-        "date": date.today().isoformat(),
+        "date": review_date,
+        "timestamp": observed_at,
         "correct_rate": report.score,
         "total_questions": report.total,
         "knowledge_gaps": knowledge_gaps,
         "report_sha256": _report_sha256(report),
         "questions_sha256": _questions_sha256(questions),
-        "source_error_ids": _source_error_ids(questions),
+        "source_error_ids": verified_source_error_ids,
+        "session_origin": session_origin,
+        "provenance_sha256": (
+            question_provenance.provenance_sha256
+            if question_provenance is not None
+            else None
+        ),
+        "review_observations_version": REVIEW_RULE_VERSION,
+        "review_date": review_date,
+        "review_observations": review_observations,
+        "unprovable_attribution_count": unprovable_count,
         "question_type": (
             questions[0].type if questions and len({q.type for q in questions}) == 1 else None
         ),
     })
     try:
-        await _run_store_io(
+        retained_source = await _run_store_io(
             lambda: _check_learning_report_sync(
-                user_id, report, document_id, questions, check_questions=True,
+                user_id,
+                report,
+                document_id,
+                questions,
+                check_questions=True,
+                session_origin=session_origin,
+                question_provenance=question_provenance,
             ),
             operation_name="check_episodic_report",
         )
@@ -1576,6 +1763,11 @@ async def write_episodic_memory(
         # 公共提交和 semantic API 会拒绝该冲突，阻止产生矛盾画像。
         return
 
+    is_stage_c_source = bool(
+        retained_source and retained_source.get("review_observations_version") is not None
+    )
+    retained_error_ids = (retained_source or {}).get("source_error_ids") or {}
+
     # 每个错题单独入 error_log（便于错题本 / 间隔重复）
     for g in report.grades:
         question = (
@@ -1583,22 +1775,30 @@ async def write_episodic_memory(
             if questions is not None and 0 <= g.index < len(questions)
             else None
         )
-        source_error_id = None
-        if question and question.source.startswith(_WRONG_QUESTION_SOURCE_PREFIX):
-            source_error_id = question.source.removeprefix(
-                _WRONG_QUESTION_SOURCE_PREFIX
-            )
+        source_error_id = retained_error_ids.get(str(g.index))
 
         if g.is_correct:
             if source_error_id:
+                if not is_stage_c_source:
+                    # Legacy retained session without Stage-C provenance: preserve
+                    # historical conclusions, do not add new unprovable resolutions.
+                    already_resolved = await _run_store_io(
+                        lambda eid=source_error_id: _legacy_error_already_resolved_by_session_sync(
+                            user_id, eid, document_id, report.session_id
+                        ),
+                        operation_name="check_legacy_error_resolution",
+                    )
+                    if not already_resolved:
+                        continue
                 resolved = await resolve_error(
                     user_id,
                     source_error_id,
                     report.session_id,
+                    expected_document_id=document_id,
                 )
                 if not resolved:
                     logger.warning(
-                        "重练已答对，但源错题不存在: user=%s error_id=%s",
+                        "重练已答对，但源错题不存在或归属不匹配: user=%s error_id=%s",
                         user_id,
                         source_error_id,
                     )
@@ -1986,10 +2186,17 @@ async def commit_learning_memory(
     document_id: str,
     *,
     questions: list[Question] | None = None,
+    session_origin: str = "standard",
+    question_provenance=None,
     after_write: Callable[[], Awaitable[None]] | None = None,
     on_core_written: Callable[[], None] | None = None,
 ) -> None:
-    """完整提交 episodic + semantic memory，再归档并刷新本地快照。"""
+    """完整提交 episodic + semantic + review_schedule，再归档并刷新本地快照。
+
+    顺序严格遵循：校验原件 → 核心学习状态 → 调度写入 → 可选建议和归档 → 必要快照 → 完成标记。
+    任一步骤（含调度写入与本地快照）失败时，不触发 ``on_core_written``。
+    """
+    from services.srs import apply_session_review_observations
 
     async def operation() -> None:
         await write_episodic_memory(
@@ -1997,14 +2204,34 @@ async def commit_learning_memory(
             report,
             document_id,
             questions=questions,
+            session_origin=session_origin,
+            question_provenance=question_provenance,
         )
-        await _run_store_io(
+        retained_source = await _run_store_io(
             lambda: _check_learning_report_sync(
-                user_id, report, document_id, questions, check_questions=True,
+                user_id,
+                report,
+                document_id,
+                questions,
+                check_questions=True,
+                session_origin=session_origin,
+                question_provenance=question_provenance,
             ),
             operation_name="check_learning_report",
         )
         await update_semantic_memory(user_id, report, document_id)
+        if (
+            retained_source is not None
+            and retained_source.get("review_observations_version") is not None
+        ):
+            observations = list(retained_source.get("review_observations") or [])
+            if observations:
+                await apply_session_review_observations(
+                    user_id,
+                    report.session_id,
+                    observations,
+                    persist=False,
+                )
         question_types = {q.type for q in questions or []}
         try:
             await consolidate_session_extras(

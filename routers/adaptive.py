@@ -1012,13 +1012,18 @@ async def _write_checkpointed_memory(
         )
         decision_written = True
 
+    def mark_written() -> None:
+        quiz.profile_written = True
+        quiz.review_schedule_written = True
+
     await commit_learning_memory(
         aggregate.user_id,
         report,
         aggregate.document_id,
         questions=quiz.questions,
+        session_origin="standard",
         after_write=record_decision,
-        on_core_written=lambda: setattr(quiz, "profile_written", True),
+        on_core_written=mark_written,
     )
     # ``commit_learning_memory`` deliberately treats its audit callback as
     # fail-soft. Adaptive cannot checkpoint the shared memory marker until the

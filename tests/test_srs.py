@@ -20,6 +20,8 @@ from unittest.mock import AsyncMock, patch
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from services.srs import (
+    apply_session_review_observations,
+    encode_schedule_key,
     get_due_review_items,
     get_due_reviews,
     sm2_update,
@@ -129,6 +131,49 @@ class TestSchedule(unittest.IsolatedAsyncioTestCase):
         due_m = await get_due_reviews(uid, "docM", today=date(2026, 6, 10))
         self.assertIn("医学点", due_m)
         self.assertNotIn("数学点", due_m)
+
+    async def test_v2_tuple_keys_avoid_delimiter_collision_and_read_legacy_entries(self):
+        uid = "srs_v2_collision"
+        self.assertNotEqual(
+            encode_schedule_key("a", "b::c"),
+            encode_schedule_key("a::b", "c"),
+        )
+        await apply_session_review_observations(
+            uid,
+            "s-col-1",
+            [
+                {
+                    "schedule_key": encode_schedule_key("a", "b::c"),
+                    "kind": "concept",
+                    "point": "b::c",
+                    "document_id": "a",
+                    "source_error_id": None,
+                    "session_id": "s-col-1",
+                    "rule_version": 1,
+                    "observed_at": "2026-06-01T09:00:00",
+                    "review_date": "2026-06-01",
+                    "min_question_index": 0,
+                    "passed": False,
+                    "quality": 2,
+                },
+                {
+                    "schedule_key": encode_schedule_key("a::b", "c"),
+                    "kind": "concept",
+                    "point": "c",
+                    "document_id": "a::b",
+                    "source_error_id": None,
+                    "session_id": "s-col-1",
+                    "rule_version": 1,
+                    "observed_at": "2026-06-01T09:00:00",
+                    "review_date": "2026-06-01",
+                    "min_question_index": 1,
+                    "passed": False,
+                    "quality": 2,
+                },
+            ],
+        )
+        self.assertEqual(await get_due_reviews(uid, "a", today=date(2026, 6, 2)), ["b::c"])
+        self.assertEqual(await get_due_reviews(uid, "a::b", today=date(2026, 6, 2)), ["c"])
 
 
 if __name__ == "__main__":

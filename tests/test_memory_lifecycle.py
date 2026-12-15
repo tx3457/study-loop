@@ -65,12 +65,28 @@ class TestMemoryLifecycle(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_resolved_point_is_hidden_and_new_wrong_evidence_reactivates_it(self):
+        from models.session import QuestionProvenanceEntry, QuestionProvenanceSidecar
+
         m = self.memory
         original = report("wrong", wrong=True)
         await m.commit_learning_memory(self.user, original, self.doc, questions=[question()])
+        prov = QuestionProvenanceSidecar.build(
+            subject=self.user,
+            document_id=self.doc,
+            origin="wrong_question",
+            entries=[
+                QuestionProvenanceEntry(
+                    question_index=0,
+                    kind="wrong_question",
+                    source_error_id="wrong:0",
+                )
+            ],
+        )
         await m.commit_learning_memory(
             self.user, report("correct"), self.doc,
             questions=[question("wrong-question:wrong:0")],
+            session_origin="wrong_question",
+            question_provenance=prov,
         )
         self.assertEqual(await m.get_weak_points(self.user, self.doc), [])
         self.assertEqual(await m.get_prioritized_weak_points(self.user, self.doc), [])
@@ -171,25 +187,74 @@ class TestMemoryLifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await m.list_errors(self.user, self.doc), [])
 
     async def test_delayed_wrong_repractice_cannot_reopen_a_later_resolution(self):
+        from models.session import QuestionProvenanceEntry, QuestionProvenanceSidecar
+
         m = self.memory
         await m.commit_learning_memory(self.user, report("original", wrong=True), self.doc)
         practice_question = question("wrong-question:original:0")
+        prov = QuestionProvenanceSidecar.build(
+            subject=self.user,
+            document_id=self.doc,
+            origin="wrong_question",
+            entries=[
+                QuestionProvenanceEntry(
+                    question_index=0,
+                    kind="wrong_question",
+                    source_error_id="original:0",
+                )
+            ],
+        )
         older = report("older-practice", wrong=True)
-        await m.write_episodic_memory(self.user, older, self.doc, [practice_question])
         await m.write_episodic_memory(
-            self.user, report("later-correct"), self.doc, [practice_question],
+            self.user,
+            older,
+            self.doc,
+            [practice_question],
+            session_origin="wrong_question",
+            question_provenance=prov,
+        )
+        await m.write_episodic_memory(
+            self.user,
+            report("later-correct"),
+            self.doc,
+            [practice_question],
+            session_origin="wrong_question",
+            question_provenance=prov,
         )
         await m.update_semantic_memory(self.user, older, self.doc)
         self.assertEqual(await m.get_weak_points(self.user, self.doc), [])
 
     async def test_latest_resolution_survives_weak_point_eviction(self):
+        from models.session import QuestionProvenanceEntry, QuestionProvenanceSidecar
+
         m = self.memory
         await m.commit_learning_memory(self.user, report("original", wrong=True), self.doc)
         q = question("wrong-question:original:0")
-        await m.write_episodic_memory(self.user, report("correct-1"), self.doc, [q])
+        prov = QuestionProvenanceSidecar.build(
+            subject=self.user,
+            document_id=self.doc,
+            origin="wrong_question",
+            entries=[
+                QuestionProvenanceEntry(
+                    question_index=0,
+                    kind="wrong_question",
+                    source_error_id="original:0",
+                )
+            ],
+        )
+        await m.write_episodic_memory(
+            self.user, report("correct-1"), self.doc, [q],
+            session_origin="wrong_question", question_provenance=prov,
+        )
         delayed = report("wrong-again", wrong=True)
-        await m.write_episodic_memory(self.user, delayed, self.doc, [q])
-        await m.write_episodic_memory(self.user, report("correct-2"), self.doc, [q])
+        await m.write_episodic_memory(
+            self.user, delayed, self.doc, [q],
+            session_origin="wrong_question", question_provenance=prov,
+        )
+        await m.write_episodic_memory(
+            self.user, report("correct-2"), self.doc, [q],
+            session_origin="wrong_question", question_provenance=prov,
+        )
         await m.append_weak_points(
             self.user, [f"other-{i}" for i in range(m.WEAK_POINTS_MAX)], self.doc,
         )
