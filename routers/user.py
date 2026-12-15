@@ -12,6 +12,7 @@ from services.learner_preferences import (
     update_declared_preferences,
     update_memory_controls,
 )
+from services.learning_strategy import build_next_step_plan, skip_plan_item
 from services.memory import get_user_profile, get_user_sessions
 from services.srs import get_due_review_items
 from services.vectorstore import NotFoundError, ensure_document_available
@@ -190,4 +191,41 @@ async def put_memory_controls(
         clear_explicit_preferences_scope=req.clear_explicit_preferences_scope,
         clear_document_id=req.clear_document_id,
         idempotency_key=key,
+    )
+
+
+class SkipPlanItemRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    item_id: str = Field(min_length=1, max_length=128)
+    document_id: str | None = Field(default=None, min_length=1, max_length=512)
+
+
+@router.get("/{user_id}/memory/next-plan")
+async def get_next_step_plan(
+    user_id: str,
+    document_id: str | None = None,
+    subject: str = Depends(require_user_id),
+):
+    """只读观察版下一次学习计划（最多 3 项，默认不影响真实出题）。"""
+    user_id = require_own_subject(user_id, subject)
+    if document_id is not None:
+        await _verify_owned_document(document_id, user_id)
+    return await build_next_step_plan(user_id, document_id=document_id)
+
+
+@router.post("/{user_id}/memory/next-plan/skip")
+async def skip_next_step_plan_item(
+    user_id: str,
+    req: SkipPlanItemRequest,
+    subject: str = Depends(require_user_id),
+):
+    """跳过下一次计划中的某一项，跳过后不自动复活。"""
+    user_id = require_own_subject(user_id, subject)
+    if req.document_id is not None:
+        await _verify_owned_document(req.document_id, user_id)
+    return await skip_plan_item(
+        user_id,
+        item_id=req.item_id,
+        document_id=req.document_id,
     )
