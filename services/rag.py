@@ -48,6 +48,7 @@ async def generate_question_from_chunks(
     difficulty_score: float | None = None,
     weak_points: list[str] | None = None,
     reflected_message: str = "",
+    preference_hints: dict[str, str] | None = None,
 ):
     """接受预取的 chunks，直接生成题目。供评估脚本对比不同检索策略使用。
 
@@ -67,6 +68,19 @@ async def generate_question_from_chunks(
         gaps_str = "、".join(weak_points[:5])
         adaptive_section = f"\n- 用户薄弱知识点（优先围绕这些知识点出题）：{gaps_str}"
 
+    # 显式偏好提示（仅允许白名单枚举键，不注入自由文本目标）
+    preference_section = ""
+    if preference_hints:
+        hint_parts: list[str] = []
+        if preference_hints.get("language"):
+            hint_parts.append(f"回答语言={preference_hints['language']}")
+        if preference_hints.get("example_language"):
+            hint_parts.append(f"示例语言={preference_hints['example_language']}")
+        if preference_hints.get("explanation_style"):
+            hint_parts.append(f"解析风格={preference_hints['explanation_style']}")
+        if hint_parts:
+            preference_section = "\n- 用户学习偏好（参考项）：" + "，".join(hint_parts)
+
     # Reflection 回灌:critic 拒绝后的反思文本,优先级最高,放最显眼位置
     reflection_section = ""
     if reflected_message:
@@ -81,7 +95,7 @@ async def generate_question_from_chunks(
 
 出题要求：
 - 数量：{count} 道 {type} 题
-- 难度：{difficulty_desc}{adaptive_section}{reflection_section}""",
+- 难度：{difficulty_desc}{adaptive_section}{preference_section}{reflection_section}""",
         },
     ]
     question = await llm_parse(
@@ -107,6 +121,7 @@ async def generate_question(
     reflected_message: str = "",
     *,
     owner_id: str,
+    preference_hints: dict[str, str] | None = None,
 ):
     result = await retrieve_with_rewrite(document_id, description, owner_id=owner_id)
     chunks = result["documents"][0]
@@ -118,4 +133,5 @@ async def generate_question(
         difficulty_score=difficulty_score,
         weak_points=weak_points,
         reflected_message=reflected_message,
+        preference_hints=preference_hints,
     )

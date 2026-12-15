@@ -480,13 +480,31 @@ def _apply(items: dict, document_id: str | None, point: str, quality: int, today
 async def get_due_reviews(user_id: str, document_id: str | None = None,
                           today: date | None = None, limit: int = 5) -> list[str]:
     """返回到期（due <= today）该复习的知识点，按到期日升序（最该复习的在前）。"""
+    from services.learner_preferences import (
+        get_memory_controls_fail_closed,
+        is_document_personalization_paused,
+        is_weak_point_ignored,
+    )
+
+    controls, controls_unavailable = await get_memory_controls_fail_closed(user_id)
+    if controls_unavailable:
+        return []
+    if document_id is not None and is_document_personalization_paused(controls, document_id):
+        return []
+
     today = today or date.today()
     items = (await read_bank_state(user_id, _REVIEW_BANK) or {}).get("items", {})
     due = []
     for it in items.values():
         if not isinstance(it, dict):
             continue
-        if document_id is not None and it.get("document_id") not in (document_id, None):
+        item_doc = it.get("document_id")
+        if document_id is not None and item_doc not in (document_id, None):
+            continue
+        if item_doc is not None and is_document_personalization_paused(controls, item_doc):
+            continue
+        point = it.get("point")
+        if not point or is_weak_point_ignored(controls, item_doc, str(point)):
             continue
         if it.get("due", "") and it.get("due", "") <= today.isoformat():
             due.append(it)
@@ -503,6 +521,18 @@ async def get_due_review_items(user_id: str, document_id: str | None = None,
     属于哪份材料、已经复习过几次。这些字段 _apply 和 apply_session_review_observations
     本来就写进了 items,这里统一按记录内 document_id 与 point 读取旧键和新键。
     """
+    from services.learner_preferences import (
+        get_memory_controls_fail_closed,
+        is_document_personalization_paused,
+        is_weak_point_ignored,
+    )
+
+    controls, controls_unavailable = await get_memory_controls_fail_closed(user_id)
+    if controls_unavailable:
+        return []
+    if document_id is not None and is_document_personalization_paused(controls, document_id):
+        return []
+
     today = today or date.today()
     items = (await read_bank_state(user_id, _REVIEW_BANK) or {}).get("items", {})
     horizon = today.isoformat()
@@ -513,7 +543,12 @@ async def get_due_review_items(user_id: str, document_id: str | None = None,
         point = it.get("point")
         if not point:
             continue
-        if document_id is not None and it.get("document_id") not in (document_id, None):
+        item_doc = it.get("document_id")
+        if document_id is not None and item_doc not in (document_id, None):
+            continue
+        if item_doc is not None and is_document_personalization_paused(controls, item_doc):
+            continue
+        if is_weak_point_ignored(controls, item_doc, str(point)):
             continue
         due_on = it.get("due") or ""
         if not due_on or due_on > horizon:

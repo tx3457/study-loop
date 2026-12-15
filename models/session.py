@@ -157,6 +157,8 @@ class SessionStartRequest(BaseModel):
     count: int = Field(default=5, ge=1, le=10)
     difficulty: Literal["easy", "medium", "hard"] = "medium"
     type: Literal["choice", "true_false", "short_answer"] = "choice"
+    difficulty_explicit: bool | None = None
+    type_explicit: bool | None = None
     user_id: str = Field(default="default_user", min_length=1, max_length=128)
     learning_path_source: LearningPathQuizSource | None = None
 

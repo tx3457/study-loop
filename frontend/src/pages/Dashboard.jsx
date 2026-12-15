@@ -3,11 +3,16 @@ import { useNavigate } from 'react-router-dom'
 import {
   createIdempotencyKey,
   getDueReviews,
+  getMemoryOverview,
+  getMemoryPreferences,
   getModelUsage,
   getUserProfile,
   getUserSessions,
   getDocuments,
   getWrongQuestions,
+  parseMemoryPreferenceDraft,
+  updateMemoryControls,
+  updateMemoryPreferences,
 } from '../api/client'
 import {
   createWrongQuestionQuizRecovery,
@@ -43,6 +48,22 @@ export default function Dashboard() {
   const [practiceConflict, setPracticeConflict] = useState(null)
   const [error, setError] = useState(null)
   const [partialError, setPartialError] = useState(null)
+  const [prefDoc, setPrefDoc] = useState('')
+  const [memoryPrefs, setMemoryPrefs] = useState(null)
+  const [memoryOverview, setMemoryOverview] = useState(null)
+  const [draftSentence, setDraftSentence] = useState('')
+  const [draftResult, setDraftResult] = useState(null)
+  const [prefForm, setPrefForm] = useState({
+    language: '',
+    example_language: '',
+    explanation_style: '',
+    difficulty: '',
+    question_type: '',
+    learning_goal: '',
+  })
+  const [memoryActionError, setMemoryActionError] = useState(null)
+  const [memoryActionNotice, setMemoryActionNotice] = useState(null)
+  const [memoryBusy, setMemoryBusy] = useState(false)
   const [sourceStatus, setSourceStatus] = useState({
     documents: 'loading',
     sessions: 'loading',
@@ -174,6 +195,179 @@ export default function Dashboard() {
       dashboardRequestId.current += 1
     }
   }, [loadDashboard])
+
+  /* ── 学习偏好与记忆控制（辅助面板，独立加载不阻断主报告） ────────── */
+  const loadMemoryPanel = useCallback(async (docId = '') => {
+    try {
+      const [prefsData, overviewData] = await Promise.all([
+        getMemoryPreferences('default_user', { documentId: docId || null }),
+        getMemoryOverview('default_user', { documentId: docId || null }),
+      ])
+      setMemoryPrefs(prefsData)
+      setMemoryOverview(overviewData)
+      const activeScope = docId
+        ? prefsData?.explicit_document || {}
+        : prefsData?.explicit_global || {}
+      setPrefForm({
+        language: activeScope.language?.value || '',
+        example_language: activeScope.example_language?.value || '',
+        explanation_style: activeScope.explanation_style?.value || '',
+        difficulty: activeScope.difficulty?.value || '',
+        question_type: activeScope.question_type?.value || '',
+        learning_goal: activeScope.learning_goal?.value || '',
+      })
+    } catch {
+      // 记忆控制辅助面板加载失败时不破坏主仪表盘
+    }
+  }, [])
+
+  useEffect(() => {
+    loadMemoryPanel(prefDoc)
+  }, [loadMemoryPanel, prefDoc])
+
+  const handleGenerateDraft = async () => {
+    if (!draftSentence.trim()) return
+    setMemoryActionError(null)
+    setMemoryActionNotice(null)
+    setMemoryBusy(true)
+    try {
+      const result = await parseMemoryPreferenceDraft(draftSentence.trim())
+      setDraftResult(result)
+      if (!result.needs_manual_selection && result.draft) {
+        setPrefForm(prev => ({
+          ...prev,
+          ...result.draft,
+        }))
+      }
+    } catch (err) {
+      setMemoryActionError(err.message)
+    } finally {
+      setMemoryBusy(false)
+    }
+  }
+
+  const handleConfirmSavePreferences = async () => {
+    if (!memoryPrefs) return
+    setMemoryActionError(null)
+    setMemoryActionNotice(null)
+    const setPreferences = {}
+    const unsetKeys = []
+    const activeScope = prefDoc
+      ? memoryPrefs.explicit_document || {}
+      : memoryPrefs.explicit_global || {}
+    for (const key of ['language', 'example_language', 'explanation_style', 'difficulty', 'question_type', 'learning_goal']) {
+      const val = (prefForm[key] || '').trim()
+      if (val) {
+        setPreferences[key] = val
+      } else if (activeScope[key]) {
+        unsetKeys.push(key)
+      }
+    }
+    if (Object.keys(setPreferences).length === 0 && unsetKeys.length === 0) {
+      setMemoryActionError('请先选择或填写至少一项偏好，再确认保存。')
+      return
+    }
+    setMemoryBusy(true)
+    try {
+      await updateMemoryPreferences({
+        scope: prefDoc ? 'document' : 'global',
+        document_id: prefDoc || null,
+        expected_revision: memoryPrefs.revision ?? 0,
+        set_preferences: setPreferences,
+        unset_keys: unsetKeys,
+        idempotency_key: createIdempotencyKey(),
+      })
+      setDraftResult(null)
+      setDraftSentence('')
+      setMemoryActionNotice('学习偏好已保存并生效。')
+      await loadMemoryPanel(prefDoc)
+    } catch (err) {
+      setMemoryActionError(err.message)
+      if (err.status === 409) {
+        await loadMemoryPanel(prefDoc)
+      }
+    } finally {
+      setMemoryBusy(false)
+    }
+  }
+
+  const handleClearExplicitPreferences = async () => {
+    if (!memoryOverview) return
+    setMemoryActionError(null)
+    setMemoryActionNotice(null)
+    setMemoryBusy(true)
+    try {
+      await updateMemoryControls({
+        expected_revision: memoryOverview.control_revision ?? 0,
+        clear_explicit_preferences_scope: prefDoc ? 'document' : 'global',
+        clear_document_id: prefDoc || null,
+        idempotency_key: createIdempotencyKey(),
+      })
+      setDraftResult(null)
+      setMemoryActionNotice('已清除当前作用域的主动偏好（原始学习历史已保留）。')
+      await loadMemoryPanel(prefDoc)
+    } catch (err) {
+      setMemoryActionError(err.message)
+      if (err.status === 409) await loadMemoryPanel(prefDoc)
+    } finally {
+      setMemoryBusy(false)
+    }
+  }
+
+  const handleToggleDocumentPause = async () => {
+    if (!prefDoc || !memoryOverview) return
+    setMemoryActionError(null)
+    setMemoryActionNotice(null)
+    setMemoryBusy(true)
+    try {
+      const paused = Boolean(memoryOverview.personalization_paused)
+      await updateMemoryControls({
+        expected_revision: memoryOverview.control_revision ?? 0,
+        pause_document_id: paused ? null : prefDoc,
+        resume_document_id: paused ? prefDoc : null,
+        idempotency_key: createIdempotencyKey(),
+      })
+      setMemoryActionNotice(
+        paused
+          ? `已恢复《${prefDoc}》的个性化推荐。`
+          : `已暂停《${prefDoc}》的个性化推荐（原始学习历史已保留）。`,
+      )
+      await loadMemoryPanel(prefDoc)
+    } catch (err) {
+      setMemoryActionError(err.message)
+      if (err.status === 409) await loadMemoryPanel(prefDoc)
+    } finally {
+      setMemoryBusy(false)
+    }
+  }
+
+  const handleToggleWeakPointIgnore = async (item) => {
+    if (!memoryOverview) return
+    setMemoryActionError(null)
+    setMemoryActionNotice(null)
+    setMemoryBusy(true)
+    try {
+      const isIgnored = item.status === 'ignored'
+      const ref = { document_id: item.document_id || prefDoc || null, point: item.point }
+      await updateMemoryControls({
+        expected_revision: memoryOverview.control_revision ?? 0,
+        ignore_weak_points: isIgnored ? [] : [ref],
+        restore_weak_points: isIgnored ? [ref] : [],
+        idempotency_key: createIdempotencyKey(),
+      })
+      setMemoryActionNotice(
+        isIgnored
+          ? `已恢复弱点「${item.point}」的推荐。`
+          : `已忽略弱点「${item.point}」（原始学习历史已保留，不计为答对）。`,
+      )
+      await loadMemoryPanel(prefDoc)
+    } catch (err) {
+      setMemoryActionError(err.message)
+      if (err.status === 409) await loadMemoryPanel(prefDoc)
+    } finally {
+      setMemoryBusy(false)
+    }
+  }
 
   /* ── 加载错题本 ────────────────────────────────────────────────── */
   const loadWrongQuestions = useCallback(async (documentId) => {
@@ -581,6 +775,247 @@ export default function Dashboard() {
         </>
       )}
 
+      {/* ── 学习偏好与记忆管理（Stage F） ──────────────────────── */}
+      {memoryPrefs && (
+        <section className="dash-card memory-control-card" aria-label="学习偏好与记忆管理">
+          <div className="memory-header-row">
+            <div>
+              <h3>学习偏好与记忆管理</h3>
+              <p className="card-desc">
+                区分「你设置的」「根据练习推断」「历史来源未知」；暂停或忽略仅影响个性化推荐，不会删除你的原始学习历史。
+              </p>
+            </div>
+            <label className="memory-scope-select">
+              <span>作用域</span>
+              <select
+                aria-label="学习偏好作用域"
+                value={prefDoc}
+                onChange={e => {
+                  setPrefDoc(e.target.value)
+                  setDraftResult(null)
+                  setMemoryActionError(null)
+                  setMemoryActionNotice(null)
+                }}
+              >
+                <option value="">全局默认偏好</option>
+                {documents.map(doc => (
+                  <option key={doc.document_id} value={doc.document_id}>
+                    文档：{doc.document_id}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+
+          {memoryActionError && (
+            <div className="memory-alert memory-alert-error" role="alert">
+              {memoryActionError}
+            </div>
+          )}
+          {memoryActionNotice && (
+            <div className="memory-alert memory-alert-ok" role="status">
+              {memoryActionNotice}
+            </div>
+          )}
+
+          {/* 当前生效偏好与来源标注 */}
+          <div className="pref-summary-grid">
+            {Object.entries(memoryPrefs.effective || {}).map(([key, info]) => (
+              <div key={key} className="pref-summary-item">
+                <div className="pref-summary-top">
+                  <strong>{PREF_LABELS[key] || key}</strong>
+                  <span className={`pref-source-badge source-${info.source}`}>
+                    {info.source_label || info.source}
+                  </span>
+                </div>
+                <div className="pref-summary-val">{info.value || '未设置'}</div>
+                <div className="pref-summary-reason">{info.effective_reason}</div>
+              </div>
+            ))}
+          </div>
+
+          {/* 一句话生成未保存草稿 */}
+          <div className="pref-draft-box">
+            <label htmlFor="pref-draft-input">从一句话生成未保存草稿（需确认后才生效）</label>
+            <div className="pref-draft-row">
+              <input
+                id="pref-draft-input"
+                type="text"
+                value={draftSentence}
+                onChange={e => setDraftSentence(e.target.value)}
+                placeholder="例如：以后用 C++ 举例，答题先提示"
+                maxLength={500}
+              />
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={memoryBusy || !draftSentence.trim()}
+                onClick={handleGenerateDraft}
+              >
+                生成草稿
+              </button>
+            </div>
+            {draftResult && (
+              <div className="pref-draft-preview" role="status">
+                {draftResult.needs_manual_selection ? (
+                  <span>{draftResult.reason || '请使用下方选项手动选择。'}</span>
+                ) : (
+                  <span>
+                    未保存草稿已填入下方表单（{draftResult.matched_rules.join('，')}），请核对后点击「确认保存偏好」。
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* 手动偏好表单 */}
+          <div className="pref-form-grid">
+            <label>
+              <span>回答语言</span>
+              <select
+                aria-label="回答语言"
+                value={prefForm.language}
+                onChange={e => setPrefForm(prev => ({ ...prev, language: e.target.value }))}
+              >
+                <option value="">跟随默认/全局</option>
+                <option value="zh">中文 (zh)</option>
+                <option value="en">英文 (en)</option>
+                <option value="bilingual">中英双语 (bilingual)</option>
+              </select>
+            </label>
+            <label>
+              <span>示例语言</span>
+              <select
+                aria-label="示例语言"
+                value={prefForm.example_language}
+                onChange={e => setPrefForm(prev => ({ ...prev, example_language: e.target.value }))}
+              >
+                <option value="">不限</option>
+                <option value="python">Python</option>
+                <option value="cpp">C++</option>
+                <option value="java">Java</option>
+                <option value="javascript">JavaScript</option>
+                <option value="typescript">TypeScript</option>
+                <option value="go">Go</option>
+                <option value="rust">Rust</option>
+                <option value="c">C</option>
+                <option value="sql">SQL</option>
+              </select>
+            </label>
+            <label>
+              <span>讲解方式</span>
+              <select
+                aria-label="讲解方式"
+                value={prefForm.explanation_style}
+                onChange={e => setPrefForm(prev => ({ ...prev, explanation_style: e.target.value }))}
+              >
+                <option value="">不限</option>
+                <option value="hint_first">答题先提示 (hint_first)</option>
+                <option value="concise">简洁扼要 (concise)</option>
+                <option value="step_by_step">分步讲解 (step_by_step)</option>
+                <option value="example_first">先举例子 (example_first)</option>
+              </select>
+            </label>
+            <label>
+              <span>默认难度</span>
+              <select
+                aria-label="默认难度"
+                value={prefForm.difficulty}
+                onChange={e => setPrefForm(prev => ({ ...prev, difficulty: e.target.value }))}
+              >
+                <option value="">不覆盖</option>
+                <option value="easy">基础 (easy)</option>
+                <option value="medium">中等 (medium)</option>
+                <option value="hard">进阶 (hard)</option>
+              </select>
+            </label>
+            <label>
+              <span>默认题型</span>
+              <select
+                aria-label="默认题型"
+                value={prefForm.question_type}
+                onChange={e => setPrefForm(prev => ({ ...prev, question_type: e.target.value }))}
+              >
+                <option value="">不覆盖</option>
+                <option value="choice">选择题 (choice)</option>
+                <option value="true_false">判断题 (true_false)</option>
+                <option value="short_answer">简答题 (short_answer)</option>
+              </select>
+            </label>
+            <label>
+              <span>短期学习目标（最多 160 字）</span>
+              <input
+                aria-label="短期学习目标"
+                type="text"
+                maxLength={160}
+                value={prefForm.learning_goal}
+                onChange={e => setPrefForm(prev => ({ ...prev, learning_goal: e.target.value }))}
+                placeholder="仅用于学习界面展示，不拼入系统指令"
+              />
+            </label>
+          </div>
+
+          <div className="pref-actions-row">
+            <button
+              type="button"
+              className="btn-primary"
+              disabled={memoryBusy}
+              onClick={handleConfirmSavePreferences}
+            >
+              确认保存偏好
+            </button>
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={memoryBusy}
+              onClick={handleClearExplicitPreferences}
+            >
+              清除主动偏好
+            </button>
+            {prefDoc && memoryOverview && (
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={memoryBusy}
+                onClick={handleToggleDocumentPause}
+              >
+                {memoryOverview.personalization_paused ? '恢复本文档个性化' : '暂停本文档个性化'}
+              </button>
+            )}
+          </div>
+
+          {/* 有界弱点控制列表 */}
+          {memoryOverview && Array.isArray(memoryOverview.weak_points) && memoryOverview.weak_points.length > 0 && (
+            <div className="memory-weak-controls">
+              <h4>记忆弱点与推荐控制（保留原始历史，不导出原答正文）</h4>
+              <ul className="memory-weak-list">
+                {memoryOverview.weak_points.map(item => (
+                  <li key={`${item.document_id || 'global'}:${item.point}`} className="memory-weak-row">
+                    <div>
+                      <strong>{item.point}</strong>
+                      <span className={`pref-source-badge status-${item.status}`}>
+                        {item.status === 'ignored' ? '已忽略' : item.status === 'resolved' ? '已解决' : '生效中'}
+                      </span>
+                      <div className="pref-summary-reason">
+                        出现 {item.error_count} 次{item.next_due ? ` · 下次到期 ${item.next_due}` : ''} · {item.recommendation_reason}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      disabled={memoryBusy}
+                      onClick={() => handleToggleWeakPointIgnore(item)}
+                    >
+                      {item.status === 'ignored' ? '恢复推荐' : '忽略弱点'}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </section>
+      )}
+
       {/* ── 模型用量 ──────────────────────────────────────────────
           放在学习报告之外、默认折叠：它回答"哪个功能费 token"，
           是次要的运维信息，不该压过学习结果。 */}
@@ -622,6 +1057,15 @@ export default function Dashboard() {
 
 function formatCount(value) {
   return Number.isFinite(value) ? value.toLocaleString('zh-CN') : '—'
+}
+
+const PREF_LABELS = {
+  language: '回答语言',
+  example_language: '示例语言',
+  explanation_style: '讲解方式',
+  difficulty: '难度偏好',
+  question_type: '题型偏好',
+  learning_goal: '学习目标',
 }
 
 

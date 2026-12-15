@@ -79,6 +79,7 @@ class AutonomousSession:
     observed_evidence_ids: list[str] = field(default_factory=list)
     context_policy_version: Optional[str] = None
     context_route_fingerprint: Optional[str] = None
+    memory_control_version: Optional[int] = None
 
 
 class StepRecord(BaseModel):
@@ -346,6 +347,7 @@ class _AutonomousSessionPayload(BaseModel):
     context_route_fingerprint: Optional[str] = Field(
         default=None, pattern=r"^[0-9a-f]{64}$"
     )
+    memory_control_version: Optional[int] = Field(default=None, ge=0)
 
     @model_validator(mode="after")
     def validate_pause_boundary(self):
@@ -743,6 +745,7 @@ def session_to_payload(session: AutonomousSession) -> dict:
         observed_evidence_ids=list(dict.fromkeys(session.observed_evidence_ids)),
         context_policy_version=session.context_policy_version,
         context_route_fingerprint=session.context_route_fingerprint,
+        memory_control_version=session.memory_control_version,
     )
     data = payload.model_dump(mode="json")
     # 未受污染时不写这个键：旧版本按 extra="forbid" 读快照，回滚后这些
@@ -758,6 +761,8 @@ def session_to_payload(session: AutonomousSession) -> dict:
         data.pop("context_policy_version", None)
     if data.get("context_route_fingerprint") is None:
         data.pop("context_route_fingerprint", None)
+    if data.get("memory_control_version") is None:
+        data.pop("memory_control_version", None)
     if data["memory_mode"] is None:
         del data["memory_mode"]
         del data["effective_document_id"]
@@ -843,4 +848,5 @@ def session_from_payload(
         observed_evidence_ids=list(snapshot.observed_evidence_ids),
         context_policy_version=snapshot.context_policy_version,
         context_route_fingerprint=snapshot.context_route_fingerprint,
+        memory_control_version=snapshot.memory_control_version,
     )

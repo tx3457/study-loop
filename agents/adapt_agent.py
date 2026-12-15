@@ -15,6 +15,12 @@ from langgraph.graph import END, START, StateGraph
 
 from agents.state import OrchestratorState
 from models.grader import GradingReport
+from services.learner_preferences import (
+    filter_weak_points_with_controls,
+    get_memory_controls_fail_closed,
+    is_document_personalization_paused,
+    resolve_effective_preferences,
+)
 from services.memory import (
     append_decision,
     commit_learning_memory,
@@ -42,12 +48,45 @@ async def _read_profile(state: OrchestratorState) -> dict:
     """
     user_id = state["user_id"]
     document_id = state["document_id"]
+    fallback = state.get("difficulty", "medium")
+
+    controls, controls_unavailable = await get_memory_controls_fail_closed(user_id)
+    if controls_unavailable or is_document_personalization_paused(controls, document_id):
+        difficulty_score = _DIFFICULTY_MAP.get(fallback, 0.5)
+        rationale = (
+            "memory controls unavailable; personalization disabled"
+            if controls_unavailable
+            else f"personalization paused for document {document_id!r}; using default difficulty"
+        )
+        try:
+            await append_decision(user_id, {
+                "agent": "adapt_reader",
+                "document_id": document_id,
+                "difficulty_score": difficulty_score,
+                "weak_points_count": 0,
+                "source": "personalization_paused",
+                "rationale": rationale,
+            })
+        except Exception:
+            pass
+        return {"difficulty_score": difficulty_score, "weak_points": []}
 
     # 精准 3 bank 读，不再拉一坨 profile
     # weak_points 按当前文档隔离，避免别领域薄弱点污染本文档出题
     mastery_val = await get_mastery(user_id, document_id)
-    weak_points = await get_weak_points(user_id, document_id)
+    weak_points = filter_weak_points_with_controls(
+        await get_weak_points(user_id, document_id),
+        controls,
+        document_id=document_id,
+    )
     prefs = await get_preferences(user_id)
+    resolved_prefs = await resolve_effective_preferences(user_id, document_id=document_id)
+    explicit_diff_item = (resolved_prefs.get("effective") or {}).get("difficulty") or {}
+    explicit_difficulty = (
+        explicit_diff_item.get("value")
+        if explicit_diff_item.get("source") == "explicit"
+        else None
+    )
     signals = (prefs.get("learning_signals") or {}).get(document_id) or {}
     inferred_difficulty = (
         signals.get("recommended_difficulty")
@@ -60,6 +99,10 @@ async def _read_profile(state: OrchestratorState) -> dict:
         difficulty_score = round(min(mastery_val + 0.15, 1.0), 2)
         rationale = f"mastery={mastery_val:.2f}, ZPD policy +0.15 → {difficulty_score:.2f}"
         source = "mastery"
+    elif explicit_difficulty in _DIFFICULTY_MAP:
+        difficulty_score = _DIFFICULTY_MAP[explicit_difficulty]
+        rationale = f"explicit user preference difficulty='{explicit_difficulty}'"
+        source = "explicit_preferences"
     elif prefs.get("preferred_difficulty") in _DIFFICULTY_MAP:
         difficulty_score = _DIFFICULTY_MAP[prefs["preferred_difficulty"]]
         rationale = (
@@ -76,7 +119,6 @@ async def _read_profile(state: OrchestratorState) -> dict:
         )
         source = "learning_signals"
     else:
-        fallback = state.get("difficulty", "medium")
         difficulty_score = _DIFFICULTY_MAP.get(fallback, 0.5)
         rationale = f"cold start, fallback to state.difficulty='{fallback}' → {difficulty_score}"
         source = "cold_start"

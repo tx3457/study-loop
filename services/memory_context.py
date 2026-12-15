@@ -14,6 +14,13 @@
 """
 import logging
 
+from services.learner_preferences import (
+    filter_weak_points_with_controls,
+    get_memory_controls_fail_closed,
+    is_document_personalization_paused,
+    paused_document_ids,
+    resolve_effective_preferences,
+)
 from services.memory import (
     get_mastery,
     get_preferences,
@@ -81,7 +88,10 @@ def _welcome_msg(session_count: int, last: dict, mastery, trend: str | None,
 
 
 async def build_returning_context(user_id: str, document_id: str) -> dict:
-    """聚合跨会话上下文。新用户（无 brief 且无 mastery）返回 {"is_returning": False}。"""
+    """聚合跨会话上下文。新用户、暂停个性化或控制不可读时返回 {"is_returning": False}。"""
+    controls, controls_unavailable = await get_memory_controls_fail_closed(user_id)
+    if controls_unavailable or is_document_personalization_paused(controls, document_id):
+        return {"is_returning": False}
     try:
         briefs = await get_session_briefs(user_id, document_id=document_id)
     except Exception as e:
@@ -114,10 +124,14 @@ async def build_returning_context(user_id: str, document_id: str) -> dict:
         weak = await get_prioritized_weak_points(user_id, document_id)
     except Exception:
         weak = []
+    weak = filter_weak_points_with_controls(weak, controls, document_id=document_id)
     try:
         due_reviews = await get_due_reviews(user_id, document_id)
     except Exception:
         due_reviews = []
+    due_reviews = filter_weak_points_with_controls(
+        due_reviews, controls, document_id=document_id
+    )
 
     last = briefs[0] if briefs else {}
     trend = _mastery_trend(briefs)
@@ -137,11 +151,19 @@ async def build_returning_context(user_id: str, document_id: str) -> dict:
 
 
 async def build_profile_card(user_id: str, document_id: str | None = None) -> str:
-    """构建可读"学习者画像卡"。无数据返回空串，结果按容量上限截断。"""
+    """构建可读"学习者画像卡"。无数据、暂停个性化或控制读取失败时返回空串。"""
+    controls, controls_unavailable = await get_memory_controls_fail_closed(user_id)
+    if controls_unavailable:
+        return ""
+    if document_id is not None and is_document_personalization_paused(controls, document_id):
+        return ""
+    paused_docs = paused_document_ids(controls)
+
     try:
         prefs = await get_preferences(user_id)
         mastery = await get_mastery(user_id, document_id)
         weak = await get_prioritized_weak_points(user_id, document_id)
+        resolved = await resolve_effective_preferences(user_id, document_id=document_id)
     except Exception as e:
         logger.warning(
             "[memory_context] build_profile_card read failed: error_type=%s",
@@ -149,7 +171,26 @@ async def build_profile_card(user_id: str, document_id: str | None = None) -> st
         )
         return ""
 
+    weak = filter_weak_points_with_controls(weak, controls, document_id=document_id)
     lines: list[str] = []
+
+    # Prompt-safe explicit preferences only (learning_goal is NEVER injected into prompts)
+    hints = resolved.get("prompt_safe_hints") or {}
+    eff = resolved.get("effective") or {}
+    explicit_parts: list[str] = []
+    if hints.get("language"):
+        explicit_parts.append(f"语言={hints['language']}")
+    if hints.get("example_language"):
+        explicit_parts.append(f"示例语言={hints['example_language']}")
+    if hints.get("explanation_style"):
+        explicit_parts.append(f"讲解方式={hints['explanation_style']}")
+    if eff.get("difficulty", {}).get("source") == "explicit":
+        explicit_parts.append(f"难度={eff['difficulty']['value']}")
+    if eff.get("question_type", {}).get("source") == "explicit":
+        explicit_parts.append(f"题型={eff['question_type']['value']}")
+    if explicit_parts:
+        lines.append("- 用户显式偏好：" + "，".join(explicit_parts))
+
     if prefs.get("preferred_difficulty"):
         lines.append(f"- 历史难度记录（来源未标注）：{prefs['preferred_difficulty']}")
     if prefs.get("preferred_type"):
@@ -176,7 +217,9 @@ async def build_profile_card(user_id: str, document_id: str | None = None) -> st
         docs = {
             key: value
             for key, value in mastery.items()
-            if key != "last_updated" and isinstance(value, (int, float))
+            if key != "last_updated"
+            and key not in paused_docs
+            and isinstance(value, (int, float))
         }
         if docs:
             top = sorted(docs.items(), key=lambda item: -item[1])[:3]

@@ -25,6 +25,10 @@ from routers.usage import router as usage_router
 from routers.health import router as health_router
 from services.auth import auth_enabled, require_user_id, verify_configuration
 from services.chat_history import ChatHistoryConflictError
+from services.learner_preferences import (
+    LearnerMemoryConflictError,
+    LearnerMemoryValidationError,
+)
 from services.memory_persist import load_snapshot, persist_snapshot
 from services.idempotency import (
     IdempotencyConflictError,
@@ -306,6 +310,34 @@ async def side_effect_ambiguous_handler(
             "reason": "ambiguous",
         },
     )
+
+
+@app.exception_handler(LearnerMemoryValidationError)
+async def learner_memory_validation_handler(
+    request: Request, exc: LearnerMemoryValidationError
+):
+    return JSONResponse(
+        status_code=400,
+        content={
+            "error": "参数错误",
+            "detail": str(exc),
+            "code": "invalid_memory_request",
+        },
+    )
+
+
+@app.exception_handler(LearnerMemoryConflictError)
+async def learner_memory_conflict_handler(
+    request: Request, exc: LearnerMemoryConflictError
+):
+    content: dict[str, object] = {
+        "detail": exc.detail,
+        "code": exc.code,
+        "reason": exc.reason,
+    }
+    if exc.current_revision is not None:
+        content["current_revision"] = exc.current_revision
+    return JSONResponse(status_code=409, content=content)
 
 
 @app.exception_handler(ChatHistoryConflictError)

@@ -236,6 +236,8 @@ export async function startSession({
   count,
   difficulty,
   type,
+  difficulty_explicit,
+  type_explicit,
   user_id,
   learning_path_source,
   idempotency_key,
@@ -255,6 +257,8 @@ export async function startSession({
       difficulty,
       type,
       user_id,
+      ...(typeof difficulty_explicit === 'boolean' ? { difficulty_explicit } : {}),
+      ...(typeof type_explicit === 'boolean' ? { type_explicit } : {}),
       ...(learning_path_source ? { learning_path_source } : {}),
     }),
   })
@@ -422,6 +426,102 @@ export async function getModelUsage() {
 /** 今天该复习的知识点。调度早就在跑，这里只是把它读出来给人看。 */
 export async function getDueReviews(userId = 'default_user') {
   return request(`/user/${encodeURIComponent(userId)}/reviews/due`)
+}
+
+/** 读取当前生效的学习偏好、来源标签与版本号。 */
+export async function getMemoryPreferences(
+  userId = 'default_user',
+  { documentId = null } = {},
+) {
+  const query = documentId
+    ? `?${new URLSearchParams({ document_id: documentId })}`
+    : ''
+  return request(`/user/${encodeURIComponent(userId)}/memory/preferences${query}`)
+}
+
+/** 从用户主动粘贴的一句话生成未保存的偏好草稿（绝不自动落盘）。 */
+export async function parseMemoryPreferenceDraft(
+  sentence,
+  userId = 'default_user',
+) {
+  return request(`/user/${encodeURIComponent(userId)}/memory/preferences/draft`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sentence }),
+  })
+}
+
+/** 按作用域和版本 CAS 保存显式学习偏好。 */
+export async function updateMemoryPreferences(
+  {
+    scope = 'global',
+    document_id = null,
+    expected_revision = 0,
+    set_preferences = {},
+    unset_keys = [],
+    expires_at = null,
+    idempotency_key,
+  },
+  userId = 'default_user',
+) {
+  return request(`/user/${encodeURIComponent(userId)}/memory/preferences`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(idempotency_key ? { 'Idempotency-Key': idempotency_key } : {}),
+    },
+    body: JSON.stringify({
+      scope,
+      document_id,
+      expected_revision,
+      set_preferences,
+      unset_keys,
+      expires_at,
+    }),
+  })
+}
+
+/** 查看当前文档（或全局）的有界学习记忆说明与控制状态。 */
+export async function getMemoryOverview(
+  userId = 'default_user',
+  { documentId = null } = {},
+) {
+  const query = documentId
+    ? `?${new URLSearchParams({ document_id: documentId })}`
+    : ''
+  return request(`/user/${encodeURIComponent(userId)}/memory${query}`)
+}
+
+/** 更新记忆控制（暂停/恢复个性化、忽略/恢复弱点、清除主动偏好），保留原始历史。 */
+export async function updateMemoryControls(
+  {
+    expected_revision = 0,
+    pause_document_id = null,
+    resume_document_id = null,
+    ignore_weak_points = [],
+    restore_weak_points = [],
+    clear_explicit_preferences_scope = null,
+    clear_document_id = null,
+    idempotency_key,
+  },
+  userId = 'default_user',
+) {
+  return request(`/user/${encodeURIComponent(userId)}/memory/controls`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(idempotency_key ? { 'Idempotency-Key': idempotency_key } : {}),
+    },
+    body: JSON.stringify({
+      expected_revision,
+      pause_document_id,
+      resume_document_id,
+      ignore_weak_points,
+      restore_weak_points,
+      clear_explicit_preferences_scope,
+      clear_document_id,
+    }),
+  })
 }
 
 /** 错题本。身份由后端从 Authorization 头解析，这里不再自报 user_id。 */

@@ -4,6 +4,12 @@ import uuid
 from collections.abc import Awaitable, Callable
 
 from models.grader import GradingReport, QuestionGrade
+from services.learner_preferences import (
+    filter_weak_points_with_controls,
+    get_memory_controls_fail_closed,
+    is_document_personalization_paused,
+    resolve_effective_preferences,
+)
 from services.memory import (
     commit_learning_memory,
     get_mastery,
@@ -109,12 +115,16 @@ def question_views(session: QuizSession) -> list[QuestionView]:
 async def adaptive_generation_params(
     user_id: str, document_id: str, difficulty: str
 ) -> tuple[float, list[str]]:
-    """本次出题的难度与侧重点，由这位学习者的历史决定。
+    """本次出题的难度与侧重点，由这位学习者的历史和记忆控制决定。
 
     答题页和 Agent 的 generate_quiz 工具共用这一份逻辑，两条路径才会以同样的
     方式自适应。画像与复习调度都只是出题的侧重，任一不可用时照常出题，不让它们
-    成为出题的前提。
+    成为出题的前提；控制存储不可读或当前文档暂停个性化时禁用受控推荐，绝不退回全量画像。
     """
+    controls, controls_unavailable = await get_memory_controls_fail_closed(user_id)
+    if controls_unavailable or is_document_personalization_paused(controls, document_id):
+        return _DIFFICULTY_SCORE.get(difficulty, 0.5), []
+
     try:
         mastery = await get_mastery(user_id, document_id)
         weak_points = await get_weak_points(user_id, document_id)
@@ -125,6 +135,9 @@ async def adaptive_generation_params(
         )
         mastery = None
         weak_points = []
+    weak_points = filter_weak_points_with_controls(
+        weak_points, controls, document_id=document_id
+    )
     if mastery is not None:
         # 有该文档的历史成绩：难度 = 掌握度 + 0.15（略高于当前水平，触发学习区间）
         difficulty_score = round(min(mastery + 0.15, 1.0), 2)
@@ -133,8 +146,6 @@ async def adaptive_generation_params(
         difficulty_score = _DIFFICULTY_SCORE.get(difficulty, 0.5)
 
     # 到期的复习点优先于历史薄弱点：遗忘曲线上的今天就是最该重练的时机。
-    # 调度本来只喂给模型上下文，日常出题并不知道它的存在，于是"该复习了"和
-    # "出的题"是两回事。这里把它们接上，复习就不必是一个单独的功能。
     try:
         due = await get_due_reviews(user_id, document_id)
     except Exception as exc:
@@ -143,6 +154,7 @@ async def adaptive_generation_params(
             type(exc).__name__,
         )
         due = []
+    due = filter_weak_points_with_controls(due, controls, document_id=document_id)
     if due:
         weak_points = list(dict.fromkeys([*due, *weak_points]))
     return difficulty_score, weak_points
@@ -152,24 +164,67 @@ async def prepare_session(req: SessionStartRequest) -> QuizSession:
     """Generate and validate a QuizSession without choosing a storage backend."""
     await _ensure_document_available(req.document_id, owner_id=req.user_id)
 
-    difficulty_score, weak_points = await adaptive_generation_params(
-        req.user_id, req.document_id, req.difficulty
+    difficulty_is_explicit = (
+        req.difficulty_explicit is True
+        or (req.difficulty_explicit is None and "difficulty" in req.model_fields_set)
     )
+    type_is_explicit = (
+        req.type_explicit is True
+        or (req.type_explicit is None and "type" in req.model_fields_set)
+    )
+
+    effective_difficulty = req.difficulty
+    effective_type = req.type
+    prompt_safe_hints: dict[str, str] = {}
+    try:
+        resolved = await resolve_effective_preferences(
+            req.user_id, document_id=req.document_id
+        )
+        eff = resolved.get("effective") or {}
+        if (
+            not difficulty_is_explicit
+            and eff.get("difficulty", {}).get("source") == "explicit"
+            and eff["difficulty"].get("value") in _DIFFICULTY_SCORE
+        ):
+            effective_difficulty = str(eff["difficulty"]["value"])
+        if (
+            not type_is_explicit
+            and eff.get("question_type", {}).get("source") == "explicit"
+            and eff["question_type"].get("value") in {"choice", "true_false", "short_answer"}
+        ):
+            effective_type = str(eff["question_type"]["value"])
+        prompt_safe_hints = dict(resolved.get("prompt_safe_hints") or {})
+    except Exception as exc:
+        logger.warning(
+            "learner preferences unavailable during prepare_session: error_type=%s",
+            type(exc).__name__,
+        )
+
+    difficulty_score, weak_points = await adaptive_generation_params(
+        req.user_id, req.document_id, effective_difficulty
+    )
+    if difficulty_is_explicit:
+        difficulty_score = _DIFFICULTY_SCORE.get(effective_difficulty, 0.5)
+
+    extra_gen_kwargs: dict[str, object] = {}
+    if prompt_safe_hints:
+        extra_gen_kwargs["preference_hints"] = prompt_safe_hints
 
     quiz_response = await generate_question(
         req.document_id,
         req.description,
         req.count,
-        req.difficulty,
-        req.type,
+        effective_difficulty,
+        effective_type,
         difficulty_score=difficulty_score,
         weak_points=weak_points,
         owner_id=req.user_id,
+        **extra_gen_kwargs,
     )
     questions = getattr(quiz_response, "questions", None)
     if not isinstance(questions, list):
         raise InvalidQuizResponseError("模型题目响应结构无效")
-    validate_provider_questions(questions, req.type)
+    validate_provider_questions(questions, effective_type)
 
     session_id = str(uuid.uuid4())
     session = QuizSession(

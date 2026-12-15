@@ -1,10 +1,67 @@
-from fastapi import APIRouter, Depends, Query
+from typing import Any, Literal
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from pydantic import BaseModel, ConfigDict, Field
 
 from services.auth import require_own_subject, require_user_id
+from services.idempotency import normalize_idempotency_key
+from services.learner_preferences import (
+    build_memory_overview,
+    parse_preference_draft,
+    resolve_effective_preferences,
+    update_declared_preferences,
+    update_memory_controls,
+)
 from services.memory import get_user_profile, get_user_sessions
 from services.srs import get_due_review_items
+from services.vectorstore import NotFoundError, ensure_document_available
 
 router = APIRouter(prefix="/user")
+
+
+class PreferenceDraftRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    sentence: str = Field(min_length=1, max_length=500)
+
+
+class PreferencePatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    scope: Literal["global", "document"] = "global"
+    document_id: str | None = Field(default=None, min_length=1, max_length=512)
+    expected_revision: int = Field(ge=0)
+    set_preferences: dict[str, Any] = Field(default_factory=dict)
+    unset_keys: list[str] = Field(default_factory=list)
+    expires_at: str | None = Field(default=None, max_length=64)
+
+
+class WeakPointRef(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    document_id: str | None = Field(default=None, min_length=1, max_length=512)
+    point: str = Field(min_length=1, max_length=512)
+
+
+class MemoryControlsPatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_revision: int = Field(ge=0)
+    pause_document_id: str | None = Field(default=None, min_length=1, max_length=512)
+    resume_document_id: str | None = Field(default=None, min_length=1, max_length=512)
+    ignore_weak_points: list[WeakPointRef] = Field(default_factory=list, max_length=50)
+    restore_weak_points: list[WeakPointRef] = Field(default_factory=list, max_length=50)
+    clear_explicit_preferences_scope: Literal["global", "document", "all"] | None = None
+    clear_document_id: str | None = Field(default=None, min_length=1, max_length=512)
+
+
+async def _verify_owned_document(document_id: str, owner_id: str) -> None:
+    try:
+        await ensure_document_available(document_id, owner_id=owner_id)
+    except NotFoundError:
+        raise HTTPException(status_code=404, detail="文档不存在或不属于当前用户") from None
+    except PermissionError:
+        raise HTTPException(status_code=403, detail="无权访问该文档") from None
 
 
 @router.get("/{user_id}/profile")
@@ -43,3 +100,94 @@ async def due_reviews(
     user_id = require_own_subject(user_id, subject)
     items = await get_due_review_items(user_id, document_id, limit=limit)
     return {"items": items, "total": len(items)}
+
+
+@router.get("/{user_id}/memory/preferences")
+async def get_memory_preferences(
+    user_id: str,
+    document_id: str | None = None,
+    subject: str = Depends(require_user_id),
+):
+    """读取当前生效的学习偏好、来源、作用域、版本与生效原因。"""
+    user_id = require_own_subject(user_id, subject)
+    if document_id is not None:
+        await _verify_owned_document(document_id, user_id)
+    return await resolve_effective_preferences(user_id, document_id=document_id)
+
+
+@router.post("/{user_id}/memory/preferences/draft")
+async def draft_memory_preferences(
+    user_id: str,
+    req: PreferenceDraftRequest,
+    subject: str = Depends(require_user_id),
+):
+    """从用户主动粘贴的一句话生成未保存偏好草稿（绝不直接写入存储）。"""
+    require_own_subject(user_id, subject)
+    return parse_preference_draft(req.sentence)
+
+
+@router.put("/{user_id}/memory/preferences")
+async def put_memory_preferences(
+    user_id: str,
+    req: PreferencePatchRequest,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    subject: str = Depends(require_user_id),
+):
+    """按作用域和版本 CAS 更新显式学习偏好，经持久化确认后返回。"""
+    user_id = require_own_subject(user_id, subject)
+    key = normalize_idempotency_key(idempotency_key)
+    if req.scope == "document" and req.document_id:
+        await _verify_owned_document(req.document_id, user_id)
+    return await update_declared_preferences(
+        user_id,
+        scope=req.scope,
+        document_id=req.document_id,
+        expected_revision=req.expected_revision,
+        set_preferences=req.set_preferences,
+        unset_keys=req.unset_keys,
+        expires_at=req.expires_at,
+        idempotency_key=key,
+    )
+
+
+@router.get("/{user_id}/memory")
+async def get_memory_overview(
+    user_id: str,
+    document_id: str | None = None,
+    subject: str = Depends(require_user_id),
+):
+    """查看有界的学习记忆说明与控制状态（默认不导出原始答题正文）。"""
+    user_id = require_own_subject(user_id, subject)
+    if document_id is not None:
+        await _verify_owned_document(document_id, user_id)
+    return await build_memory_overview(user_id, document_id=document_id)
+
+
+@router.put("/{user_id}/memory/controls")
+async def put_memory_controls(
+    user_id: str,
+    req: MemoryControlsPatchRequest,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    subject: str = Depends(require_user_id),
+):
+    """管理记忆控制：暂停/恢复文档个性化、忽略/恢复单个弱点、清除主动偏好（保留学习历史）。"""
+    user_id = require_own_subject(user_id, subject)
+    key = normalize_idempotency_key(idempotency_key)
+    if req.pause_document_id:
+        await _verify_owned_document(req.pause_document_id, user_id)
+    if req.clear_explicit_preferences_scope == "document" and req.clear_document_id:
+        await _verify_owned_document(req.clear_document_id, user_id)
+    for ref in req.ignore_weak_points:
+        if ref.document_id:
+            await _verify_owned_document(ref.document_id, user_id)
+    return await update_memory_controls(
+        user_id,
+        expected_revision=req.expected_revision,
+        pause_document_id=req.pause_document_id,
+        resume_document_id=req.resume_document_id,
+        ignore_weak_points=[ref.model_dump() for ref in req.ignore_weak_points],
+        restore_weak_points=[ref.model_dump() for ref in req.restore_weak_points],
+        clear_explicit_preferences_scope=req.clear_explicit_preferences_scope,
+        clear_document_id=req.clear_document_id,
+        idempotency_key=key,
+    )

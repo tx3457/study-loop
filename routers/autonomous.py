@@ -63,6 +63,7 @@ from services.context_control import (
 )
 from services.injection import check_injection, check_output_leak
 from services.knowledge_agent import KnowledgeAgentContext, KNOWLEDGE_SYSTEM_PROMPT
+from services.learner_preferences import get_control_revision
 from services.idempotency import (
     IdempotencyConflictError,
     ReceiptLease,
@@ -853,6 +854,7 @@ async def _run_react_loop(
     tool_scope: RequestToolScope | None = None,
     context_policy: ContextPolicy | None = None,
     seen_evidence_ids: set[str] | None = None,
+    memory_control_version: int | None = None,
 ) -> AutonomousResponse:
     """从 starting_round 开始跑 ReAct 循环。命中 finalize / ask_user / max_rounds 时返回。"""
     truncated = False
@@ -1238,6 +1240,11 @@ async def _run_react_loop(
                     context_route_fingerprint=(
                         active_context_policy.route_fingerprint
                         if active_context_policy.mode != "off"
+                        else None
+                    ),
+                    memory_control_version=(
+                        memory_control_version
+                        if (knowledge_context is None and memory_control_version is not None and memory_control_version > 0)
                         else None
                     ),
                 )
@@ -1844,6 +1851,13 @@ async def _execute_autonomous(
                 return recovered
             raise
 
+    initial_control_version: int | None = None
+    if knowledge_context is None:
+        try:
+            initial_control_version = await get_control_revision(req.user_id)
+        except Exception:
+            initial_control_version = 0
+
     return await _run_react_loop(
         messages=messages, plan=plan, steps=[], tools_called=[],
         user_id=req.user_id, document_id=req.document_id,
@@ -1856,6 +1870,7 @@ async def _execute_autonomous(
         ),
         initial_conversation_id=_initial_conversation_id(receipt_lease),
         knowledge_context=knowledge_context,
+        memory_control_version=initial_control_version,
     )
 
 
@@ -2298,6 +2313,32 @@ async def continue_autonomous(
         resume_seen_evidence_ids.update(knowledge_context.state.observed_evidence_ids)
         knowledge_context.mark_observed(resume_seen_evidence_ids)
 
+    resume_control_version: int | None = None
+    if knowledge_context is None:
+        try:
+            resume_control_version = await get_control_revision(session.user_id)
+        except Exception:
+            await autonomous_sessions.release(req.conversation_id, claim_token)
+            await _abort_receipt(receipt_lease)
+            tool_registry.clear_run_policy_state(run_id)
+            raise HTTPException(
+                status_code=503,
+                detail="学习记忆控制状态暂时不可用，请稍后重试",
+            ) from None
+        expected_control_ver = (
+            session.memory_control_version
+            if session.memory_control_version is not None
+            else 0
+        )
+        if resume_control_version != expected_control_ver:
+            await autonomous_sessions.consume(req.conversation_id, claim_token)
+            await _abort_receipt(receipt_lease)
+            tool_registry.clear_run_policy_state(run_id)
+            raise HTTPException(
+                status_code=410,
+                detail="学习记忆控制设置已变更，旧暂停会话已安全终止；请重新开始",
+            )
+
     baseline = (
         len(resume_messages),
         len(resume_steps),
@@ -2327,6 +2368,7 @@ async def continue_autonomous(
             tool_scope=resume_tool_scope,
             context_policy=resume_context_policy,
             seen_evidence_ids=resume_seen_evidence_ids,
+            memory_control_version=resume_control_version,
         )
         if not outcome_committed:
             outcome_commit_attempted = True

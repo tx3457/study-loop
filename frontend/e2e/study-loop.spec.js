@@ -111,6 +111,50 @@ async function mockApi(page, handler) {
           },
         }
       }
+      if (
+        !response
+        && request.method() === 'GET'
+        && path === '/user/default_user/memory/preferences'
+      ) {
+        response = {
+          body: {
+            revision: 0,
+            control_revision: 0,
+            document_id: null,
+            personalization_paused: false,
+            effective: {},
+            explicit_global: {},
+            explicit_document: {},
+            prompt_safe_hints: {},
+          },
+        }
+      }
+      if (
+        !response
+        && request.method() === 'GET'
+        && path === '/user/default_user/memory'
+      ) {
+        response = {
+          body: {
+            user_id: 'default_user',
+            document_id: null,
+            personalization_paused: false,
+            control_revision: 0,
+            preference_revision: 0,
+            learning_data_retained: true,
+            preferences: {},
+            weak_points: [],
+            paused_documents: [],
+            ignored_weak_points: [],
+            sources_summary: {
+              session_count: 0,
+              unresolved_error_count: 0,
+              active_weak_count: 0,
+              ignored_weak_count: 0,
+            },
+          },
+        }
+      }
 
       if (!response) {
         unexpectedRequests.push(`${request.method()} ${path}`)

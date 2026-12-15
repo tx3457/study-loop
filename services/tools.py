@@ -681,23 +681,89 @@ async def _get_user_profile(
     user_id: str,
     document_id: str | None = None,
 ) -> str:
+    from services.learner_preferences import (
+        get_memory_controls_fail_closed,
+        is_document_personalization_paused,
+        is_weak_point_ignored,
+        paused_document_ids,
+        resolve_effective_preferences,
+    )
+
+    controls, controls_unavailable = await get_memory_controls_fail_closed(user_id)
+    doc_paused = controls_unavailable or (
+        document_id is not None and is_document_personalization_paused(controls, document_id)
+    )
+    resolved = await resolve_effective_preferences(user_id, document_id=document_id)
+    prompt_hints = dict(resolved.get("prompt_safe_hints") or {})
+
+    if doc_paused:
+        suppressed = project_learner_profile(
+            {"user_id": user_id, "topic_mastery": {}, "weak_points": [], "preferences": {}},
+            document_id=document_id,
+            scoped_weak_points=[],
+            user_id=user_id,
+        )
+        suppressed["personalization_paused"] = True
+        if prompt_hints:
+            suppressed["explicit_preferences"] = prompt_hints
+        return serialize_tool_json(suppressed)
+
     profile = await get_user_profile(user_id)
     if profile is None:
+        if prompt_hints:
+            empty_proj = project_learner_profile(
+                {"user_id": user_id, "topic_mastery": {}, "weak_points": [], "preferences": {}},
+                document_id=document_id,
+                scoped_weak_points=[],
+                user_id=user_id,
+            )
+            empty_proj["explicit_preferences"] = prompt_hints
+            return serialize_tool_json(empty_proj)
         return serialize_tool_json(None)
     if not isinstance(profile, dict):
         return serialize_tool_json(project_learner_profile(profile, user_id=user_id))
 
-    scoped_entries = await get_scoped_weak_point_entries(
+    paused_docs = paused_document_ids(controls)
+    filtered_profile = dict(profile)
+    if paused_docs and isinstance(profile.get("topic_mastery"), dict):
+        filtered_profile["topic_mastery"] = {
+            k: v
+            for k, v in profile["topic_mastery"].items()
+            if k not in paused_docs
+        }
+
+    raw_scoped_entries = await get_scoped_weak_point_entries(
         user_id,
         document_id=document_id,
         global_only=(document_id is None),
     )
+    scoped_entries = (
+        None
+        if raw_scoped_entries is None
+        else [
+            entry
+            for entry in raw_scoped_entries
+            if not (
+                isinstance(entry, dict)
+                and (
+                    ((entry.get("document_id") or document_id) in paused_docs)
+                    or is_weak_point_ignored(
+                        controls,
+                        entry.get("document_id") or document_id,
+                        str(entry.get("point") or ""),
+                    )
+                )
+            )
+        ]
+    )
     projected = project_learner_profile(
-        profile,
+        filtered_profile,
         document_id=document_id,
         scoped_weak_points=scoped_entries,
         user_id=user_id,
     )
+    if prompt_hints:
+        projected["explicit_preferences"] = prompt_hints
     return serialize_tool_json(projected)
 
 
@@ -845,6 +911,15 @@ async def _plan_next_step(
     """Deterministic next-step planner for trace display."""
     profile_data = _coerce_dict(profile)
     result = _coerce_dict(last_result)
+
+    if profile_data.get("personalization_paused") is True:
+        return json.dumps({
+            "action": "neutral_practice",
+            "recommendation": "当前文档已暂停个性化推荐，建议按常规节奏自由练习。",
+            "focus": [],
+            "based_on_score": None,
+            "personalization_paused": True,
+        }, ensure_ascii=False)
 
     # Priority: explicit valid score -> explicit bool is_correct -> matched-scope mastery.
     # Never substitute global average_correct_rate or turn missing score into 0.0.
