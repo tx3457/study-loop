@@ -82,6 +82,8 @@ MAX_SOURCE_CHARS = 800
 _MAX_APPLIED_REVIEWS = 500
 # 最近生效的"答错"作答。重发时据此判断要不要把错题本补齐。
 _MAX_WRONG_REVIEWS = 200
+# 待补偿的"答对解决错题"记录上限，与 applied 保持同一量级。
+_MAX_PENDING_RESOLVES = _MAX_APPLIED_REVIEWS
 # 离线作答最晚隔多少天送达仍算在作答当天；更早的按送达当天算。
 MAX_LATE_REVIEW_DAYS = 30
 _MAX_DAYS_KEPT = 120
@@ -161,6 +163,8 @@ def _normalize_state(state: dict | None) -> dict:
         ("days", dict),
         ("applied", list),
         ("wrong_applied", list),
+        ("wrong_review_cards", dict),
+        ("pending_resolves", dict),
     ):
         if not isinstance(normalized.get(key), empty):
             normalized[key] = empty()
@@ -330,6 +334,14 @@ async def _reconcile(user_id: str, documents: dict[str, str]) -> dict:
         ]
         for card_id in gone:
             del updated["cards"][card_id]
+        if gone:
+            gone_set = set(gone)
+            for rev_id in [
+                key
+                for key, item in updated["pending_resolves"].items()
+                if not isinstance(item, dict) or item.get("card_id") in gone_set
+            ]:
+                updated["pending_resolves"].pop(rev_id, None)
         for doc in purge:
             if doc in documents:
                 # 这份材料练过，只是换了版本：留一个空记号，取题时据此自动为新版本备题。
@@ -524,6 +536,7 @@ async def _mark_build_failed(
     message: str,
     *,
     count_window: bool = False,
+    persist: bool = True,
 ) -> None:
     """把失败写进题卡状态。count_window：这次是在 next_chunk 那个窗口上被中止的。"""
 
@@ -540,7 +553,8 @@ async def _mark_build_failed(
         return state, None
 
     await mutate_bank_state(user_id, STATE_BANK, mutator)
-    await persist_memory_snapshot()
+    if persist:
+        await persist_memory_snapshot()
 
 
 def _question_hash(text: str) -> str:
@@ -737,11 +751,23 @@ async def _reset_stale_deck(user_id: str, document_id: str, version: str) -> int
         deck = state["decks"].get(document_id) or {}
         built_from = deck.get("collection")
         if built_from and version and built_from != version:
+            removed_cards = {
+                card_id
+                for card_id, entry in state["cards"].items()
+                if isinstance(entry, dict) and entry.get("doc") == document_id
+            }
             state["cards"] = {
                 card_id: entry
                 for card_id, entry in state["cards"].items()
-                if not (isinstance(entry, dict) and entry.get("doc") == document_id)
+                if card_id not in removed_cards
             }
+            if removed_cards:
+                for rev_id in [
+                    key
+                    for key, item in state["pending_resolves"].items()
+                    if not isinstance(item, dict) or item.get("card_id") in removed_cards
+                ]:
+                    state["pending_resolves"].pop(rev_id, None)
             state["decks"].pop(document_id, None)
             return state, 0
         return state, max(0, int(deck.get("next_chunk") or 0))
@@ -871,6 +897,7 @@ async def build_deck_batch(
             user_id,
             document_id,
             NO_CARDS_MESSAGE if next_chunk >= total_chunks else NO_CARDS_YET_MESSAGE,
+            persist=False,
         )
     await persist_memory_snapshot()
     return created
@@ -1042,6 +1069,37 @@ def _apply_review(entry: dict, correct: bool, today: date) -> None:
     entry["last"] = today.isoformat()
 
 
+def _pending_resolve_for_review(
+    state: dict,
+    review_id: str,
+    card_id: str,
+) -> dict | None:
+    item = state["pending_resolves"].get(review_id)
+    if not isinstance(item, dict) or item.get("card_id") != card_id:
+        return None
+    error_id = item.get("error_id")
+    if not isinstance(error_id, str) or not error_id:
+        return None
+    marker = item.get("marker")
+    return {
+        "review_id": review_id,
+        "card_id": card_id,
+        "error_id": error_id,
+        "marker": marker if isinstance(marker, str) and marker else review_id,
+    }
+
+
+def _card_pending_resolve_error_ids(state: dict, card_id: str) -> set[str]:
+    return {
+        item["error_id"]
+        for item in state["pending_resolves"].values()
+        if isinstance(item, dict)
+        and item.get("card_id") == card_id
+        and isinstance(item.get("error_id"), str)
+        and item["error_id"]
+    }
+
+
 async def record_review(
     user_id: str,
     *,
@@ -1074,6 +1132,7 @@ async def record_review(
         raise PracticeInvalidChoiceError(card_id)
     answer_index = card["answer_index"]
     correct = selected_index == answer_index
+    marker = session_id or review_id
 
     def mutator(current: dict | None) -> tuple[dict, dict | None]:
         state = _normalize_state(current)
@@ -1082,8 +1141,8 @@ async def record_review(
             # 这张卡已经作废：材料被删除，或换了版本后旧题卡被清掉。
             return state, None
 
-        replay = review_id in state["applied"]
-        if not replay:
+        replay = review_id in state["applied"] or review_id in state["pending_resolves"]
+        if review_id not in state["applied"]:
             state["applied"].append(review_id)
             del state["applied"][:-_MAX_APPLIED_REVIEWS]
 
@@ -1107,14 +1166,54 @@ async def record_review(
             if applied and not correct:
                 entry["lapses"] = int(entry.get("lapses") or 0) + 1
                 # 指针和排期一起落盘：之后错题本没写成，重发时凭它补写。
-                if not entry.get("open_error"):
+                # 若旧 open_error 已关联待解决补偿，为新错题分配独立错误 ID，
+                # 防止旧重试关闭后来产生的错题。
+                current_open = entry.get("open_error") or None
+                if (
+                    not current_open
+                    or current_open in _card_pending_resolve_error_ids(state, card_id)
+                ):
                     entry["open_error"] = f"practice:{card_id}:{entry['lapses']}"
                 state["wrong_applied"].append(review_id)
                 del state["wrong_applied"][:-_MAX_WRONG_REVIEWS]
+                state["wrong_review_cards"][review_id] = card_id
+                kept_wrong = set(state["wrong_applied"])
+                state["wrong_review_cards"] = {
+                    key: value
+                    for key, value in state["wrong_review_cards"].items()
+                    if key in kept_wrong
+                }
+            elif applied and correct and entry.get("open_error"):
+                # 待解决的错误 ID、卡片与原操作关联信息随排期一起原子落盘，
+                # resolve_error 失败后同 review_id 重发（含重启后）可精确补做且不串卡。
+                if len(state["pending_resolves"]) >= _MAX_PENDING_RESOLVES:
+                    raise PracticeStorageError("unresolved review backlog is full")
+                state["pending_resolves"][review_id] = {
+                    "review_id": review_id,
+                    "card_id": card_id,
+                    "document_id": card.get("document_id"),
+                    "error_id": entry["open_error"],
+                    "marker": marker,
+                    "recorded_at": _now_iso(),
+                }
+
+        wrong_card = state["wrong_review_cards"].get(review_id)
+        wrong_matches_card = wrong_card is None or wrong_card == card_id
+        pending_resolve = (
+            _pending_resolve_for_review(state, review_id, card_id)
+            if correct and not retry
+            else None
+        )
 
         return state, {
             "applied": applied,
-            "wrong_counted": not correct and review_id in state["wrong_applied"],
+            "wrong_counted": (
+                not correct
+                and not retry
+                and review_id in state["wrong_applied"]
+                and wrong_matches_card
+            ),
+            "pending_resolve": pending_resolve,
             "lapses": int(entry.get("lapses") or 0),
             "open_error": entry.get("open_error") or None,
             "next_due": entry.get("due"),
@@ -1134,10 +1233,16 @@ async def record_review(
                 outcome,
                 correct=correct,
                 selected_index=selected_index,
-                marker=session_id or review_id,
+                marker=marker,
             )
         except Exception as exc:
-            # 排期已经落盘，只差错题本。让客户端重发：重发不会重复计分，会把错题本补齐。
+            # 排期和待补偿记录已写入状态块，只差错题本同步。本地模式下尽力刷新快照，
+            # 让客户端重启后用同一个 review_id 重发时也能补齐且不重复计分。
+            if not learner_memory.DATABASE_URL:
+                try:
+                    await persist_memory_snapshot()
+                except Exception:
+                    pass
             logger.warning(
                 "practice review could not update the wrong-question log: error_type=%s",
                 type(exc).__name__,
@@ -1173,6 +1278,32 @@ async def _set_open_error(user_id: str, card_id: str, expected: str | None, valu
     await mutate_bank_state(user_id, STATE_BANK, mutator)
 
 
+async def _complete_pending_resolve(
+    user_id: str,
+    *,
+    review_id: str,
+    card_id: str,
+    error_id: str,
+) -> None:
+    """按原错误 ID 条件清理题卡指针，并移除已完成的待解决补偿项。"""
+
+    def mutator(current: dict | None) -> tuple[dict, None]:
+        state = _normalize_state(current)
+        entry = state["cards"].get(card_id)
+        if isinstance(entry, dict) and (entry.get("open_error") or None) == error_id:
+            entry["open_error"] = None
+        pending = state["pending_resolves"].get(review_id)
+        if (
+            isinstance(pending, dict)
+            and pending.get("card_id") == card_id
+            and pending.get("error_id") == error_id
+        ):
+            state["pending_resolves"].pop(review_id, None)
+        return state, None
+
+    await mutate_bank_state(user_id, STATE_BANK, mutator)
+
+
 async def _sync_error_log(
     user_id: str,
     card: dict,
@@ -1185,7 +1316,9 @@ async def _sync_error_log(
     """让共享的错题记录和这次作答一致。
 
     题卡上只存一个指针（open_error），以错题记录本身为准：
-      - 答对且生效：把指针指向的那条标为已解决，成功后才清指针；失败则下次答对再试。
+      - 答对且存在与本次 review_id/card_id 绑定的待解决补偿项：把原错误 ID 标为
+        已解决，成功后按原错误 ID 条件清指针并移除待解决项；失败则重发同 review_id
+        即可补做，且绝不会关闭后来产生的新错题。
       - 答错且生效（或这次生效的答错被重发）：指针指向的那条如果还不存在就写入
         （第一次写，或上次没写成）；如果已经解决——例如在错题本里重练答对过——这是
         新的一次答错，另记一条并把指针移过去；仍未解决则不重复记。
@@ -1194,9 +1327,18 @@ async def _sync_error_log(
     open_id = outcome["open_error"]
 
     if correct:
-        if outcome["applied"] and open_id:
-            await resolve_error(user_id, open_id, marker)
-            await _set_open_error(user_id, card_id, open_id, None)
+        pending = outcome.get("pending_resolve")
+        if isinstance(pending, dict):
+            target_error_id = pending["error_id"]
+            target_marker = pending["marker"]
+            if not await resolve_error(user_id, target_error_id, target_marker):
+                raise PracticeStorageError("original error resolution was not confirmed")
+            await _complete_pending_resolve(
+                user_id,
+                review_id=pending["review_id"],
+                card_id=card_id,
+                error_id=target_error_id,
+            )
         return
     if not outcome["wrong_counted"] or not open_id:
         return

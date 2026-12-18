@@ -16,7 +16,8 @@ test.beforeEach(async ({ page }) => {
 
 test('Quiz distinguishes untouched defaults from manually selected medium/choice and preserves flags across recovery', async ({ page }) => {
   const startCalls = []
-  let failFirstStart = true
+  let failNextStart = true
+  let sessionSeq = 0
 
   await page.route(url => url.pathname.startsWith(`${API_PREFIX}/`), async route => {
     const req = route.request()
@@ -36,20 +37,21 @@ test('Quiz distinguishes untouched defaults from manually selected medium/choice
         payload,
         key: req.headers()['idempotency-key'],
       })
-      if (failFirstStart) {
-        failFirstStart = false
+      if (failNextStart) {
+        failNextStart = false
         return route.fulfill({
           status: 503,
           contentType: 'application/json',
           body: JSON.stringify({ detail: 'temporary error' }),
         })
       }
+      sessionSeq += 1
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
         body: JSON.stringify({
           schema_version: 1,
-          session_id: 'sess_r3_1',
+          session_id: `sess_r3_${sessionSeq}`,
           revision: 1,
           expires_at: Date.now() / 1000 + 3600,
           total: 1,
@@ -86,23 +88,51 @@ test('Quiz distinguishes untouched defaults from manually selected medium/choice
   await expect(page.locator('.question-text')).toContainText('Q1?')
   expect(startCalls).toHaveLength(2)
   expect(startCalls[1].key).toBe(startCalls[0].key)
+  expect(startCalls[1].payload).toEqual(startCalls[0].payload)
   expect(startCalls[1].payload.difficulty_explicit).toBe(false)
   expect(startCalls[1].payload.type_explicit).toBe(false)
 
-  // Clear and start again by explicitly clicking 进阶 (medium) and 选择题 (choice)
+  // Clear and start again by explicitly clicking 进阶 (medium) and 选择题 (choice),
+  // then reload after a transient failure to verify the exact request and key replay.
   await page.evaluate(() => sessionStorage.clear())
+  failNextStart = true
   await page.goto('/quiz')
   await page.selectOption('#quiz-document', 'calc.pdf')
   await page.getByRole('button', { name: '进阶' }).click()
   await page.getByRole('button', { name: '选择题' }).click()
   await page.getByRole('button', { name: '开始答题' }).click()
 
-  await expect(page.locator('.question-text')).toContainText('Q1?')
+  await expect(page.getByRole('button', { name: '重试恢复' })).toBeVisible()
   expect(startCalls).toHaveLength(3)
-  expect(startCalls[2].payload.difficulty).toBe('medium')
-  expect(startCalls[2].payload.type).toBe('choice')
-  expect(startCalls[2].payload.difficulty_explicit).toBe(true)
-  expect(startCalls[2].payload.type_explicit).toBe(true)
+  expect(startCalls[2].key).toBeTruthy()
+  expect(startCalls[2].key).not.toBe(startCalls[0].key)
+  expect(startCalls[2].payload).toEqual({
+    document_id: 'calc.pdf',
+    description: '全文',
+    count: 5,
+    difficulty: 'medium',
+    type: 'choice',
+    user_id: 'default_user',
+    difficulty_explicit: true,
+    type_explicit: true,
+  })
+
+  const storedExplicitBeforeReload = await page.evaluate(() =>
+    JSON.parse(sessionStorage.getItem('study-loop.quiz.recovery.v1'))
+  )
+  expect(storedExplicitBeforeReload.intent.request.difficulty_explicit).toBe(true)
+  expect(storedExplicitBeforeReload.intent.request.type_explicit).toBe(true)
+  expect(storedExplicitBeforeReload.start_idempotency_key).toBe(startCalls[2].key)
+
+  await page.reload()
+  await expect(page.locator('.question-text')).toContainText('Q1?')
+  expect(startCalls).toHaveLength(4)
+  expect(startCalls[3].key).toBe(startCalls[2].key)
+  expect(startCalls[3].payload).toEqual(startCalls[2].payload)
+  expect(startCalls[3].payload.difficulty).toBe('medium')
+  expect(startCalls[3].payload.type).toBe('choice')
+  expect(startCalls[3].payload.difficulty_explicit).toBe(true)
+  expect(startCalls[3].payload.type_explicit).toBe(true)
 })
 
 test('Dashboard prevents cross-document overwrite on out-of-order responses and load failures', async ({ page }) => {

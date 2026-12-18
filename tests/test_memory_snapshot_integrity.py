@@ -218,6 +218,200 @@ class TestMemorySnapshotIntegrity(unittest.IsolatedAsyncioTestCase):
         save_spy.assert_not_awaited()
         self.assertEqual(_sha256_file(self.snap_path), before_sha)
 
+    def test_snapshot_and_pending_share_atomic_sync_order_and_preserve_v1_format(self):
+        """Both snapshot and pending files write same-dir temp -> flush -> fsync -> replace -> dir fsync."""
+        memory.store.put(("users", "sync-u", "mastery"), "current", {"doc.pdf": 0.8})
+
+        for label, invoke in (
+            ("snapshot", lambda: memory_persist.save_snapshot(str(self.snap_path))),
+            (
+                "pending",
+                lambda: memory_persist.save_pending_commits(
+                    [
+                        {
+                            "kind": "tool_grade_event",
+                            "commit_id": "tge_sync_1",
+                            "user_id": "sync-u",
+                            "document_id": "doc.pdf",
+                            "event_id": "tge_sync_1",
+                            "score": 0.5,
+                            "gaps": ["导数"],
+                            "grade_digest": "a" * 64,
+                            "observed_at": "2026-12-18T00:00:00",
+                            "logical_session_id": "ls1",
+                            "grade_call_id": "gc1",
+                        }
+                    ],
+                    str(self.snap_path),
+                ),
+            ),
+        ):
+            with self.subTest(target=label):
+                self._assert_sync_order(invoke)
+
+        # Original v1 snapshot format & pending format remain intact and reloadable.
+        snap_payload = json.loads(self.snap_path.read_text(encoding="utf-8"))
+        self.assertEqual(snap_payload["version"], 1)
+        self.assertIsInstance(snap_payload["items"], list)
+        pending_file = Path(memory_persist.pending_commits_path(str(self.snap_path)))
+        pending_payload = json.loads(pending_file.read_text(encoding="utf-8"))
+        self.assertEqual(pending_payload["version"], 1)
+        self.assertEqual(len(pending_payload["pending_commits"]), 1)
+
+    def _assert_sync_order(self, invoke):
+        events: list[str] = []
+        active_file_fds: set[int] = set()
+        active_dir_fds: set[int] = set()
+
+        orig_mkstemp = tempfile.mkstemp
+        orig_fdopen = os.fdopen
+        orig_fsync = os.fsync
+        orig_replace = os.replace
+        orig_open = os.open
+        orig_close = os.close
+
+        def tracked_mkstemp(*args, **kwargs):
+            self.assertEqual(
+                os.path.abspath(kwargs["dir"]),
+                os.path.abspath(self.temp_dir.name),
+            )
+            fd, tmp_name = orig_mkstemp(*args, **kwargs)
+            active_file_fds.add(fd)
+            events.append("mkstemp")
+            return fd, tmp_name
+
+        def tracked_fdopen(fd, *args, **kwargs):
+            handle = orig_fdopen(fd, *args, **kwargs)
+            orig_write = handle.write
+            orig_flush = handle.flush
+
+            class _TrackedFile:
+                def write(self, data):
+                    events.append("write")
+                    return orig_write(data)
+
+                def flush(self):
+                    events.append("flush")
+                    return orig_flush()
+
+                def fileno(self):
+                    return handle.fileno()
+
+                def __enter__(self):
+                    handle.__enter__()
+                    return self
+
+                def __exit__(self, exc_type, exc, tb):
+                    try:
+                        return handle.__exit__(exc_type, exc, tb)
+                    finally:
+                        active_file_fds.discard(fd)
+
+            return _TrackedFile()
+
+        def tracked_fsync(fd):
+            if fd in active_dir_fds:
+                events.append("fsync_dir")
+            elif fd in active_file_fds:
+                events.append("fsync_file")
+            else:
+                events.append("fsync_other")
+            return orig_fsync(fd)
+
+        def tracked_replace(src, dst):
+            self.assertEqual(os.path.dirname(src), os.path.dirname(dst))
+            events.append("replace")
+            return orig_replace(src, dst)
+
+        def tracked_open(path, flags, *args, **kwargs):
+            fd = orig_open(path, flags, *args, **kwargs)
+            if os.path.abspath(str(path)) == os.path.abspath(self.temp_dir.name):
+                active_dir_fds.add(fd)
+            return fd
+
+        def tracked_close(fd):
+            active_dir_fds.discard(fd)
+            active_file_fds.discard(fd)
+            return orig_close(fd)
+
+        with (
+            patch.dict(os.environ, {"DATABASE_URL": ""}),
+            patch("tempfile.mkstemp", side_effect=tracked_mkstemp),
+            patch("os.fdopen", side_effect=tracked_fdopen),
+            patch("os.fsync", side_effect=tracked_fsync),
+            patch("os.replace", side_effect=tracked_replace),
+            patch("os.open", side_effect=tracked_open),
+            patch("os.close", side_effect=tracked_close),
+        ):
+            result = invoke()
+
+        self.assertTrue(result)
+        expected_prefix = ["mkstemp", "write", "flush", "fsync_file", "replace"]
+        self.assertEqual(events[: len(expected_prefix)], expected_prefix)
+        if os.name == "posix":
+            self.assertEqual(events, [*expected_prefix, "fsync_dir"])
+
+    def test_atomic_write_failure_cleans_temp_file_preserves_target_and_propagates_error(self):
+        """Failures during fsync or replace clean temp files, preserve old file, and propagate."""
+        memory.store.put(("users", "orig-u", "mastery"), "current", {"doc.pdf": 0.4})
+        with patch.dict(os.environ, {"DATABASE_URL": ""}):
+            self.assertTrue(memory_persist.save_snapshot(str(self.snap_path)))
+        before_sha = _sha256_file(self.snap_path)
+
+        memory.store.put(("users", "orig-u", "mastery"), "current", {"doc.pdf": 0.9})
+
+        # 1. File fsync error on snapshot save: returns io_error, cleans temp, preserves old file.
+        with (
+            patch.dict(os.environ, {"DATABASE_URL": ""}),
+            patch("os.fsync", side_effect=OSError("disk io error")),
+        ):
+            res = memory_persist.save_snapshot_detailed(str(self.snap_path))
+        self.assertEqual(res.status, "io_error")
+        self.assertEqual(res.error_type, "OSError")
+        self.assertEqual(_sha256_file(self.snap_path), before_sha)
+        self.assertEqual(list(Path(self.temp_dir.name).glob("*.tmp")), [])
+
+        # 2. Replace error on save_pending_commits: propagates OSError and leaves zero temp files.
+        with (
+            patch.dict(os.environ, {"DATABASE_URL": ""}),
+            patch("os.replace", side_effect=OSError("replace failed")),
+        ):
+            with self.assertRaisesRegex(OSError, "replace failed"):
+                memory_persist.save_pending_commits(
+                    [
+                        {
+                            "kind": "tool_grade_event",
+                            "commit_id": "tge_err_1",
+                            "user_id": "orig-u",
+                            "document_id": "doc.pdf",
+                            "event_id": "tge_err_1",
+                        }
+                    ],
+                    str(self.snap_path),
+                )
+        self.assertEqual(list(Path(self.temp_dir.name).glob("*.tmp")), [])
+        self.assertFalse(Path(memory_persist.pending_commits_path(str(self.snap_path))).exists())
+
+        # 3. Direct atomic_write_text propagates BaseException (e.g. CancelledError) and cleans temp.
+        with patch("os.replace", side_effect=asyncio.CancelledError()):
+            with self.assertRaises(asyncio.CancelledError):
+                memory_persist.atomic_write_text(
+                    str(self.snap_path),
+                    '{"version":1,"items":[]}',
+                    prefix=".memsnap_",
+                )
+        self.assertEqual(_sha256_file(self.snap_path), before_sha)
+        self.assertEqual(list(Path(self.temp_dir.name).glob("*.tmp")), [])
+
+        # 4. Restart reload after failures still restores the intact original snapshot.
+        memory.store = InMemoryStore()
+        with patch.dict(os.environ, {"DATABASE_URL": ""}):
+            self.assertEqual(memory_persist.load_snapshot(str(self.snap_path)), 1)
+            self.assertEqual(
+                memory.store.get(("users", "orig-u", "mastery"), "current").value,
+                {"doc.pdf": 0.4},
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

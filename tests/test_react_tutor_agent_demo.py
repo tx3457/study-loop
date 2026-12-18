@@ -5,11 +5,12 @@ These tests run without real model keys. A fake tool-calling client decides the
 next action, while assistant_agent still uses the real run_tool_round and
 ToolRegistry dispatch path.
 """
+import io
 import json
 import subprocess
 import sys
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -17,6 +18,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import agents.assistant_agent as aa
+import scripts.demo_react_tutor_agent as demo_script
 import services.tools as tool_module
 from agents.assistant_agent import MAX_ASSIST_ROUNDS, assistant_agent
 from services.tool_registry import EffectMode, Tool, ToolMetadata, tool_registry
@@ -85,31 +87,65 @@ def _patched_handlers(replacements: dict):
                 tool.handler = handler
 
 
-async def _fake_search_document(document_id: str, query: str) -> str:
+async def _fake_search_document(
+    document_id: str,
+    query: str,
+    user_id: str,
+    include_web: bool = False,
+) -> str:
     return json.dumps({
         "chunks": ["反向传播依赖链式法则逐层计算梯度。"],
         "document_id": document_id,
         "query": query,
+        "user_id": user_id,
     }, ensure_ascii=False)
 
 
-async def _fake_empty_search(document_id: str, query: str) -> str:
-    return json.dumps({"chunks": [], "document_id": document_id, "query": query}, ensure_ascii=False)
+async def _fake_empty_search(
+    document_id: str,
+    query: str,
+    user_id: str,
+    include_web: bool = False,
+) -> str:
+    return json.dumps({
+        "chunks": [],
+        "document_id": document_id,
+        "query": query,
+        "user_id": user_id,
+    }, ensure_ascii=False)
 
 
-async def _fake_generate_quiz(**kwargs) -> str:
+async def _fake_generate_quiz(
+    document_id: str,
+    user_id: str,
+    topic: str = "",
+    count: int = 3,
+    difficulty: str | None = None,
+    type: str | None = None,
+    *,
+    difficulty_explicit: bool | None = None,
+    type_explicit: bool | None = None,
+) -> str:
     return json.dumps({
         "questions": [{
             "question": "反向传播依赖什么规则？",
             "answer": "链式法则",
             "explanation": "链式法则用于复合函数求导。",
             "source": "fake",
-            "type": "short_answer",
-        }]
+            "type": type or "short_answer",
+        }],
+        "document_id": document_id,
+        "topic": topic,
+        "user_id": user_id,
+        "count": count,
+        "difficulty": difficulty or "medium",
     }, ensure_ascii=False)
 
 
-async def _fake_plan_next_step(**kwargs) -> str:
+async def _fake_plan_next_step(
+    profile: dict | str | None = None,
+    last_result: dict | str | None = None,
+) -> str:
     return json.dumps({
         "action": "advance",
         "recommendation": "继续做多层链式法则题。",
@@ -136,10 +172,10 @@ class TestReactTutorAgentDemo(unittest.IsolatedAsyncioTestCase):
         }
         responses = [
             _assistant_message(tool_calls=[_tool_call("c1", "search_document", {
-                "document_id": "doc1", "query": "反向传播",
+                "document_id": "doc1", "query": "反向传播", "user_id": "u1",
             })]),
             _assistant_message(tool_calls=[_tool_call("c2", "generate_quiz", {
-                "document_id": "doc1", "topic": "反向传播", "count": 1,
+                "document_id": "doc1", "topic": "反向传播", "count": 1, "user_id": "u1",
             })]),
             _assistant_message(tool_calls=[_tool_call("c3", "grade_answer", {
                 "question": grade_result["question"],
@@ -168,18 +204,33 @@ class TestReactTutorAgentDemo(unittest.IsolatedAsyncioTestCase):
                 "_client": _FakeClient(responses),
             })
 
+        self.assertTrue(out["assistant_done"])
         self.assertEqual(out["final_answer"], "复习题已生成并批改，下一步继续练链式法则。")
-        self.assertEqual(out["tools_called"], [
+        expected_tools = [
             "search_document",
             "generate_quiz",
             "grade_answer",
             "plan_next_step",
-        ])
+        ]
+        self.assertEqual(out["tools_called"], expected_tools)
+        records = list(reversed(tool_registry.get_audit(run_id="test-react-normal", limit=20)))
+        self.assertEqual([r.tool_name for r in records], expected_tools)
+        self.assertEqual([r.status for r in records], ["ok", "ok", "ok", "ok"])
+        observations = {
+            r.tool_name: json.loads(r.output_preview)
+            for r in records
+        }
+        self.assertEqual(observations["search_document"]["user_id"], "u1")
+        self.assertTrue(observations["search_document"]["chunks"])
+        self.assertEqual(observations["generate_quiz"]["user_id"], "u1")
+        self.assertTrue(observations["generate_quiz"]["questions"])
+        self.assertTrue(observations["grade_answer"]["is_correct"])
+        self.assertEqual(observations["plan_next_step"]["action"], "advance")
 
     async def test_insufficient_evidence_can_ask_user_and_continue(self):
         responses = [
             _assistant_message(tool_calls=[_tool_call("c1", "search_document", {
-                "document_id": "doc1", "query": "不存在的知识点",
+                "document_id": "doc1", "query": "不存在的知识点", "user_id": "u1",
             })]),
             _assistant_message(tool_calls=[_tool_call("c2", "ask_user", {
                 "question": "没有检索到材料，请补充课程材料或换一个知识点。",
@@ -200,6 +251,9 @@ class TestReactTutorAgentDemo(unittest.IsolatedAsyncioTestCase):
             })
 
         self.assertEqual(out["final_answer"], "已收到补充材料，可以继续复习。")
+        records = list(reversed(tool_registry.get_audit(run_id="test-react-ask-user", limit=10)))
+        self.assertEqual([(r.tool_name, r.status) for r in records], [("search_document", "ok")])
+        self.assertEqual(json.loads(records[0].output_preview)["chunks"], [])
         self.assertTrue(any(
             isinstance(m, dict)
             and m.get("role") == "tool"
@@ -239,7 +293,7 @@ class TestReactTutorAgentDemo(unittest.IsolatedAsyncioTestCase):
     async def test_max_rounds_guard_for_never_finalizing_policy(self):
         loop_responses = [
             _assistant_message(tool_calls=[_tool_call(f"c{i}", "search_document", {
-                "document_id": "doc1", "query": f"q{i}",
+                "document_id": "doc1", "query": f"q{i}", "user_id": "u1",
             })])
             for i in range(MAX_ASSIST_ROUNDS)
         ]
@@ -256,6 +310,9 @@ class TestReactTutorAgentDemo(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(out["assistant_done"])
         self.assertEqual(out["final_answer"], "达到轮次上限后的总结")
         self.assertEqual(out["tools_called"], ["search_document"])
+        records = list(reversed(tool_registry.get_audit(run_id="test-react-max-rounds", limit=20)))
+        self.assertEqual(len(records), MAX_ASSIST_ROUNDS)
+        self.assertTrue(all(r.tool_name == "search_document" and r.status == "ok" for r in records))
 
     async def test_only_replay_safe_runtime_tools_are_visible_to_assistant(self):
         captured_tool_names: list[str] = []
@@ -319,12 +376,130 @@ class TestReactTutorAgentDemoScript(unittest.TestCase):
         )
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertIn("ReactTutorAgent deterministic trace", completed.stdout)
-        self.assertIn("tool=search_document", completed.stdout)
-        self.assertIn("tool=generate_quiz", completed.stdout)
-        self.assertIn("tool=grade_answer", completed.stdout)
+        action_lines = [
+            line
+            for line in completed.stdout.splitlines()
+            if ". action=" in line and not line.startswith(" ")
+        ]
+        self.assertEqual(
+            action_lines,
+            [
+                "1. action=tool tool=search_document status=ok",
+                "2. action=tool tool=generate_quiz status=ok",
+                "3. action=tool tool=grade_answer status=ok",
+                "4. action=tool tool=plan_next_step status=ok",
+                "5. action=finalize tool=finalize status=ok",
+            ],
+        )
+        self.assertNotIn("status=error", completed.stdout)
+        self.assertNotIn("status=blocked", completed.stdout)
+        self.assertNotIn("status=incomplete", completed.stdout)
         self.assertNotIn("tool=update_learning_profile", completed.stdout)
-        self.assertIn("tool=plan_next_step", completed.stdout)
-        self.assertIn("action=finalize", completed.stdout)
+        self.assertIn(
+            "tools_called=['search_document', 'generate_quiz', 'grade_answer', 'plan_next_step']",
+            completed.stdout,
+        )
+        self.assertIn("链式法则", completed.stdout)
+        self.assertIn('"action": "advance"', completed.stdout)
+        self.assertIn("final_answer=已基于课程材料生成 1 道反向传播复习题", completed.stdout)
+
+    def test_demo_subprocess_exits_nonzero_on_injected_failure(self):
+        root = Path(__file__).parent.parent
+        code = (
+            "import asyncio, sys; sys.path.insert(0, '.'); "
+            "import scripts.demo_react_tutor_agent as d; "
+            "asyncio.run(d.run_demo(responses=d._build_demo_responses()[:-1]))"
+        )
+        completed = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=root,
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertNotIn("action=finalize tool=finalize status=ok", completed.stdout)
+        self.assertIn("action=finalize tool=finalize status=incomplete", completed.stdout)
+        self.assertIn("ReactTutorAgent demo failed", completed.stderr)
+
+
+class TestReactTutorAgentDemoFailureInjection(unittest.IsolatedAsyncioTestCase):
+    async def test_demo_rejects_missing_tool_and_wrong_order(self):
+        responses = demo_script._build_demo_responses()
+        missing_plan = responses[:3] + [responses[4]]
+        buf = io.StringIO()
+        with redirect_stdout(buf), self.assertRaises(RuntimeError) as ctx:
+            await demo_script.run_demo(responses=missing_plan)
+        self.assertIn("order", str(ctx.exception))
+
+        swapped = [responses[1], responses[0], responses[2], responses[3], responses[4]]
+        buf = io.StringIO()
+        with redirect_stdout(buf), self.assertRaises(RuntimeError) as ctx:
+            await demo_script.run_demo(responses=swapped)
+        self.assertIn("order", str(ctx.exception))
+
+    async def test_demo_rejects_tool_error_and_invalid_observation(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf), self.assertRaises(RuntimeError) as ctx:
+            await demo_script.run_demo(
+                handler_overrides={"grade_answer": _failing_grade_answer},
+            )
+        self.assertIn("grade_answer", str(ctx.exception))
+        self.assertIn("tool=grade_answer status=error", buf.getvalue())
+
+        buf = io.StringIO()
+        with redirect_stdout(buf), self.assertRaises(RuntimeError) as ctx:
+            await demo_script.run_demo(
+                handler_overrides={"search_document": _fake_empty_search},
+            )
+        self.assertIn("search_document", str(ctx.exception))
+
+    async def test_demo_rejects_blocked_user_mismatch_and_disallowed_tool(self):
+        mismatched_responses = demo_script._build_demo_responses(user_id="other_user")
+        buf = io.StringIO()
+        with redirect_stdout(buf), self.assertRaises(RuntimeError) as ctx:
+            await demo_script.run_demo(
+                user_id="demo_user",
+                responses=mismatched_responses,
+            )
+        self.assertIn("blocked", str(ctx.exception))
+        self.assertIn("tool=search_document status=blocked", buf.getvalue())
+
+        responses = demo_script._build_demo_responses()
+        with_disallowed = responses[:4] + [
+            _assistant_message(tool_calls=[_tool_call("c4b", "update_learning_profile", {
+                "user_id": "demo_user",
+                "document_id": "demo_doc",
+                "grade_result": {"score": 1.0},
+            })]),
+            responses[4],
+        ]
+        buf = io.StringIO()
+        with redirect_stdout(buf), self.assertRaises(RuntimeError) as ctx:
+            await demo_script.run_demo(responses=with_disallowed)
+        self.assertIn("update_learning_profile", str(ctx.exception))
+
+    async def test_demo_rejects_unfinalized_or_empty_final_answer(self):
+        no_finalize = demo_script._build_demo_responses()[:-1]
+        buf = io.StringIO()
+        with redirect_stdout(buf), self.assertRaises(RuntimeError) as ctx:
+            await demo_script.run_demo(responses=no_finalize)
+        self.assertIn("finalize", str(ctx.exception))
+        self.assertNotIn("action=finalize tool=finalize status=ok", buf.getvalue())
+        self.assertIn("action=finalize tool=finalize status=incomplete", buf.getvalue())
+
+        empty_finalize = demo_script._build_demo_responses()[:-1] + [
+            _assistant_message(tool_calls=[_tool_call("c5", "finalize", {
+                "final_answer": "   ",
+                "reason": "empty",
+            })]),
+        ]
+        buf = io.StringIO()
+        with redirect_stdout(buf), self.assertRaises(RuntimeError) as ctx:
+            await demo_script.run_demo(responses=empty_finalize)
+        self.assertIn("final_answer", str(ctx.exception))
+        self.assertNotIn("action=finalize tool=finalize status=ok", buf.getvalue())
+        self.assertIn("action=finalize tool=finalize status=error", buf.getvalue())
 
 
 if __name__ == "__main__":

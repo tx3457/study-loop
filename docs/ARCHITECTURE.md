@@ -132,6 +132,22 @@ eight-round budget on top of it.
   marker. A write invalidates dependent summaries before it changes the sources.
   Readers check the source generation and rebuild stale summaries. Local JSON
   snapshots still serialize the full `InMemoryStore` on write.
+  `services/memory_snapshot_coordinator.py` groups concurrent requests that are
+  covered by the same dump. A request arriving after the dump starts waits for
+  a later write. A busy Store defers the dump until its active changes settle.
+  I/O errors propagate to callers that require durable confirmation. Snapshot
+  and pending files use a same-directory temporary file, file sync, replacement,
+  and directory sync where supported. These checks cannot guarantee durability
+  on storage that ignores sync requests.
+- `services/memory_weak_points.py` groups observations by source document and
+  confirmed concept. For each row the Dashboard displays a bounded label and
+  submits the server's `action_ref`. A global ignore remains global when
+  restored from a document view. The stored observations keep their original
+  names, counts, and timestamps.
+- `frontend/src/state/memoryMutations.js` retains the key and original revisions
+  for unconfirmed Web mutations in session storage, with a page-local fallback.
+  A terminal conflict invalidates the key. A later response can only remove
+  the entry matching its own key.
 - `services/context_control.py` and `services/provider_config.py` provide bounded
   profile projection (`profile_projection_v2`, ≤ 8192 UTF-8 bytes) and opt-in
   context budget control (`CONTEXT_CONTROL_MODE=off|shadow|enforce`) with independent
@@ -140,6 +156,10 @@ eight-round budget on top of it.
 - `services/chat_history.py` and `services/compression.py` separate committed raw
   `/chat/history` turns from rebuildable rolling summary checkpoints (labeled as
   untrusted `user` background context, never `system`).
+  A renewable turn lease covers generation and any pre-model summary. The
+  Store still checks ownership and expiration under lock at commit. Empty
+  or truncated responses leave no successful receipt. When the structured
+  budget is off or in shadow mode the summary input is formatted once.
   For new conversations the store saves a prefix digest with each turn.
   A verified checkpoint allows the next request to read just the uncovered
   turns. Older conversations without these records can require full reads.
@@ -192,6 +212,12 @@ eight-round budget on top of it.
   single-worker topology below. A first wrong answer is also appended to the
   shared error log (the wrong-question bank) and resolved by a later correct
   one; mastery, weak points, and session briefs are not written by practice.
+  When a correct review closes a mistake, the schedule records the original
+  error ID, card and correlation marker until the error log confirms resolution.
+  Replaying that review completes the pending work without advancing the
+  schedule twice or clearing a newer mistake. Pending work survives restart
+  once the state has reached disk. The limit is 500 pending resolutions per
+  learner. At capacity a new resolution returns a retryable failure.
   The schedule record is rewritten as a whole on every answer and grows by
   roughly 200 bytes per card, which suits one learner with a few thousand
   cards; it is not partitioned per document.

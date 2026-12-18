@@ -795,6 +795,308 @@ class TestRecordReview(PracticeTestCase):
                          (6, (DAY0 + timedelta(days=7)).isoformat()))
         self.assertEqual(early["today"]["answered"], 0)
 
+    async def test_failed_error_resolution_repairs_on_resend_without_double_updating_stats_or_schedule(
+        self,
+    ):
+        card = self.cards[0]
+        await self._answer(card, correct=False, review_id="r-resolve-day0")
+        errors_day0 = await list_errors(self.user, document_id="notes.md")
+        self.assertEqual(len(errors_day0), 1)
+        original_error_id = errors_day0[0]["error_id"]
+
+        self.today = DAY0 + timedelta(days=1)
+        with patch.object(practice, "resolve_error", AsyncMock(side_effect=TimeoutError("store"))):
+            with self.assertRaises(PracticeStorageError):
+                await record_review(
+                    self.user,
+                    review_id="r-resolve-day1",
+                    session_id="ps_day1_origin",
+                    card_id=card["card_id"],
+                    selected_index=card["answer_index"],
+                )
+
+        # Schedule and daily stats were applied once; error is still unresolved and pending repair.
+        state_mid = await self._state()
+        self.assertEqual(state_mid["days"][self.today.isoformat()], {"answered": 1, "correct": 1})
+        self.assertEqual(state_mid["cards"][card["card_id"]]["n"], 1)
+        self.assertEqual(state_mid["cards"][card["card_id"]]["interval"], 1)
+        self.assertEqual(
+            state_mid["cards"][card["card_id"]]["due"],
+            (DAY0 + timedelta(days=2)).isoformat(),
+        )
+        self.assertEqual(len(await list_errors(self.user, document_id="notes.md")), 1)
+        self.assertIn("r-resolve-day1", state_mid.get("pending_resolves", {}))
+
+        # Resending the same review_id repairs error resolution with original correlation marker
+        # without advancing SM-2 or daily stats a second time.
+        resolve_spy = AsyncMock(wraps=practice.resolve_error)
+        with patch.object(practice, "resolve_error", resolve_spy):
+            resent = await record_review(
+                self.user,
+                review_id="r-resolve-day1",
+                card_id=card["card_id"],
+                selected_index=card["answer_index"],
+            )
+
+        self.assertFalse(resent["applied"])
+        self.assertEqual(resent["interval_days"], 1)
+        self.assertEqual(resent["next_due"], (DAY0 + timedelta(days=2)).isoformat())
+        self.assertEqual(resent["today"]["answered"], 1)
+        self.assertEqual(resent["today"]["correct"], 1)
+        resolve_spy.assert_awaited_once_with(self.user, original_error_id, "ps_day1_origin")
+        self.assertEqual(await list_errors(self.user, document_id="notes.md"), [])
+        state_after = await self._state()
+        self.assertIsNone(state_after["cards"][card["card_id"]]["open_error"])
+        self.assertEqual(state_after["cards"][card["card_id"]]["n"], 1)
+        self.assertNotIn("r-resolve-day1", state_after.get("pending_resolves", {}))
+
+        # A third replay is a clean no-op and never re-invokes resolve_error.
+        second_spy = AsyncMock(wraps=practice.resolve_error)
+        with patch.object(practice, "resolve_error", second_spy):
+            third = await record_review(
+                self.user,
+                review_id="r-resolve-day1",
+                card_id=card["card_id"],
+                selected_index=card["answer_index"],
+            )
+        self.assertFalse(third["applied"])
+        second_spy.assert_not_awaited()
+        self.assertEqual(await self._state(), state_after)
+
+    async def test_false_resolution_keeps_pending_and_original_error_for_retry(self):
+        card = self.cards[0]
+        await self._answer(card, correct=False)
+        self.today += timedelta(days=1)
+        key = "retry-unconfirmed-resolution"
+        with patch.object(practice, "resolve_error", AsyncMock(return_value=False)):
+            with self.assertRaises(PracticeStorageError):
+                await self._answer(card, correct=True, review_id=key)
+        state = await self._state()
+        self.assertEqual(state["pending_resolves"][key]["error_id"],
+                         state["cards"][card["card_id"]]["open_error"])
+        replay = await self._answer(card, correct=True, review_id=key)
+        self.assertFalse(replay["applied"])
+        self.assertEqual(replay["today"]["answered"], 1)
+        self.assertEqual(await list_errors(self.user), [])
+
+    async def test_failed_error_resolution_compensation_survives_restart_replay(self):
+        import os
+        import tempfile
+        from langgraph.store.memory import InMemoryStore
+        import services.memory as memory
+        import services.memory_persist as memory_persist
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            snap_path = Path(tmpdir) / "practice_restart.json"
+            with (
+                patch.object(memory, "store", InMemoryStore()),
+                patch.object(memory_persist, "snapshot_path", return_value=str(snap_path)),
+                patch.dict(os.environ, {"DATABASE_URL": "", "MEMORY_SNAPSHOT_PATH": str(snap_path)}),
+            ):
+                await build_deck_batch(self.user, "notes.md", "v1")
+                card = (await start_session(self.user, count=1))["cards"][0]
+
+                await self._answer(card, correct=False, review_id="r-restart-0")
+                self.assertEqual(len(await list_errors(self.user, document_id="notes.md")), 1)
+
+                self.today = DAY0 + timedelta(days=1)
+                with patch.object(
+                    practice,
+                    "resolve_error",
+                    AsyncMock(side_effect=RuntimeError("transient error store outage")),
+                ):
+                    with self.assertRaises(PracticeStorageError):
+                        await record_review(
+                            self.user,
+                            review_id="r-restart-1",
+                            session_id="ps_restart_origin",
+                            card_id=card["card_id"],
+                            selected_index=card["answer_index"],
+                        )
+
+                # Simulate clean process restart from local snapshot on disk.
+                memory.store = InMemoryStore()
+                self.assertGreater(memory_persist.load_snapshot(str(snap_path)), 0)
+                self.assertEqual(len(await list_errors(self.user, document_id="notes.md")), 1)
+                reloaded_state = await self._state()
+                self.assertIn("r-restart-1", reloaded_state.get("pending_resolves", {}))
+
+                # Resending the original review_id after restart completes the pending resolution.
+                resent = await record_review(
+                    self.user,
+                    review_id="r-restart-1",
+                    session_id="ps_restart_origin",
+                    card_id=card["card_id"],
+                    selected_index=card["answer_index"],
+                )
+                self.assertFalse(resent["applied"])
+                self.assertEqual(resent["today"]["answered"], 1)
+                self.assertEqual(resent["today"]["correct"], 1)
+                self.assertEqual(await list_errors(self.user, document_id="notes.md"), [])
+
+                # Reload a second time to verify the repaired state is durable on disk.
+                memory.store = InMemoryStore()
+                self.assertGreater(memory_persist.load_snapshot(str(snap_path)), 0)
+                self.assertEqual(await list_errors(self.user, document_id="notes.md"), [])
+                final_state = await self._state()
+                self.assertIsNone(final_state["cards"][card["card_id"]]["open_error"])
+                self.assertEqual(final_state["cards"][card["card_id"]]["n"], 1)
+                self.assertEqual(final_state.get("pending_resolves", {}), {})
+
+    async def test_old_resolve_retry_never_closes_later_mistake_on_same_card(self):
+        card = self.cards[0]
+        # Day 0: wrong -> first error created.
+        await self._answer(card, correct=False, review_id="r-seq-0")
+        errors_0 = await list_errors(self.user, document_id="notes.md")
+        self.assertEqual(len(errors_0), 1)
+        first_error_id = errors_0[0]["error_id"]
+
+        # Day 1: correct, but resolve_error transiently fails.
+        self.today = DAY0 + timedelta(days=1)
+        with patch.object(practice, "resolve_error", AsyncMock(side_effect=TimeoutError("store"))):
+            with self.assertRaises(PracticeStorageError):
+                await record_review(
+                    self.user,
+                    review_id="r-seq-1",
+                    session_id="ps_seq_day1",
+                    card_id=card["card_id"],
+                    selected_index=card["answer_index"],
+                )
+
+        # Day 2: learner gets the same card wrong again BEFORE r-seq-1 retries.
+        self.today = DAY0 + timedelta(days=2)
+        await self._answer(card, correct=False, review_id="r-seq-2")
+        errors_after_new_wrong = await list_errors(self.user, document_id="notes.md")
+        error_ids = {err["error_id"] for err in errors_after_new_wrong}
+        self.assertEqual(len(error_ids), 2)
+        self.assertIn(first_error_id, error_ids)
+        second_error_id = next(eid for eid in error_ids if eid != first_error_id)
+        self.assertEqual((await self._state())["cards"][card["card_id"]]["open_error"], second_error_id)
+
+        # Now the delayed retry of Day 1's r-seq-1 arrives (even carrying Day 1's date):
+        # it MUST resolve ONLY first_error_id and MUST NOT close second_error_id or clear open_error.
+        self.today = DAY0 + timedelta(days=1)
+        replayed = await record_review(
+            self.user,
+            review_id="r-seq-1",
+            session_id="ps_seq_day1",
+            card_id=card["card_id"],
+            selected_index=card["answer_index"],
+        )
+        self.assertFalse(replayed["applied"])
+
+        remaining_errors = await list_errors(self.user, document_id="notes.md")
+        self.assertEqual([err["error_id"] for err in remaining_errors], [second_error_id])
+        state_mid = await self._state()
+        self.assertEqual(state_mid["cards"][card["card_id"]]["open_error"], second_error_id)
+        self.assertEqual(state_mid["cards"][card["card_id"]]["n"], 0)
+        self.assertEqual(state_mid["cards"][card["card_id"]]["due"], (DAY0 + timedelta(days=3)).isoformat())
+        self.assertEqual(state_mid.get("pending_resolves", {}), {})
+
+        # Day 3: answering correct now resolves the newer second_error_id cleanly.
+        self.today = DAY0 + timedelta(days=3)
+        await self._answer(card, correct=True, review_id="r-seq-3")
+        self.assertEqual(await list_errors(self.user, document_id="notes.md"), [])
+        self.assertIsNone((await self._state())["cards"][card["card_id"]]["open_error"])
+
+    async def test_pending_resolve_and_wrong_replay_never_cross_cards(self):
+        card_a, card_b, card_c = self.cards[0], self.cards[1], self.cards[2]
+        await self._answer(card_a, correct=False, review_id="r-cross-a0")
+        await self._answer(card_b, correct=False, review_id="r-cross-b0")
+        errors_before = await list_errors(self.user, document_id="notes.md")
+        self.assertEqual(len(errors_before), 2)
+        state_before = await self._state()
+        err_a = state_before["cards"][card_a["card_id"]]["open_error"]
+        err_b = state_before["cards"][card_b["card_id"]]["open_error"]
+        self.assertTrue(err_a and err_b and err_a != err_b)
+
+        # Day 1: card A correct fails resolve_error.
+        self.today = DAY0 + timedelta(days=1)
+        with patch.object(practice, "resolve_error", AsyncMock(side_effect=TimeoutError("store"))):
+            with self.assertRaises(PracticeStorageError):
+                await record_review(
+                    self.user,
+                    review_id="r-cross-a1",
+                    session_id="ps_cross_a1",
+                    card_id=card_a["card_id"],
+                    selected_index=card_a["answer_index"],
+                )
+
+        # Replaying card A's review_id against card B must NOT touch card A or card B's errors.
+        wrong_card_replay = await record_review(
+            self.user,
+            review_id="r-cross-a1",
+            card_id=card_b["card_id"],
+            selected_index=card_b["answer_index"],
+        )
+        self.assertFalse(wrong_card_replay["applied"])
+        still_open = {err["error_id"] for err in await list_errors(self.user, document_id="notes.md")}
+        self.assertEqual(still_open, {err_a, err_b})
+        state_mid = await self._state()
+        self.assertEqual(state_mid["cards"][card_b["card_id"]]["open_error"], err_b)
+        self.assertIn("r-cross-a1", state_mid.get("pending_resolves", {}))
+
+        # Replaying card A's review_id against card A resolves ONLY card A.
+        fixed = await record_review(
+            self.user,
+            review_id="r-cross-a1",
+            card_id=card_a["card_id"],
+            selected_index=card_a["answer_index"],
+        )
+        self.assertFalse(fixed["applied"])
+        self.assertEqual(
+            [err["error_id"] for err in await list_errors(self.user, document_id="notes.md")],
+            [err_b],
+        )
+        state_after = await self._state()
+        self.assertIsNone(state_after["cards"][card_a["card_id"]]["open_error"])
+        self.assertEqual(state_after["cards"][card_b["card_id"]]["open_error"], err_b)
+
+        # Cross-card guard for failed wrong-question append too: card C wrong review_id
+        # resent against card A must not invent a mistake for card A, while resending
+        # against card C still repairs card C's error entry.
+        self.today = DAY0 + timedelta(days=2)
+        with patch.object(practice, "append_error", AsyncMock(side_effect=TimeoutError("store"))):
+            with self.assertRaises(PracticeStorageError):
+                await self._answer(card_c, correct=False, review_id="r-cross-c-wrong")
+        await self._answer(card_a, correct=False, review_id="r-cross-c-wrong")
+        open_after_mismatch = {
+            err["error_id"] for err in await list_errors(self.user, document_id="notes.md")
+        }
+        self.assertEqual(open_after_mismatch, {err_b})
+        await self._answer(card_c, correct=False, review_id="r-cross-c-wrong")
+        open_after_repair = {
+            err["error_id"] for err in await list_errors(self.user, document_id="notes.md")
+        }
+        self.assertEqual(len(open_after_repair), 2)
+        self.assertIn(err_b, open_after_repair)
+
+    async def test_legacy_state_without_pending_resolves_remains_readable(self):
+        card = self.cards[0]
+        await self._answer(card, correct=False, review_id="r-legacy-0")
+
+        # Strip new optional fields to simulate pre-R5 persisted state.
+        def strip_new_fields(current):
+            state = dict(current or {})
+            state.pop("pending_resolves", None)
+            state.pop("wrong_review_cards", None)
+            return state, None
+
+        await practice.mutate_bank_state(self.user, practice.STATE_BANK, strip_new_fields)
+        summary = await today_summary(self.user)
+        self.assertEqual(summary["answered_today"], 1)
+
+        # In-session retry leaves error untouched on legacy state.
+        retry_res = await self._answer(card, correct=True, retry=True, review_id="r-legacy-retry")
+        self.assertFalse(retry_res["applied"])
+        self.assertEqual(len(await list_errors(self.user, document_id="notes.md")), 1)
+
+        # Next-day correct resolves cleanly on legacy state.
+        self.today = DAY0 + timedelta(days=1)
+        resolved = await self._answer(card, correct=True, review_id="r-legacy-1")
+        self.assertTrue(resolved["applied"])
+        self.assertEqual(await list_errors(self.user, document_id="notes.md"), [])
+
 
 class TestTodaySummary(PracticeTestCase):
     async def test_counts_progress_and_streak(self):

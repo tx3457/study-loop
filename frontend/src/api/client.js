@@ -498,6 +498,7 @@ export async function getMemoryOverview(
 export async function updateMemoryControls(
   {
     expected_revision = 0,
+    expected_preference_revision = undefined,
     pause_document_id = null,
     resume_document_id = null,
     ignore_weak_points = [],
@@ -508,21 +509,28 @@ export async function updateMemoryControls(
   },
   userId = 'default_user',
 ) {
+  const payload = {
+    expected_revision,
+    pause_document_id,
+    resume_document_id,
+    ignore_weak_points,
+    restore_weak_points,
+    clear_explicit_preferences_scope,
+    clear_document_id,
+  }
+  if (
+    clear_explicit_preferences_scope != null
+    && expected_preference_revision != null
+  ) {
+    payload.expected_preference_revision = expected_preference_revision
+  }
   return request(`/user/${encodeURIComponent(userId)}/memory/controls`, {
     method: 'PUT',
     headers: {
       'Content-Type': 'application/json',
       ...(idempotency_key ? { 'Idempotency-Key': idempotency_key } : {}),
     },
-    body: JSON.stringify({
-      expected_revision,
-      pause_document_id,
-      resume_document_id,
-      ignore_weak_points,
-      restore_weak_points,
-      clear_explicit_preferences_scope,
-      clear_document_id,
-    }),
+    body: JSON.stringify(payload),
   })
 }
 

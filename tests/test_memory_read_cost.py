@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
 import tempfile
 import time
 import unittest
@@ -91,6 +93,50 @@ class TestMemoryReadCostH(unittest.IsolatedAsyncioTestCase):
         self.snap_patch = patch.object(memory_persist, "snapshot_path", return_value=self.snap_path)
         self.snap_patch.start()
         self.addCleanup(self.snap_patch.stop)
+
+    async def test_same_tick_flushes_share_one_snapshot_and_preserve_all_sources(self):
+        _seed_raw_sources(self.inner, "flush-user", 150)
+        writes = []
+        replace = memory_persist.os.replace
+
+        def measured_replace(src, dst):
+            writes.append(Path(src).stat().st_size)
+            return replace(src, dst)
+
+        with patch.object(memory_persist.os, "replace", measured_replace):
+            await asyncio.gather(*(memory.ensure_durable_memory_persistence() for _ in range(4)))
+        self.assertEqual(writes, [Path(self.snap_path).stat().st_size])
+        self.assertEqual(self.proxy.scanned_rows, 150)
+        self.assertEqual(memory_persist.load_snapshot(self.snap_path), 150)
+        self.assertEqual(await memory.get_user_session_count("flush-user"), 150)
+
+    async def test_late_flush_does_not_join_an_older_dump_already_in_flight(self):
+        captured = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+        replace = memory_persist.os.replace
+        ns = memory._bank_ns("flush-user", "mastery")
+
+        def pause_first_replace(src, dst):
+            if not release.is_set():
+                loop.call_soon_threadsafe(captured.set)
+                if not release.wait(5):
+                    raise TimeoutError("first snapshot stalled")
+            return replace(src, dst)
+
+        with patch.object(memory_persist.os, "replace", pause_first_replace):
+            self.inner.put(ns, "current", {"doc": 0.1})
+            first = asyncio.create_task(memory.ensure_durable_memory_persistence())
+            try:
+                await asyncio.wait_for(captured.wait(), timeout=3)
+                self.inner.put(ns, "current", {"doc": 0.9})
+                second = asyncio.create_task(memory.ensure_durable_memory_persistence())
+                await asyncio.sleep(0)
+            finally:
+                release.set()
+            await asyncio.gather(first, second)
+        memory_persist.load_snapshot(self.snap_path)
+        self.assertEqual(memory.store.get(ns, "current").value, {"doc": 0.9})
 
     async def test_hot_reads_stay_constant_bound_and_zero_full_scans_from_100_to_10000_sources(self):
         hot_metrics: dict[int, dict] = {}

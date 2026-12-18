@@ -12,13 +12,17 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from chromadb.errors import InternalError, NotFoundError
 from fastapi.testclient import TestClient
+from langgraph.store.memory import InMemoryStore
 from pydantic import ValidationError
 
 import routers.session as session_router
 import routers.adaptive as adaptive_router
 from services.vectorstore import DEFAULT_DOCUMENT_OWNER
 import services.grader as grader_service
+import services.learner_preferences as learner_preferences
 import services.learning_path as learning_path
+import services.memory as memory_service
+import services.memory_persist as memory_persist
 import services.rag as rag
 import services.session as session_service
 from main import app
@@ -722,6 +726,402 @@ class TestSessionHttpBoundaries(unittest.TestCase):
         self.assertEqual(response.status_code, 503)
         self.assertEqual(response.json(), {"detail": "模型返回的题目格式无效"})
         self.assertNotIn("provider-secret-answer", response.text)
+
+
+class TestQuizStartIntentAndReceipts(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.client = TestClient(app, raise_server_exceptions=False)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.client.close()
+
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        root = Path(self.tempdir.name)
+        self.quiz_store = QuizSessionStore(
+            sqlite_path=str(root / "quiz-sessions.sqlite3"),
+            ttl_seconds=60,
+        )
+        self.orig_store = memory_service.store
+        memory_service.store = InMemoryStore()
+        self.addCleanup(setattr, memory_service, "store", self.orig_store)
+
+        self.snap_patch = patch.object(
+            memory_persist,
+            "snapshot_path",
+            return_value=str(root / "memory_snapshot.json"),
+        )
+        self.snap_patch.start()
+        self.addCleanup(self.snap_patch.stop)
+
+        self.store_patch = patch.object(
+            session_router,
+            "quiz_sessions",
+            self.quiz_store,
+        )
+        self.store_patch.start()
+        self.addCleanup(self.store_patch.stop)
+
+    @staticmethod
+    def _generated_quiz_for_type(question_type: str) -> QuizResponse:
+        if question_type == "short_answer":
+            q = Question(
+                question="请简述 RAG 的核心步骤。",
+                options=None,
+                answer="先检索相关片段，再基于证据生成答案。",
+                explanation="RAG 结合检索与生成。",
+                source="notes.md",
+                type="short_answer",
+            )
+        else:
+            q = Question(
+                question="RAG 的核心步骤是什么？",
+                options=["A. 检索增强生成", "B. 仅关键词匹配"],
+                answer="A",
+                explanation="RAG 指检索增强生成。",
+                source="notes.md",
+                type=question_type,
+            )
+        return QuizResponse(questions=[q])
+
+    def test_omitted_vs_explicit_medium_choice_diverge_in_intent_receipts_and_generation(
+        self,
+    ):
+        asyncio.run(
+            learner_preferences.update_declared_preferences(
+                DEFAULT_DOCUMENT_OWNER,
+                scope="document",
+                document_id="notes.md",
+                expected_revision=0,
+                set_preferences={
+                    "difficulty": "hard",
+                    "question_type": "short_answer",
+                },
+            )
+        )
+        calls: list[dict[str, object]] = []
+
+        async def fake_generate(
+            document_id,
+            description,
+            count,
+            difficulty,
+            question_type,
+            **kwargs,
+        ):
+            calls.append(
+                {
+                    "document_id": document_id,
+                    "description": description,
+                    "count": count,
+                    "difficulty": difficulty,
+                    "type": question_type,
+                    "difficulty_score": kwargs.get("difficulty_score"),
+                }
+            )
+            return self._generated_quiz_for_type(question_type)
+
+        omitted_body = {
+            "document_id": "notes.md",
+            "description": "RAG",
+            "count": 1,
+        }
+        explicit_body = {
+            "document_id": "notes.md",
+            "description": "RAG",
+            "count": 1,
+            "difficulty": "medium",
+            "type": "choice",
+        }
+        omitted_headers = {"Idempotency-Key": "r7-omitted-start-key"}
+        explicit_headers = {"Idempotency-Key": "r7-explicit-start-key"}
+
+        with (
+            patch.object(session_service, "_ensure_document_available", AsyncMock()),
+            patch.object(session_service, "generate_question", side_effect=fake_generate),
+        ):
+            omitted_resp = self.client.post(
+                "/session/start",
+                json=omitted_body,
+                headers=omitted_headers,
+            )
+            conflict_explicit_on_omitted = self.client.post(
+                "/session/start",
+                json=explicit_body,
+                headers=omitted_headers,
+            )
+            omitted_replay = self.client.post(
+                "/session/start",
+                json=omitted_body,
+                headers=omitted_headers,
+            )
+            explicit_resp = self.client.post(
+                "/session/start",
+                json=explicit_body,
+                headers=explicit_headers,
+            )
+            conflict_omitted_on_explicit = self.client.post(
+                "/session/start",
+                json=omitted_body,
+                headers=explicit_headers,
+            )
+
+        self.assertEqual(omitted_resp.status_code, 200, omitted_resp.text)
+        self.assertEqual(omitted_resp.json()["questions"][0]["type"], "short_answer")
+        self.assertEqual(
+            conflict_explicit_on_omitted.status_code,
+            409,
+            conflict_explicit_on_omitted.text,
+        )
+        self.assertEqual(
+            conflict_explicit_on_omitted.json()["reason"], "payload_mismatch"
+        )
+        self.assertEqual(omitted_replay.status_code, 200, omitted_replay.text)
+        self.assertEqual(omitted_replay.json(), omitted_resp.json())
+
+        self.assertEqual(explicit_resp.status_code, 200, explicit_resp.text)
+        self.assertEqual(explicit_resp.json()["questions"][0]["type"], "choice")
+        self.assertNotEqual(
+            explicit_resp.json()["session_id"], omitted_resp.json()["session_id"]
+        )
+        self.assertEqual(
+            conflict_omitted_on_explicit.status_code,
+            409,
+            conflict_omitted_on_explicit.text,
+        )
+        self.assertEqual(
+            conflict_omitted_on_explicit.json()["reason"], "payload_mismatch"
+        )
+
+        self.assertEqual(
+            calls,
+            [
+                {
+                    "document_id": "notes.md",
+                    "description": "RAG",
+                    "count": 1,
+                    "difficulty": "hard",
+                    "type": "short_answer",
+                    "difficulty_score": 0.8,
+                },
+                {
+                    "document_id": "notes.md",
+                    "description": "RAG",
+                    "count": 1,
+                    "difficulty": "medium",
+                    "type": "choice",
+                    "difficulty_score": 0.5,
+                },
+            ],
+        )
+
+    def test_normalized_intent_survives_default_filling_and_matches_web_explicit_flags(
+        self,
+    ):
+        omitted = SessionStartRequest.model_validate(
+            {"document_id": "notes.md", "description": "RAG", "count": 1}
+        )
+        web_untouched = SessionStartRequest.model_validate(
+            {
+                "document_id": "notes.md",
+                "description": "RAG",
+                "count": 1,
+                "difficulty": "medium",
+                "type": "choice",
+                "difficulty_explicit": False,
+                "type_explicit": False,
+            }
+        )
+        explicit_flagless = SessionStartRequest.model_validate(
+            {
+                "document_id": "notes.md",
+                "description": "RAG",
+                "count": 1,
+                "difficulty": "medium",
+                "type": "choice",
+            }
+        )
+        web_explicit = SessionStartRequest.model_validate(
+            {
+                "document_id": "notes.md",
+                "description": "RAG",
+                "count": 1,
+                "difficulty": "medium",
+                "type": "choice",
+                "difficulty_explicit": True,
+                "type_explicit": True,
+            }
+        )
+        partial = SessionStartRequest.model_validate(
+            {
+                "document_id": "notes.md",
+                "description": "RAG",
+                "count": 1,
+                "difficulty": "medium",
+            }
+        )
+
+        self.assertEqual(omitted.resolved_explicit_selection(), (False, False))
+        self.assertEqual(web_untouched.resolved_explicit_selection(), (False, False))
+        self.assertEqual(explicit_flagless.resolved_explicit_selection(), (True, True))
+        self.assertEqual(web_explicit.resolved_explicit_selection(), (True, True))
+        self.assertEqual(partial.resolved_explicit_selection(), (True, False))
+
+        self.assertEqual(
+            omitted.normalized_start_intent(), web_untouched.normalized_start_intent()
+        )
+        self.assertEqual(
+            explicit_flagless.normalized_start_intent(),
+            web_explicit.normalized_start_intent(),
+        )
+        self.assertNotEqual(
+            omitted.normalized_start_intent(),
+            explicit_flagless.normalized_start_intent(),
+        )
+
+        # Re-validating a default-filled dump or copying for a learning path stage
+        # must preserve non-explicit intent rather than reading post-default fields_set.
+        round_tripped = SessionStartRequest.model_validate(omitted.model_dump())
+        self.assertIn("difficulty", round_tripped.model_fields_set)
+        self.assertIn("type", round_tripped.model_fields_set)
+        self.assertEqual(round_tripped.resolved_explicit_selection(), (False, False))
+        self.assertEqual(
+            round_tripped.normalized_start_intent(),
+            omitted.normalized_start_intent(),
+        )
+
+        copied = omitted.model_copy(update={"description": "stage objective"})
+        self.assertEqual(copied.resolved_explicit_selection(), (False, False))
+
+    def test_web_explicit_flags_and_legacy_receipt_compatibility_with_digest_boundary(
+        self,
+    ):
+        web_false_request = {
+            "document_id": "notes.md",
+            "description": "RAG",
+            "count": 1,
+            "difficulty": "medium",
+            "type": "choice",
+            "difficulty_explicit": False,
+            "type_explicit": False,
+            "user_id": DEFAULT_DOCUMENT_OWNER,
+        }
+        web_true_request = {
+            **web_false_request,
+            "difficulty_explicit": True,
+            "type_explicit": True,
+        }
+        legacy_flagless_request = {
+            "document_id": "notes.md",
+            "description": "RAG",
+            "count": 1,
+            "difficulty": "medium",
+            "type": "choice",
+            "user_id": DEFAULT_DOCUMENT_OWNER,
+        }
+        for session_id, start_key, stored_request in (
+            ("r7-web-false", "r7-web-false-key", web_false_request),
+            ("r7-web-true", "r7-web-true-key", web_true_request),
+            ("r7-legacy-flagless", "r7-legacy-flagless-key", legacy_flagless_request),
+        ):
+            asyncio.run(
+                self.quiz_store.create(
+                    QuizSessionAggregate(session=_session(session_id, status="active")),
+                    start_key=start_key,
+                    start_request=stored_request,
+                )
+            )
+
+        with patch.object(
+            session_router,
+            "prepare_session",
+            AsyncMock(side_effect=AssertionError("replay should not call provider")),
+        ):
+            # Existing Web explicit=false and explicit=true receipts stay replayable
+            # and reject flipped flags.
+            r_false_ok = self.client.post(
+                "/session/start",
+                json=web_false_request,
+                headers={"Idempotency-Key": "r7-web-false-key"},
+            )
+            r_false_flip = self.client.post(
+                "/session/start",
+                json=web_true_request,
+                headers={"Idempotency-Key": "r7-web-false-key"},
+            )
+            r_true_ok = self.client.post(
+                "/session/start",
+                json=web_true_request,
+                headers={"Idempotency-Key": "r7-web-true-key"},
+            )
+            r_true_flip = self.client.post(
+                "/session/start",
+                json=web_false_request,
+                headers={"Idempotency-Key": "r7-web-true-key"},
+            )
+
+            # Pre-R7 flagless legacy digest replays flagless retries and rejects
+            # changed fields or newly supplied Web explicit flags.
+            r_legacy_ok = self.client.post(
+                "/session/start",
+                json=legacy_flagless_request,
+                headers={"Idempotency-Key": "r7-legacy-flagless-key"},
+            )
+            r_legacy_changed = self.client.post(
+                "/session/start",
+                json={**legacy_flagless_request, "difficulty": "hard"},
+                headers={"Idempotency-Key": "r7-legacy-flagless-key"},
+            )
+            r_legacy_with_web_flags = self.client.post(
+                "/session/start",
+                json=web_false_request,
+                headers={"Idempotency-Key": "r7-legacy-flagless-key"},
+            )
+            # Boundary: a pre-R7 one-way SHA-256 digest discarded whether
+            # difficulty/type were omitted or explicit medium/choice, so it
+            # cannot invert historical intent for flagless omitted retries.
+            r_legacy_omitted_boundary = self.client.post(
+                "/session/start",
+                json={
+                    "document_id": "notes.md",
+                    "description": "RAG",
+                    "count": 1,
+                    "user_id": DEFAULT_DOCUMENT_OWNER,
+                },
+                headers={"Idempotency-Key": "r7-legacy-flagless-key"},
+            )
+
+        self.assertEqual(r_false_ok.status_code, 200, r_false_ok.text)
+        self.assertEqual(r_false_ok.json()["session_id"], "r7-web-false")
+        self.assertEqual(r_false_flip.status_code, 409, r_false_flip.text)
+        self.assertEqual(r_false_flip.json()["reason"], "payload_mismatch")
+
+        self.assertEqual(r_true_ok.status_code, 200, r_true_ok.text)
+        self.assertEqual(r_true_ok.json()["session_id"], "r7-web-true")
+        self.assertEqual(r_true_flip.status_code, 409, r_true_flip.text)
+        self.assertEqual(r_true_flip.json()["reason"], "payload_mismatch")
+
+        self.assertEqual(r_legacy_ok.status_code, 200, r_legacy_ok.text)
+        self.assertEqual(r_legacy_ok.json()["session_id"], "r7-legacy-flagless")
+        self.assertEqual(r_legacy_changed.status_code, 409, r_legacy_changed.text)
+        self.assertEqual(r_legacy_changed.json()["reason"], "payload_mismatch")
+        self.assertEqual(
+            r_legacy_with_web_flags.status_code, 409, r_legacy_with_web_flags.text
+        )
+        self.assertEqual(
+            r_legacy_with_web_flags.json()["reason"], "payload_mismatch"
+        )
+        self.assertEqual(
+            r_legacy_omitted_boundary.status_code,
+            200,
+            r_legacy_omitted_boundary.text,
+        )
+        self.assertEqual(
+            r_legacy_omitted_boundary.json()["session_id"], "r7-legacy-flagless"
+        )
 
 
 if __name__ == "__main__":

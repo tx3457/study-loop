@@ -232,6 +232,29 @@ statement, queue, and cancellation-cleanup settings in `.env.example`, including
 `QUIZ_SESSION_PG_LOCK_TIMEOUT_MS`. They protect individual components; they do
 not change the supported application topology.
 
+When `DATABASE_URL` is configured, application startup initializes the required
+PostgreSQL business tables once during FastAPI lifespan — covering idempotency
+receipts (`studyloop_idempotency_receipts`), learning paths and stage
+completions (`studyloop_learning_paths`,
+`studyloop_learning_paths_stage_completions`), quiz, adaptive, and autonomous
+sessions (`studyloop_quiz_sessions`, `studyloop_adaptive_sessions`,
+`studyloop_autonomous_sessions`), and durable plain-chat history
+(`studyloop_chat_conversations`, `studyloop_chat_turns`,
+`studyloop_chat_turn_anchors`, `studyloop_chat_turn_receipts`,
+`studyloop_chat_summary_checkpoints`) — alongside the learner-memory
+`PostgresStore` setup. The database role must have DDL permission to initialize
+those tables at startup and runtime `USAGE` plus the required table privileges
+(`SELECT`/`INSERT`, plus `UPDATE`/`DELETE` where the store mutates or locks
+rows). If startup schema initialization fails (for example due to missing DDL
+privileges), the backend refuses to start without logging connection strings or
+raw database details.
+
+For isolated PostgreSQL verification in tests, `tests/test_storage_readiness.py`
+provides an opt-in check gated on `STUDYLOOP_TEMP_POSTGRES_URL` pointing to an
+empty disposable temporary database. The test creates and drops tables and,
+when permitted, a temporary role. Use a fresh database dedicated to this test.
+The test refuses to run if it finds existing StudyLoop business tables.
+
 ## Health and capability endpoints
 
 After starting the backend:
@@ -244,9 +267,14 @@ curl -i http://localhost:8001/health/providers
 
 - `/health/live` checks only that the process is alive.
 - `/health/ready` checks the Chroma collection catalog and the state stores used
-  by the current process. With PostgreSQL it performs a bounded query and reads
-  the application's learner-memory Store; without PostgreSQL it checks the
-  selected SQLite files and local memory snapshot directory.
+  by the current process. With PostgreSQL it stays strictly read-only (never
+  runs DDL or writes), keeps bounded connect/statement/probe timeouts and
+  single-flight concurrency caps, and verifies `SELECT 1`, the presence,
+  required columns, and runtime privileges of all required business tables, and
+  the application's live learner-memory Store. Missing tables, missing columns,
+  or insufficient privileges return `503` (`postgres_unavailable`) without
+  exposing connection strings or database internals. Without PostgreSQL it
+  checks the selected SQLite files and local memory snapshot directory.
 - `/health/providers` calls the provider's model-list endpoint and caches the
   result for 30 seconds. It does not run Chat, Structured Output, Tool Calling,
   or Embeddings requests. A misconfigured capability also carries `fix_env`,
@@ -352,7 +380,34 @@ summary checkpoints separately from learner profiles and agent pause snapshots:
   background messages (never `system`), and are saved via independent CAS without ever
   rolling back committed raw turns.
 
+## Web memory and quiz request compatibility
+
+For `PUT /user/{user_id}/memory/controls`, a clear operation requires an
+`Idempotency-Key`, `expected_revision` from the control state, and
+`expected_preference_revision` from the preference view. Missing guards
+return 400. Stale revisions return 409 on first execution. On network errors
+and 5xx responses, retry the original body with the same key. An interrupted
+clear retains its original revision boundary. Send only changed preferences
+to preserve expiry times on untouched keys.
+
+Weak-point rows include `point_id`, `document_id`, and `action_ref`. Use the
+latter unchanged in the ignore or restore list, including an explicit null
+document for global rules. Treat unavailable sources in the overview as
+unknown until a successful reload. Their counts can be null.
+
+For `POST /session/start`, set `difficulty_explicit` and `type_explicit` to
+false when sending untouched UI defaults. True indicates a deliberate choice.
+Clients omitting a flag get the legacy rule based on the presence of the
+associated field. New receipts distinguish the two intents. Existing receipts
+created without flags retain the earlier hash for replay. That hash cannot
+distinguish omitted fields from explicit default values retrospectively.
+
 ## Learner memory recovery and chat ownership
+
+Online local saves wait up to `MEMORY_SNAPSHOT_WAIT_TIMEOUT_SECONDS`
+(default 5 seconds) for other commits to finish updating the Store. Zero
+disables that wait. This setting does not limit the operating system's
+file-write time.
 
 The local learner store waits up to `MEMORY_COMMIT_SHUTDOWN_DRAIN_TIMEOUT_SECONDS`
 (default 15 seconds) for active commits on shutdown. A timeout reports failure
@@ -362,7 +417,10 @@ file private alongside the snapshot. Startup replays pending operations and
 removes the recovery file after persistence succeeds. This mechanism covers
 orderly shutdown. Abrupt process termination can still lose unsaved work.
 
-For plain chat, `CHAT_HISTORY_LEASE_SECONDS` defaults to 120 seconds. Completion
+For plain chat, `CHAT_HISTORY_LEASE_SECONDS` defaults to 120 seconds. The
+request renews its lease during slow calls and before generation. Empty,
+filtered and truncated model responses do not create successful chat turns.
+Completion
 checks ownership and the expiration time after taking the conversation lock.
 An expired owner cannot commit, even if nobody has taken over. A completed
 request remains replayable with its original idempotency key.

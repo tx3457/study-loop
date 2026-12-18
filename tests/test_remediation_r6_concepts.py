@@ -327,6 +327,70 @@ class TestRemediationR6Concepts(unittest.IsolatedAsyncioTestCase):
                 404,
             )
 
+    async def test_overview_merges_two_dp_errors_with_srs_date_parity_and_global_alias_restore(
+        self,
+    ) -> None:
+        uid, doc_a, doc_b = "r6-r2-overview", "algo.pdf", "other.pdf"
+        await ci.register_confirmed_alias(
+            uid, document_id=doc_a, canonical_name="动态规划", alias_text="DP"
+        )
+
+        with patch.object(memory, "_now_iso", return_value="2026-12-01T09:00:00"):
+            await memory.commit_learning_memory(
+                uid, _report("dp1", wrong=True, point="DP"), doc_a, questions=[_question(text="q1")]
+            )
+            await memory.commit_learning_memory(
+                uid, _report("b1", wrong=True, point="DP"), doc_b, questions=[_question(text="qb")]
+            )
+        with patch.object(memory, "_now_iso", return_value="2026-12-02T10:00:00"):
+            await memory.commit_learning_memory(
+                uid, _report("dp2", wrong=True, point="DP"), doc_a, questions=[_question(text="q2")]
+            )
+
+        scoped = await memory.get_scoped_weak_point_entries(uid, doc_a)
+        self.assertEqual(len(scoped or []), 1)
+        self.assertEqual(scoped[0]["document_id"], doc_a)
+        self.assertEqual(scoped[0]["point"], "动态规划")
+        self.assertEqual(scoped[0]["occurrences"], 2)
+        self.assertEqual(scoped[0]["last_seen"], "2026-12-02T10:00:00")
+
+        ov_a = await lp.build_memory_overview(uid, document_id=doc_a)
+        due_a = await srs.get_due_review_items(uid, doc_a, today=date(2026, 12, 10))
+        self.assertEqual(len(ov_a["weak_points"]), 1)
+        row_a = ov_a["weak_points"][0]
+        self.assertEqual(row_a["point"], "动态规划")
+        self.assertEqual(row_a["error_count"], 2)
+        self.assertEqual(row_a["next_due"], due_a[0]["due"])
+
+        # Raw events remain untouched
+        self.assertEqual([e["knowledge_gap"] for e in await memory.list_errors(uid, doc_a)], ["DP", "DP"])
+
+        # Global ignore of "DP" suppresses aliased "动态规划" in doc_a; overview exposes global null action_ref
+        c1 = await lp.update_memory_controls(
+            uid,
+            expected_revision=0,
+            ignore_weak_points=[{"document_id": None, "point": "DP"}],
+            idempotency_key="r6-global-dp",
+        )
+        ov_ig = await lp.build_memory_overview(uid, document_id=doc_a)
+        self.assertEqual(len(ov_ig["weak_points"]), 1)
+        ig_row = ov_ig["weak_points"][0]
+        self.assertEqual(ig_row["point"], "动态规划")
+        self.assertEqual(ig_row["status"], "ignored")
+        self.assertEqual(ig_row["ignore_scope"], "global")
+        self.assertIsNone(ig_row["action_ref"]["document_id"])
+        self.assertEqual(ig_row["action_ref"]["point"], "DP")
+
+        # Restoring via action_ref restores both doc_a and doc_b
+        await lp.update_memory_controls(
+            uid,
+            expected_revision=c1["revision"],
+            restore_weak_points=[ig_row["action_ref"]],
+            idempotency_key="r6-global-dp-restore",
+        )
+        self.assertEqual(await srs.get_due_reviews(uid, doc_a, today=date(2026, 12, 10)), ["动态规划"])
+        self.assertEqual(await srs.get_due_reviews(uid, doc_b, today=date(2026, 12, 10)), ["DP"])
+
 
 if __name__ == "__main__":
     unittest.main()

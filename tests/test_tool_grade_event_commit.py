@@ -105,7 +105,7 @@ class TestToolGradeEventCommit(unittest.IsolatedAsyncioTestCase):
         self.mem_snap_patch = patch.object(
             memory,
             "persist_memory_snapshot",
-            AsyncMock(side_effect=lambda: save_snapshot(self.snap_path)),
+            AsyncMock(side_effect=lambda *, strict=False: save_snapshot(self.snap_path)),
         )
         self.mem_snap_patch.start()
         self.addCleanup(self.mem_snap_patch.stop)

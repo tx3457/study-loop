@@ -555,6 +555,30 @@ async def llm_parse(
     return await run_with_provider_deadline(parse_attempt, total_timeout=total_timeout)
 
 
+def _encode_sse_data(text: str) -> str:
+    """Encode arbitrary (possibly multi-line) text as one valid SSE data event."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    return "".join(f"data: {line}\n" for line in normalized.split("\n")) + "\n"
+
+
+def _extract_nonempty_chat_content(response) -> str:
+    """Validate and return the exact non-blank text from a chat completion."""
+    choices = _field(response, "choices", []) or []
+    if not choices:
+        raise EmptyModelOutputError("empty")
+    choice = choices[0]
+    if _field(choice, "finish_reason") == "length":
+        raise ModelOutputTruncatedError("model output reached its token limit")
+    reason = _empty_output_reason(response)
+    if reason is not None:
+        raise EmptyModelOutputError(reason)
+    message = _field(choice, "message")
+    content = _field(message, "content") if message is not None else None
+    if not isinstance(content, str) or not content.strip():
+        raise EmptyModelOutputError("empty")
+    return content
+
+
 async def chat_stream(message: str, *, context_policy: ContextPolicy | None = None):
     response = await llm_chat(
         [{"role": "user", "content": message}],
@@ -563,21 +587,36 @@ async def chat_stream(message: str, *, context_policy: ContextPolicy | None = No
     )
 
     async def iter_events():
+        has_nonblank = False
         async for chunk in response:
             choices = _field(chunk, "choices", []) or []
             if not choices:
                 continue
             choice = choices[0]
             delta_obj = _field(choice, "delta")
+            if delta_obj is not None and _field(delta_obj, "refusal"):
+                raise EmptyModelOutputError("refusal")
             delta = _field(delta_obj, "content") if delta_obj is not None else None
-            if delta:
-                yield f"data: {delta}\n\n"
-            if _field(choice, "finish_reason") == "length":
+            if isinstance(delta, str) and delta:
+                if delta.strip():
+                    has_nonblank = True
+                yield _encode_sse_data(delta)
+            finish_reason = _field(choice, "finish_reason")
+            if finish_reason == "length":
                 raise ModelOutputTruncatedError("streaming output reached its token limit")
+            if finish_reason == "content_filter":
+                raise EmptyModelOutputError("content_filter")
+        if not has_nonblank:
+            raise EmptyModelOutputError("empty")
 
     return iter_events()
 
 
 async def chat_history(messages: list, *, context_policy: ContextPolicy | None = None):
-    response = await llm_chat(messages, context_policy=context_policy)
-    return response.choices[0].message.content
+    response = await llm_chat(
+        messages,
+        context_policy=context_policy,
+        require_nonempty_response=True,
+        reject_truncated_output=True,
+    )
+    return _extract_nonempty_chat_content(response)

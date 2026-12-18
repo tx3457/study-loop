@@ -1040,6 +1040,8 @@ test('learning path stage opens a refresh-safe quiz preset without auto-starting
     difficulty: 'medium',
     type: 'choice',
     user_id: 'default_user',
+    difficulty_explicit: false,
+    type_explicit: false,
     learning_path_source: {
       learning_path_id: resource.learning_path_id,
       stage_id: 1,
@@ -2117,6 +2119,8 @@ test('quiz requires an explicit choice when a new launch conflicts with recovery
     difficulty: 'medium',
     type: 'choice',
     user_id: 'default_user',
+    difficulty_explicit: false,
+    type_explicit: false,
   }])
   expect(
     await page.evaluate(key => JSON.parse(sessionStorage.getItem(key)), QUIZ_RECOVERY_KEY)

@@ -278,6 +278,101 @@ class TestMemoryControlsF2(unittest.IsolatedAsyncioTestCase):
                 r_get2 = client.get("/user/default_user/memory", params={"document_id": "doc1"})
                 self.assertTrue(r_get2.json()["personalization_paused"])
 
+    async def test_cross_doc_same_name_long_prefix_and_global_ignore_restore_isolation(self):
+        import services.learning_strategy as strategy
+
+        uid = "u_r2_iso"
+        doc_a, doc_b = "doc_a.pdf", "doc_b.pdf"
+        prefix = "线性代数特征值分解与正交对角化在对称矩阵谱定理中的严格证明及边界条件讨论" * 6
+        long_1 = f"{prefix}_PART_1"
+        long_2 = f"{prefix}_PART_2"
+
+        for sid, doc, pts in (
+            ("s_a1", doc_a, ["链式法则", long_1, long_2]),
+            ("s_b1", doc_b, ["链式法则"]),
+        ):
+            report = GradingReport(
+                session_id=sid,
+                total=len(pts),
+                correct=0,
+                score=0.0,
+                summary="需要复习",
+                grades=[
+                    QuestionGrade(
+                        index=idx,
+                        question=f"Q-{sid}-{idx}",
+                        user_answer="错",
+                        correct_answer="对",
+                        is_correct=False,
+                        score=0.0,
+                        explanation="解析",
+                        knowledge_gap=pt,
+                    )
+                    for idx, pt in enumerate(pts)
+                ],
+            )
+            await memory.commit_learning_memory(uid, report, doc)
+
+        from datetime import date, timedelta
+
+        past = date.today() - timedelta(days=2)
+        await srs.update_after_session(uid, doc_a, [], ["链式法则", long_1, long_2], today=past)
+        await srs.update_after_session(uid, doc_b, [], ["链式法则"], today=past)
+
+        # Global overview keeps doc_a and doc_b separate and separates display from exact action_ref
+        global_ov = await lp.build_memory_overview(uid, document_id=None)
+        same_rows = [r for r in global_ov["weak_points"] if r["point"] == "链式法则"]
+        self.assertEqual({r["document_id"] for r in same_rows}, {doc_a, doc_b})
+        row_a = next(r for r in same_rows if r["document_id"] == doc_a)
+
+        ov_a = await lp.build_memory_overview(uid, document_id=doc_a)
+        long_rows = [r for r in ov_a["weak_points"] if r["point"] == prefix[:200]]
+        self.assertEqual(len(long_rows), 2)
+        self.assertNotEqual(long_rows[0]["point_id"], long_rows[1]["point_id"])
+        row_long_1 = next(r for r in long_rows if r["action_ref"].get("point") == long_1)
+
+        # Ignoring doc_a's "链式法则" and long_1 must NOT change doc_b's quiz, due reviews, or plan
+        ctrl1 = await lp.update_memory_controls(
+            uid,
+            expected_revision=0,
+            ignore_weak_points=[row_a["action_ref"], row_long_1["action_ref"]],
+            idempotency_key="r2-iso-ignore-a",
+        )
+        _, quiz_a = await session_svc.adaptive_generation_params(uid, doc_a, "medium")
+        _, quiz_b = await session_svc.adaptive_generation_params(uid, doc_b, "medium")
+        self.assertNotIn("链式法则", quiz_a)
+        self.assertNotIn(long_1, quiz_a)
+        self.assertIn(long_2, quiz_a)
+        self.assertIn("链式法则", quiz_b)
+        self.assertNotIn("链式法则", await srs.get_due_reviews(uid, doc_a))
+        self.assertIn("链式法则", await srs.get_due_reviews(uid, doc_b))
+        plan_b = await strategy.build_next_step_plan(uid, document_id=doc_b)
+        self.assertIn("链式法则", [i["target"] for i in plan_b["items"]])
+
+        # Global ignore -> doc_a overview preserves source doc_a while action_ref uses document_id=None
+        ctrl2 = await lp.update_memory_controls(
+            uid,
+            expected_revision=ctrl1["revision"],
+            restore_weak_points=[row_a["action_ref"]],
+            ignore_weak_points=[{"document_id": None, "point": "链式法则"}],
+            idempotency_key="r2-iso-global-ignore",
+        )
+        ov_a_glob = await lp.build_memory_overview(uid, document_id=doc_a)
+        chain_a = next(r for r in ov_a_glob["weak_points"] if r["point"] == "链式法则")
+        self.assertEqual(chain_a["source_document_id"], doc_a)
+        self.assertEqual(chain_a["ignore_scope"], "global")
+        self.assertIsNone(chain_a["ignore_document_id"])
+        self.assertIsNone(chain_a["action_ref"]["document_id"])
+
+        await lp.update_memory_controls(
+            uid,
+            expected_revision=ctrl2["revision"],
+            restore_weak_points=[chain_a["action_ref"]],
+            idempotency_key="r2-iso-global-restore",
+        )
+        self.assertIn("链式法则", (await session_svc.adaptive_generation_params(uid, doc_a, "medium"))[1])
+        self.assertIn("链式法则", (await session_svc.adaptive_generation_params(uid, doc_b, "medium"))[1])
+
 
 if __name__ == "__main__":
     unittest.main()

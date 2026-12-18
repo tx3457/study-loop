@@ -3,18 +3,39 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from services.chat_history import (
     ChatHistoryConflictError,
     ChatHistoryStore,
     ChatSummaryCheckpoint,
+    ChatTurnLeaseKeeper,
     chat_request_digest,
     compute_raw_prefix_digest,
 )
+
+
+class TestChatConnection(unittest.TestCase):
+    def test_chat_keeps_schema_options_and_timeout_limits(self):
+        cases = (
+            ("postgresql:///demo?options=-csearch_path%3Dtest_schema", "test_schema"),
+            ("postgresql:///demo", "env_schema"),
+        )
+        for dsn, schema in cases:
+            with self.subTest(schema=schema), patch.dict(
+                os.environ, {"PGOPTIONS": "-csearch_path=env_schema"}
+            ), patch("psycopg.connect") as connect:
+                ChatHistoryStore(database_url=dsn)._connect()
+                options = connect.call_args.kwargs["options"]
+                self.assertIn(f"-csearch_path={schema}", options)
+                self.assertEqual(options.count("search_path="), 1)
+                self.assertIn("lock_timeout=5000ms", options)
+                self.assertIn("statement_timeout=15000ms", options)
 
 
 class _ManualClock:
@@ -269,6 +290,104 @@ class TestChatHistoryStoreSQLite(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([t.turn_index for t in p2.turns], [3, 4])
         self.assertEqual([t.turn_index for t in p3.turns], [5])
         self.assertEqual(p1.total_turns, 5)
+
+    async def test_lease_keeper_renews_aborts_on_loss_and_reclaims_tasks(self):
+        self.assertEqual(self.store.lease_seconds, 30.0)
+        before_tasks = set(asyncio.all_tasks())
+
+        # 1. Background renewal keeps a real-time slow turn alive past initial lease.
+        fast_store = ChatHistoryStore(
+            sqlite_path=str(Path(self.temp_dir.name) / "keeper_live.sqlite3"),
+            lease_seconds=0.30,
+        )
+        d1 = chat_request_digest("alice", "conv-keeper", "slow")
+        dec1 = await fast_store.claim_turn("alice", "conv-keeper", "key-keeper-001", d1)
+        assert dec1.claim is not None
+        async with ChatTurnLeaseKeeper(fast_store, dec1.claim) as keeper:
+            await keeper.run(asyncio.sleep(0.35))
+            renew_count = keeper.renew_count
+            latest_claim = keeper.claim
+        self.assertGreaterEqual(renew_count, 2)
+        self.assertEqual(set(asyncio.all_tasks()), before_tasks)
+        rev = await fast_store.complete_turn(latest_claim, "slow", "ok")
+        self.assertEqual(rev, 1)
+
+        # 2. Takeover causes background renewal to abort in-flight work immediately.
+        clock = _ManualClock(100.0)
+        takeover_store = ChatHistoryStore(
+            sqlite_path=str(Path(self.temp_dir.name) / "keeper_takeover.sqlite3"),
+            lease_seconds=0.09,
+            clock=clock,
+        )
+        d_old = chat_request_digest("alice", "conv-take", "old")
+        old_claim = (
+            await takeover_store.claim_turn("alice", "conv-take", "key-old-0001", d_old)
+        ).claim
+        assert old_claim is not None
+
+        in_work = asyncio.Event()
+        never_done = asyncio.Event()
+        allow_renew = asyncio.Event()
+        work_cancelled = False
+        orig_takeover_renew = takeover_store.renew_turn
+
+        async def gated_renew(claim):
+            await allow_renew.wait()
+            return await orig_takeover_renew(claim)
+
+        takeover_store.renew_turn = gated_renew  # type: ignore[method-assign]
+
+        async def long_work():
+            nonlocal work_cancelled
+            in_work.set()
+            try:
+                await never_done.wait()
+            except asyncio.CancelledError:
+                work_cancelled = True
+                raise
+
+        async def run_old():
+            async with ChatTurnLeaseKeeper(takeover_store, old_claim) as keeper:
+                return await keeper.run(long_work())
+
+        old_task = asyncio.create_task(run_old())
+        await asyncio.wait_for(in_work.wait(), timeout=2.0)
+        clock.advance(1.0)
+        d_new = chat_request_digest("alice", "conv-take", "new")
+        new_claim = (
+            await takeover_store.claim_turn("alice", "conv-take", "key-new-0002", d_new)
+        ).claim
+        assert new_claim is not None
+        allow_renew.set()
+
+        with self.assertRaises(ChatHistoryConflictError) as exc_info:
+            await asyncio.wait_for(old_task, timeout=2.0)
+        self.assertEqual(exc_info.exception.code, "conversation_busy")
+        self.assertTrue(work_cancelled)
+        self.assertEqual(set(asyncio.all_tasks()), before_tasks)
+
+        # 3. External cancellation of keeper.run reclaims all internal tasks cleanly.
+        d_cancel = chat_request_digest("alice", "conv-cancel-k", "cancel")
+        cancel_claim = (
+            await fast_store.claim_turn("alice", "conv-cancel-k", "key-cancel-001", d_cancel)
+        ).claim
+        assert cancel_claim is not None
+        entered = asyncio.Event()
+
+        async def wait_forever():
+            entered.set()
+            await asyncio.Event().wait()
+
+        async def run_cancel():
+            async with ChatTurnLeaseKeeper(fast_store, cancel_claim) as keeper:
+                return await keeper.run(wait_forever())
+
+        cancel_task = asyncio.create_task(run_cancel())
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        cancel_task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(cancel_task, timeout=2.0)
+        self.assertEqual(set(asyncio.all_tasks()), before_tasks)
 
 
 if __name__ == "__main__":

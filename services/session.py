@@ -282,22 +282,14 @@ async def prepare_session(req: SessionStartRequest) -> QuizSession:
     """Generate and validate a QuizSession without choosing a storage backend."""
     await _ensure_document_available(req.document_id, owner_id=req.user_id)
 
-    difficulty_is_explicit = (
-        req.difficulty_explicit is True
-        or (req.difficulty_explicit is None and "difficulty" in req.model_fields_set)
-    )
-    type_is_explicit = (
-        req.type_explicit is True
-        or (req.type_explicit is None and "type" in req.model_fields_set)
-    )
-
+    intent = req.normalized_start_intent()
     options = await resolve_quiz_generation_options(
         req.user_id,
         req.document_id,
-        difficulty=req.difficulty,
-        question_type=req.type,
-        difficulty_explicit=difficulty_is_explicit,
-        type_explicit=type_is_explicit,
+        difficulty=str(intent["difficulty"]),
+        question_type=str(intent["type"]),
+        difficulty_explicit=bool(intent["difficulty_explicit"]),
+        type_explicit=bool(intent["type_explicit"]),
     )
     effective_difficulty = str(options["difficulty"])
     effective_type = str(options["question_type"])

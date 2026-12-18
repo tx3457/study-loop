@@ -189,12 +189,38 @@ def _start_response(record: StoredQuizSession) -> StartSessionResponse:
 async def _find_started_quiz(
     key: str | None,
     request_payload: dict,
+    *,
+    legacy_request_payload: dict | None = None,
 ) -> StoredQuizSession | None:
     if key is None:
         return None
     try:
         return await quiz_sessions.find_start(key, request_payload)
     except QuizSessionStartConflictError as exc:
+        if (
+            legacy_request_payload is not None
+            and legacy_request_payload != request_payload
+        ):
+            try:
+                return await quiz_sessions.find_start(key, legacy_request_payload)
+            except QuizSessionStartConflictError:
+                pass
+            except QuizSessionCorruptError as legacy_exc:
+                raise QuizSessionApiError(
+                    503,
+                    "quiz_session_corrupt",
+                    "答题会话数据无效，请重新开始",
+                ) from legacy_exc
+            except Exception as legacy_exc:
+                logger.error(
+                    "durable quiz start legacy lookup failed: %s",
+                    type(legacy_exc).__name__,
+                )
+                raise QuizSessionApiError(
+                    503,
+                    "quiz_session_store_unavailable",
+                    "答题会话存储暂时不可用",
+                ) from legacy_exc
         raise IdempotencyConflictError(exc.reason) from exc
     except QuizSessionCorruptError as exc:
         raise QuizSessionApiError(
@@ -703,10 +729,20 @@ async def start(
             status_code=400,
             detail="学习路径阶段练习必须提供 Idempotency-Key",
         )
-    # exclude_none preserves hashes created before the optional path binding
-    # existed, so legacy start receipts remain replayable after deployment.
-    request_payload = req.model_dump(mode="json", exclude_none=True)
-    existing = await _find_started_quiz(key, request_payload)
+    # Hash the normalized explicit-selection intent so omitting difficulty/type
+    # never collides with explicit medium/choice. Keep legacy flagless lookup
+    # only for pre-existing receipts whose one-way digest cannot be inverted.
+    request_payload = req.normalized_start_intent()
+    legacy_request_payload = req.legacy_start_request_payload()
+
+    async def _lookup_existing_start() -> StoredQuizSession | None:
+        return await _find_started_quiz(
+            key,
+            request_payload,
+            legacy_request_payload=legacy_request_payload,
+        )
+
+    existing = await _lookup_existing_start()
     if existing is not None:
         return _start_response(_require_live(existing))
 
@@ -718,18 +754,18 @@ async def start(
             # that became unavailable while questions were being generated.
             await _bind_learning_path_start(req)
     except NotFoundError as exc:
-        existing = await _find_started_quiz(key, request_payload)
+        existing = await _lookup_existing_start()
         if existing is not None:
             return _start_response(_require_live(existing))
         raise HTTPException(status_code=404, detail="文档不存在") from exc
     except ChromaError as exc:
-        existing = await _find_started_quiz(key, request_payload)
+        existing = await _lookup_existing_start()
         if existing is not None:
             return _start_response(_require_live(existing))
         logger.error("session start document lookup failed")
         raise HTTPException(status_code=503, detail="文档存储暂时不可用") from exc
     except (InvalidQuizResponseError, ValidationError) as exc:
-        existing = await _find_started_quiz(key, request_payload)
+        existing = await _lookup_existing_start()
         if existing is not None:
             return _start_response(_require_live(existing))
         logger.warning(
@@ -737,7 +773,7 @@ async def start(
         )
         raise HTTPException(status_code=503, detail="模型返回的题目格式无效") from exc
     except Exception:
-        existing = await _find_started_quiz(key, request_payload)
+        existing = await _lookup_existing_start()
         if existing is not None:
             return _start_response(_require_live(existing))
         raise
@@ -754,7 +790,7 @@ async def start(
         )
         return _start_response(_require_live(decision.record))
     except Exception as exc:
-        existing = await _find_started_quiz(key, request_payload)
+        existing = await _lookup_existing_start()
         if existing is not None:
             return _start_response(_require_live(existing))
         if isinstance(exc, QuizSessionStartConflictError):

@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from fastapi.testclient import TestClient
 
 import main
+import services.postgres_readiness as postgres_readiness
+import services.storage_readiness as storage_readiness
+from services.postgres_readiness import (
+    PostgresSchemaInitializationError,
+    PostgresStoreTarget,
+)
 from services.provider_config import (
     ProviderConfig,
     ProviderConfigurationError,
@@ -380,3 +386,213 @@ class TestApplicationLifespan(unittest.TestCase):
                 "providers_close",
             ],
         )
+
+    def test_lifespan_initializes_postgres_schemas_once_before_serving(self):
+        events: list[str] = []
+
+        class FakeStore:
+            def __init__(self, name: str) -> None:
+                self.name = name
+                self._database_url = "postgresql://private@db/studyloop"
+                self._schema_ready = False
+
+            def _ensure_schema(self) -> None:
+                if self._schema_ready:
+                    return
+                events.append(f"pg:{self.name}")
+                self._schema_ready = True
+
+        class FakeChatConn:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+                events.append("pg:chat_close")
+
+        class FakeChatStore:
+            def __init__(self) -> None:
+                self._database_url = "postgresql://private@db/studyloop"
+                self._schema_ready = False
+                self.conns: list[FakeChatConn] = []
+
+            def _connect(self) -> FakeChatConn:
+                conn = FakeChatConn()
+                self.conns.append(conn)
+                return conn
+
+            def _ensure_schema(self, conn: FakeChatConn) -> None:
+                if self._schema_ready:
+                    return
+                self.seen_conn = conn
+                events.append("pg:chat_history")
+                self._schema_ready = True
+
+        chat_store = FakeChatStore()
+        targets = (
+            PostgresStoreTarget("idempotency", FakeStore("idempotency")),
+            PostgresStoreTarget("learning_path", FakeStore("learning_path")),
+            PostgresStoreTarget("quiz_sessions", FakeStore("quiz_sessions")),
+            PostgresStoreTarget("adaptive_sessions", FakeStore("adaptive_sessions")),
+            PostgresStoreTarget("autonomous_sessions", FakeStore("autonomous_sessions")),
+            PostgresStoreTarget("chat_history", chat_store, needs_connection=True),
+        )
+
+        async def load_memory():
+            events.append("memory")
+
+        async def connect_mcp():
+            events.append("mcp_connect")
+
+        async def cleanup_mcp():
+            events.append("mcp_cleanup")
+
+        async def save_memory():
+            events.append("memory_save")
+
+        async def shutdown_vectorstore():
+            events.append("vectorstore_shutdown")
+
+        async def close_providers():
+            events.append("providers_close")
+
+        clear_cache = Mock()
+        with (
+            patch.object(
+                storage_readiness,
+                "_configured_database_url",
+                return_value="postgresql://private@db/studyloop",
+            ),
+            patch.object(
+                postgres_readiness,
+                "_selected_postgres_stores",
+                return_value=targets,
+            ),
+            patch.object(
+                storage_readiness.storage_readiness_checker,
+                "clear_cache",
+                new=clear_cache,
+            ),
+            patch.object(main, "_load_memory_snapshot", new=load_memory),
+            patch.object(main, "_connect_mcp_live_servers", new=connect_mcp),
+            patch.object(main, "_cleanup_mcp_live_servers", new=cleanup_mcp),
+            patch.object(main, "_save_memory_snapshot", new=save_memory),
+            patch.object(main, "_shutdown_vectorstore_io", new=shutdown_vectorstore),
+            patch.object(main, "close_managed_provider_clients", new=close_providers),
+        ):
+            for _ in range(2):
+                with TestClient(main.app) as client:
+                    response = client.get("/health/live")
+                    self.assertEqual(response.status_code, 200)
+
+        self.assertEqual(
+            events,
+            [
+                "pg:idempotency",
+                "pg:learning_path",
+                "pg:quiz_sessions",
+                "pg:adaptive_sessions",
+                "pg:autonomous_sessions",
+                "pg:chat_history",
+                "pg:chat_close",
+                "memory",
+                "mcp_connect",
+                "mcp_cleanup",
+                "memory_save",
+                "vectorstore_shutdown",
+                "providers_close",
+                "memory",
+                "mcp_connect",
+                "mcp_cleanup",
+                "memory_save",
+                "vectorstore_shutdown",
+                "providers_close",
+            ],
+        )
+        self.assertEqual(len(chat_store.conns), 1)
+        self.assertIs(chat_store.seen_conn, chat_store.conns[0])
+        self.assertTrue(chat_store.conns[0].closed)
+        self.assertGreaterEqual(clear_cache.call_count, 1)
+
+    def test_lifespan_refuses_startup_when_postgres_schema_init_fails(self):
+        secret_url = "postgresql://app:top-secret-pw@pg.internal/studyloop"
+        secret_error = f"permission denied for schema public ({secret_url})"
+
+        class NoDdlStore:
+            _database_url = secret_url
+            _schema_ready = False
+
+            def _ensure_schema(self) -> None:
+                raise PermissionError(secret_error)
+
+        load_memory = AsyncMock()
+        save_memory = AsyncMock()
+        shutdown_vectorstore = AsyncMock()
+        close_providers = AsyncMock()
+
+        async def run_lifespan():
+            async with main.lifespan(main.app):
+                self.fail("failed PG schema init must refuse startup")
+
+        with (
+            patch.object(
+                storage_readiness,
+                "_configured_database_url",
+                return_value=secret_url,
+            ),
+            patch.object(
+                postgres_readiness,
+                "_selected_postgres_stores",
+                return_value=(PostgresStoreTarget("idempotency", NoDdlStore()),),
+            ),
+            patch.object(main, "_load_memory_snapshot", new=load_memory),
+            patch.object(main, "_save_memory_snapshot", new=save_memory),
+            patch.object(main, "_shutdown_vectorstore_io", new=shutdown_vectorstore),
+            patch.object(main, "close_managed_provider_clients", new=close_providers),
+            self.assertLogs("services.postgres_readiness", level="ERROR") as logs,
+        ):
+            with self.assertRaises(PostgresSchemaInitializationError) as raised:
+                asyncio.run(run_lifespan())
+
+        self.assertEqual(raised.exception.component, "idempotency")
+        self.assertEqual(raised.exception.error_type, "PermissionError")
+        combined = str(raised.exception) + "\n" + "\n".join(logs.output)
+        self.assertNotIn("top-secret-pw", combined)
+        self.assertNotIn("pg.internal", combined)
+        self.assertNotIn("permission denied for schema public", combined)
+        load_memory.assert_not_awaited()
+        save_memory.assert_not_awaited()
+        shutdown_vectorstore.assert_awaited_once_with()
+        close_providers.assert_awaited_once_with()
+
+    def test_lifespan_skips_postgres_schema_init_in_local_mode(self):
+        init_mock = Mock()
+
+        async def noop():
+            return None
+
+        async def run_lifespan():
+            async with main.lifespan(main.app):
+                return None
+
+        with (
+            patch.object(
+                storage_readiness,
+                "_configured_database_url",
+                return_value=None,
+            ),
+            patch.object(
+                postgres_readiness,
+                "initialize_postgres_schemas",
+                new=init_mock,
+            ),
+            patch.object(main, "_load_memory_snapshot", new=noop),
+            patch.object(main, "_connect_mcp_live_servers", new=noop),
+            patch.object(main, "_cleanup_mcp_live_servers", new=noop),
+            patch.object(main, "_save_memory_snapshot", new=noop),
+            patch.object(main, "_shutdown_vectorstore_io", new=noop),
+            patch.object(main, "close_managed_provider_clients", new=noop),
+        ):
+            asyncio.run(run_lifespan())
+
+        init_mock.assert_not_called()

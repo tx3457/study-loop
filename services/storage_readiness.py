@@ -134,7 +134,8 @@ def _configured_database_url() -> str | None:
     # of os.environ.  All durable stores use this same deployment setting.
     from services.memory import DATABASE_URL
 
-    return DATABASE_URL or None
+    value = DATABASE_URL.strip() if isinstance(DATABASE_URL, str) else ""
+    return value or None
 
 
 async def _probe_postgres_connection(
@@ -142,20 +143,26 @@ async def _probe_postgres_connection(
     connect_timeout_seconds: int,
     statement_timeout_ms: int,
 ) -> None:
-    """Verify a new PostgreSQL connection and one bounded query."""
+    """Verify a new PostgreSQL connection, basic query, and required schema."""
     import psycopg
+
+    from services.postgres_readiness import (
+        postgres_connection_options,
+        verify_postgres_schema,
+    )
 
     connection = await psycopg.AsyncConnection.connect(
         database_url,
         autocommit=True,
         connect_timeout=connect_timeout_seconds,
-        options=f"-c statement_timeout={statement_timeout_ms}ms",
+        options=postgres_connection_options(database_url, statement_timeout_ms),
     )
     try:
         cursor = await connection.execute("SELECT 1")
         row = await cursor.fetchone()
         if row != (1,):
             raise RuntimeError("unexpected PostgreSQL readiness result")
+        await verify_postgres_schema(connection)
     finally:
         await connection.close()
 

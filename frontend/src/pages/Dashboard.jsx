@@ -20,6 +20,7 @@ import {
   sameQuizIntent,
   writeQuizRecovery,
 } from '../state/quizRecovery'
+import { submitMemoryMutation } from '../state/memoryMutations'
 import NextStepPlanPanel from '../components/NextStepPlanPanel'
 import './Dashboard.css'
 
@@ -41,6 +42,79 @@ const EMPTY_PREF_FORM = {
   learning_goal: '',
 }
 
+const PREFERENCE_FORM_KEYS = [
+  'language',
+  'example_language',
+  'explanation_style',
+  'difficulty',
+  'question_type',
+  'learning_goal',
+]
+
+const MEMORY_SOURCE_LABELS = {
+  controls: '记忆控制',
+  memory_controls: '记忆控制',
+  preferences: '学习偏好',
+  declared_preferences: '学习偏好',
+  legacy_preferences: '历史偏好',
+  weak_points: '薄弱知识点',
+  errors: '错题统计',
+  sessions: '会话计数',
+  review_schedule: '复习计划',
+}
+
+function buildWeakPointActionRef(item, targetDoc) {
+  if (item?.action_ref && typeof item.action_ref === 'object') {
+    const ref = {
+      document_id: item.action_ref.document_id ?? null,
+    }
+    if (typeof item.action_ref.point === 'string' && item.action_ref.point) {
+      ref.point = item.action_ref.point
+    }
+    if (typeof item.action_ref.point_id === 'string' && item.action_ref.point_id) {
+      ref.point_id = item.action_ref.point_id
+    }
+    return ref
+  }
+  const isIgnored = item?.status === 'ignored'
+  if (isIgnored) {
+    if (item?.ignore_scope === 'global') {
+      return { document_id: null, point: item.point }
+    }
+    if (Object.prototype.hasOwnProperty.call(item || {}, 'ignore_document_id')) {
+      return { document_id: item.ignore_document_id ?? null, point: item.point }
+    }
+  }
+  const docId = Object.prototype.hasOwnProperty.call(item || {}, 'document_id')
+    ? (item.document_id ?? null)
+    : (targetDoc || null)
+  return { document_id: docId, point: item.point }
+}
+
+function weakPointRowKey(item) {
+  return item?.point_id
+    || item?.action_ref?.point_id
+    || `${item?.document_id ?? 'global'}:${item?.action_ref?.point || item?.point || ''}`
+}
+
+function weakPointSourceLabel(item) {
+  const doc = Object.prototype.hasOwnProperty.call(item || {}, 'source_document_id')
+    ? item.source_document_id
+    : item?.document_id
+  return doc ? `文档：${doc}` : '全局/历史'
+}
+
+function weakPointIgnoreBadge(item) {
+  if (item?.status !== 'ignored') return null
+  if (item.ignore_scope === 'global' || (item.ignore_scope == null && item.ignore_document_id === null)) {
+    return '全局忽略'
+  }
+  if (item.ignore_scope === 'document') {
+    return '文档内忽略'
+  }
+  return null
+}
+
 export default function Dashboard() {
   const navigate = useNavigate()
   const [profile, setProfile] = useState(null)
@@ -56,6 +130,8 @@ export default function Dashboard() {
   const [wrongError, setWrongError] = useState(null)
   const [practiceError, setPracticeError] = useState(null)
   const [practiceConflict, setPracticeConflict] = useState(null)
+  const [lastPracticeTarget, setLastPracticeTarget] = useState(null)
+  const [planRefreshTick, setPlanRefreshTick] = useState(0)
   const [error, setError] = useState(null)
   const [partialError, setPartialError] = useState(null)
   const [prefDoc, setPrefDoc] = useState('')
@@ -78,6 +154,7 @@ export default function Dashboard() {
     reviews: 'loading',
   })
   const dashboardRequestId = useRef(0)
+  const dueReviewsRequestId = useRef(0)
   const wrongRequestId = useRef(0)
   const memoryRequestSeq = useRef(0)
   const memoryAbortRef = useRef(null)
@@ -89,10 +166,16 @@ export default function Dashboard() {
   /* ── 加载数据 ──────────────────────────────────────────────────── */
   const loadDashboard = useCallback(async () => {
     const requestId = ++dashboardRequestId.current
+    dueReviewsRequestId.current += 1
     setLoading(true)
     setError(null)
     setPartialError(null)
-    setSourceStatus({ documents: 'loading', sessions: 'loading', profile: 'loading' })
+    setSourceStatus({
+      documents: 'loading',
+      sessions: 'loading',
+      profile: 'loading',
+      reviews: 'loading',
+    })
     setDocuments([])
     setSessions([])
     setProfile(null)
@@ -104,6 +187,7 @@ export default function Dashboard() {
     setWrongError(null)
     setPracticeError(null)
     setPracticeConflict(null)
+    setLastPracticeTarget(null)
     const sources = [
       {
         key: 'documents',
@@ -215,6 +299,22 @@ export default function Dashboard() {
     }
   }, [loadDashboard])
 
+  const refreshDueReviews = useCallback(async () => {
+    const requestId = ++dueReviewsRequestId.current
+    try {
+      const data = await getDueReviews()
+      if (requestId !== dueReviewsRequestId.current) return
+      if (!data || !Array.isArray(data.items)) {
+        throw new Error('响应格式无效')
+      }
+      setDueReviews(data.items)
+      setSourceStatus(prev => ({ ...prev, reviews: 'available' }))
+    } catch {
+      if (requestId !== dueReviewsRequestId.current) return
+      setSourceStatus(prev => ({ ...prev, reviews: 'failed' }))
+    }
+  }, [])
+
   /* ── 学习偏好与记忆控制（辅助面板，独立加载不阻断主报告） ────────── */
   const loadMemoryPanel = useCallback(async (docId = '') => {
     memoryAbortRef.current?.abort()
@@ -258,17 +358,26 @@ export default function Dashboard() {
       setMemoryPrefs(prefsData)
       setMemoryOverview(overviewData)
       setLoadedPrefDoc(expectedDoc)
-      const activeScope = expectedDoc
-        ? prefsData?.explicit_document || {}
-        : prefsData?.explicit_global || {}
-      setPrefForm({
-        language: activeScope.language?.value || '',
-        example_language: activeScope.example_language?.value || '',
-        explanation_style: activeScope.explanation_style?.value || '',
-        difficulty: activeScope.difficulty?.value || '',
-        question_type: activeScope.question_type?.value || '',
-        learning_goal: activeScope.learning_goal?.value || '',
-      })
+      const prefUnavailable = Boolean(
+        prefsData?.preferences_unavailable
+        || overviewData?.preferences_unavailable
+        || overviewData?.source_status?.preferences === 'unavailable',
+      )
+      if (prefUnavailable) {
+        setPrefForm({ ...EMPTY_PREF_FORM })
+      } else {
+        const activeScope = expectedDoc
+          ? prefsData?.explicit_document || {}
+          : prefsData?.explicit_global || {}
+        setPrefForm({
+          language: activeScope.language?.value || '',
+          example_language: activeScope.example_language?.value || '',
+          explanation_style: activeScope.explanation_style?.value || '',
+          difficulty: activeScope.difficulty?.value || '',
+          question_type: activeScope.question_type?.value || '',
+          learning_goal: activeScope.learning_goal?.value || '',
+        })
+      }
     } catch (err) {
       if (
         controller.signal.aborted
@@ -308,10 +417,56 @@ export default function Dashboard() {
     !memoryScopeLoading
     && !memoryLoadError
     && memoryPrefs
+    && memoryOverview
     && loadedPrefDoc === prefDoc
-    && (memoryPrefs.document_id || '') === prefDoc,
+    && (memoryPrefs.document_id || '') === prefDoc
+    && (memoryOverview.document_id || '') === prefDoc,
   )
-  const memoryControlsDisabled = memoryBusy || !memoryScopeReady
+  const preferencesUnavailable = Boolean(
+    memoryPrefs?.preferences_unavailable
+    || memoryOverview?.preferences_unavailable
+    || memoryOverview?.source_status?.preferences === 'unavailable',
+  )
+  const controlsUnavailable = Boolean(
+    memoryPrefs?.controls_unavailable
+    || memoryOverview?.controls_unavailable
+    || memoryOverview?.source_status?.controls === 'unavailable',
+  )
+  const weakPointsUnavailable = Boolean(
+    controlsUnavailable
+    || memoryOverview?.source_status?.weak_points === 'unavailable',
+  )
+  const memoryUnavailableSources = Array.from(
+    new Set([
+      ...(Array.isArray(memoryOverview?.unavailable_sources)
+        ? memoryOverview.unavailable_sources
+        : []),
+      ...(Array.isArray(memoryPrefs?.unavailable_sources)
+        ? memoryPrefs.unavailable_sources
+        : []),
+      ...(preferencesUnavailable ? ['preferences'] : []),
+      ...(controlsUnavailable ? ['controls'] : []),
+    ]),
+  )
+  const memoryUnavailableLabels = Array.from(
+    new Set(memoryUnavailableSources.map(source => MEMORY_SOURCE_LABELS[source] || source)),
+  )
+  const memoryDegraded = Boolean(
+    memoryScopeReady
+    && (
+      memoryPrefs?.degraded
+      || memoryOverview?.degraded
+      || memoryUnavailableLabels.length > 0
+    ),
+  )
+  const prefControlsDisabled = memoryBusy || !memoryScopeReady || preferencesUnavailable
+  const clearPrefsDisabled = (
+    memoryBusy || !memoryScopeReady || preferencesUnavailable || controlsUnavailable
+  )
+  const pauseControlDisabled = memoryBusy || !memoryScopeReady || controlsUnavailable
+  const weakPointControlDisabled = (
+    memoryBusy || !memoryScopeReady || controlsUnavailable || weakPointsUnavailable
+  )
 
   const handlePrefDocChange = (nextDoc) => {
     memoryAbortRef.current?.abort()
@@ -334,7 +489,7 @@ export default function Dashboard() {
 
   const handleGenerateDraft = async () => {
     const targetDoc = prefDoc
-    if (!draftSentence.trim() || !memoryScopeReady) return
+    if (!draftSentence.trim() || prefControlsDisabled) return
     draftAbortRef.current?.abort()
     const controller = new AbortController()
     draftAbortRef.current = controller
@@ -383,7 +538,7 @@ export default function Dashboard() {
   const handleConfirmSavePreferences = async () => {
     const targetDoc = prefDoc
     if (
-      !memoryScopeReady
+      prefControlsDisabled
       || !memoryPrefs
       || loadedPrefDoc !== targetDoc
       || (memoryPrefs.document_id || '') !== targetDoc
@@ -397,38 +552,49 @@ export default function Dashboard() {
     const activeScope = targetDoc
       ? memoryPrefs.explicit_document || {}
       : memoryPrefs.explicit_global || {}
-    for (const key of ['language', 'example_language', 'explanation_style', 'difficulty', 'question_type', 'learning_goal']) {
-      const val = (prefForm[key] || '').trim()
-      if (val) {
-        setPreferences[key] = val
+    for (const key of PREFERENCE_FORM_KEYS) {
+      const nextVal = (prefForm[key] || '').trim()
+      const prevVal = typeof activeScope[key]?.value === 'string'
+        ? activeScope[key].value.trim()
+        : ''
+      if (nextVal === prevVal) continue
+      if (nextVal) {
+        setPreferences[key] = nextVal
       } else if (activeScope[key]) {
         unsetKeys.push(key)
       }
     }
     if (Object.keys(setPreferences).length === 0 && unsetKeys.length === 0) {
-      setMemoryActionError('请先选择或填写至少一项偏好，再确认保存。')
+      setMemoryActionError(
+        Object.keys(activeScope).length > 0
+          ? '当前偏好未发生变化，请先修改或清除至少一项偏好后再保存。'
+          : '请先选择或填写至少一项偏好，再确认保存。',
+      )
       return
     }
+    const scope = targetDoc ? 'document' : 'global'
+    const docId = targetDoc || null
     setMemoryBusy(true)
     try {
-      await updateMemoryPreferences({
-        scope: targetDoc ? 'document' : 'global',
-        document_id: targetDoc || null,
+      await submitMemoryMutation(['save_preferences', targetDoc], updateMemoryPreferences, {
+        scope,
+        document_id: docId,
         expected_revision: memoryPrefs.revision ?? 0,
         set_preferences: setPreferences,
         unset_keys: unsetKeys,
-        idempotency_key: createIdempotencyKey(),
+        expires_at: null,
       })
       if (prefDocRef.current !== targetDoc) return
       setDraftResult(null)
       setDraftSentence('')
       setMemoryActionNotice('学习偏好已保存并生效。')
-      await loadMemoryPanel(targetDoc)
+      setPlanRefreshTick(tick => tick + 1)
+      await Promise.all([loadMemoryPanel(targetDoc), refreshDueReviews()])
     } catch (err) {
       if (prefDocRef.current !== targetDoc) return
-      setMemoryActionError(err.message)
+      setMemoryActionError(err.message || '保存学习偏好失败，请稍后重试。')
       if (err.status === 409) {
-        await loadMemoryPanel(targetDoc)
+        await Promise.all([loadMemoryPanel(targetDoc), refreshDueReviews()])
       }
     } finally {
       if (prefDocRef.current === targetDoc) {
@@ -440,7 +606,8 @@ export default function Dashboard() {
   const handleClearExplicitPreferences = async () => {
     const targetDoc = prefDoc
     if (
-      !memoryScopeReady
+      clearPrefsDisabled
+      || !memoryPrefs
       || !memoryOverview
       || loadedPrefDoc !== targetDoc
       || (memoryOverview.document_id || '') !== targetDoc
@@ -449,22 +616,29 @@ export default function Dashboard() {
     }
     setMemoryActionError(null)
     setMemoryActionNotice(null)
+    const clearScope = targetDoc ? 'document' : 'global'
+    const clearDoc = targetDoc || null
     setMemoryBusy(true)
     try {
-      await updateMemoryControls({
+      await submitMemoryMutation(['clear_preferences', targetDoc], updateMemoryControls, {
         expected_revision: memoryOverview.control_revision ?? 0,
-        clear_explicit_preferences_scope: targetDoc ? 'document' : 'global',
-        clear_document_id: targetDoc || null,
-        idempotency_key: createIdempotencyKey(),
+        expected_preference_revision: (
+          memoryPrefs.revision ?? memoryOverview.preference_revision ?? 0
+        ),
+        clear_explicit_preferences_scope: clearScope,
+        clear_document_id: clearDoc,
       })
       if (prefDocRef.current !== targetDoc) return
       setDraftResult(null)
       setMemoryActionNotice('已清除当前作用域的主动偏好（原始学习历史已保留）。')
-      await loadMemoryPanel(targetDoc)
+      setPlanRefreshTick(tick => tick + 1)
+      await Promise.all([loadMemoryPanel(targetDoc), refreshDueReviews()])
     } catch (err) {
       if (prefDocRef.current !== targetDoc) return
-      setMemoryActionError(err.message)
-      if (err.status === 409) await loadMemoryPanel(targetDoc)
+      setMemoryActionError(err.message || '清除主动偏好失败，请稍后重试。')
+      if (err.status === 409) {
+        await Promise.all([loadMemoryPanel(targetDoc), refreshDueReviews()])
+      }
     } finally {
       if (prefDocRef.current === targetDoc) {
         setMemoryBusy(false)
@@ -476,7 +650,7 @@ export default function Dashboard() {
     const targetDoc = prefDoc
     if (
       !targetDoc
-      || !memoryScopeReady
+      || pauseControlDisabled
       || !memoryOverview
       || loadedPrefDoc !== targetDoc
       || (memoryOverview.document_id || '') !== targetDoc
@@ -485,14 +659,13 @@ export default function Dashboard() {
     }
     setMemoryActionError(null)
     setMemoryActionNotice(null)
+    const paused = Boolean(memoryOverview.personalization_paused)
     setMemoryBusy(true)
     try {
-      const paused = Boolean(memoryOverview.personalization_paused)
-      await updateMemoryControls({
+      await submitMemoryMutation(['toggle_pause', targetDoc], updateMemoryControls, {
         expected_revision: memoryOverview.control_revision ?? 0,
         pause_document_id: paused ? null : targetDoc,
         resume_document_id: paused ? targetDoc : null,
-        idempotency_key: createIdempotencyKey(),
       })
       if (prefDocRef.current !== targetDoc) return
       setMemoryActionNotice(
@@ -500,11 +673,14 @@ export default function Dashboard() {
           ? `已恢复《${targetDoc}》的个性化推荐。`
           : `已暂停《${targetDoc}》的个性化推荐（原始学习历史已保留）。`,
       )
-      await loadMemoryPanel(targetDoc)
+      setPlanRefreshTick(tick => tick + 1)
+      await Promise.all([loadMemoryPanel(targetDoc), refreshDueReviews()])
     } catch (err) {
       if (prefDocRef.current !== targetDoc) return
-      setMemoryActionError(err.message)
-      if (err.status === 409) await loadMemoryPanel(targetDoc)
+      setMemoryActionError(err.message || '更新文档个性化状态失败，请稍后重试。')
+      if (err.status === 409) {
+        await Promise.all([loadMemoryPanel(targetDoc), refreshDueReviews()])
+      }
     } finally {
       if (prefDocRef.current === targetDoc) {
         setMemoryBusy(false)
@@ -515,7 +691,7 @@ export default function Dashboard() {
   const handleToggleWeakPointIgnore = async (item) => {
     const targetDoc = prefDoc
     if (
-      !memoryScopeReady
+      weakPointControlDisabled
       || !memoryOverview
       || loadedPrefDoc !== targetDoc
       || (memoryOverview.document_id || '') !== targetDoc
@@ -524,27 +700,31 @@ export default function Dashboard() {
     }
     setMemoryActionError(null)
     setMemoryActionNotice(null)
+    const isIgnored = item.status === 'ignored'
+    const ref = buildWeakPointActionRef(item, targetDoc)
+    const itemSlotId = ref.point_id || `${ref.document_id ?? '__global__'}:${ref.point || item.point}`
+    const displayPoint = item.display_point || item.point
     setMemoryBusy(true)
     try {
-      const isIgnored = item.status === 'ignored'
-      const ref = { document_id: item.document_id || targetDoc || null, point: item.point }
-      await updateMemoryControls({
+      await submitMemoryMutation(['toggle_weak_point', targetDoc, itemSlotId], updateMemoryControls, {
         expected_revision: memoryOverview.control_revision ?? 0,
         ignore_weak_points: isIgnored ? [] : [ref],
         restore_weak_points: isIgnored ? [ref] : [],
-        idempotency_key: createIdempotencyKey(),
       })
       if (prefDocRef.current !== targetDoc) return
       setMemoryActionNotice(
         isIgnored
-          ? `已恢复弱点「${item.point}」的推荐。`
-          : `已忽略弱点「${item.point}」（原始学习历史已保留，不计为答对）。`,
+          ? `已恢复弱点「${displayPoint}」的推荐。`
+          : `已忽略弱点「${displayPoint}」（原始学习历史已保留，不计为答对）。`,
       )
-      await loadMemoryPanel(targetDoc)
+      setPlanRefreshTick(tick => tick + 1)
+      await Promise.all([loadMemoryPanel(targetDoc), refreshDueReviews()])
     } catch (err) {
       if (prefDocRef.current !== targetDoc) return
-      setMemoryActionError(err.message)
-      if (err.status === 409) await loadMemoryPanel(targetDoc)
+      setMemoryActionError(err.message || '更新弱点推荐状态失败，请稍后重试。')
+      if (err.status === 409) {
+        await Promise.all([loadMemoryPanel(targetDoc), refreshDueReviews()])
+      }
     } finally {
       if (prefDocRef.current === targetDoc) {
         setMemoryBusy(false)
@@ -583,13 +763,23 @@ export default function Dashboard() {
     loadWrongQuestions(wrongDoc)
   }, [loadWrongQuestions, wrongDoc])
 
-  const launchWrongQuestionPractice = (documentId, dueTargetId = null) => {
+  const launchWrongQuestionPractice = (
+    documentId,
+    dueTargetId = null,
+    existingIdempotencyKey = null,
+  ) => {
     if (!documentId) return
     setPracticeError(null)
+    const idempotencyKey = existingIdempotencyKey || createIdempotencyKey()
+    setLastPracticeTarget({
+      documentId,
+      dueTargetId: dueTargetId || null,
+      idempotencyKey,
+    })
     try {
       const candidate = createWrongQuestionQuizRecovery(
         documentId,
-        createIdempotencyKey(),
+        idempotencyKey,
         'default_user',
         dueTargetId,
       )
@@ -628,11 +818,24 @@ export default function Dashboard() {
     launchWrongQuestionPractice(item.document_id, item.target_id)
   }
 
+  const handleRetryPractice = () => {
+    if (lastPracticeTarget?.documentId) {
+      launchWrongQuestionPractice(
+        lastPracticeTarget.documentId,
+        lastPracticeTarget.dueTargetId,
+        lastPracticeTarget.idempotencyKey,
+      )
+      return
+    }
+    handleRepractice()
+  }
+
   const handleWrongDocumentChange = (event) => {
     const nextDocument = event.target.value
     wrongRequestId.current += 1
     setPracticeError(null)
     setPracticeConflict(null)
+    setLastPracticeTarget(null)
     setWrongQuestions(null)
     setWrongError(null)
     setWrongLoading(Boolean(nextDocument))
@@ -790,6 +993,7 @@ export default function Dashboard() {
                   >
                     <span className="review-point">{item.point}</span>
                     <span className="review-meta">
+                      {item.document_id ? `文档：${item.document_id} · ` : ''}
                       {item.overdue_days > 0 ? `逾期 ${item.overdue_days} 天` : '今天到期'}
                       {item.streak > 0 && ` · 连续答对 ${item.streak} 次`}
                     </span>
@@ -805,6 +1009,47 @@ export default function Dashboard() {
                   </li>
                 ))}
               </ul>
+              {practiceConflict && lastPracticeTarget?.dueTargetId && (
+                <section
+                  className="practice-intent-conflict"
+                  role="region"
+                  aria-live="polite"
+                  aria-labelledby="due-practice-intent-conflict-title"
+                  aria-describedby="due-practice-intent-conflict-desc"
+                >
+                  <h3 id="due-practice-intent-conflict-title">检测到尚未结束的练习</h3>
+                  <p id="due-practice-intent-conflict-desc">
+                    开始到期复测会替换浏览器中保存的当前进度。请选择继续当前练习，或明确放弃后开始新的到期复测。
+                  </p>
+                  <dl>
+                    <div>
+                      <dt>当前进度</dt>
+                      <dd>{recoveryLabel(practiceConflict.currentRecovery)}</dd>
+                    </div>
+                    <div>
+                      <dt>新的复测</dt>
+                      <dd>{recoveryLabel(practiceConflict.nextRecovery)}</dd>
+                    </div>
+                  </dl>
+                  <div className="practice-intent-actions">
+                    <button type="button" className="state-action" onClick={continueCurrentPractice}>
+                      继续当前练习
+                    </button>
+                    <button type="button" className="state-action danger" onClick={replaceCurrentPractice}>
+                      放弃并开始到期复测
+                    </button>
+                  </div>
+                </section>
+              )}
+              {practiceError && lastPracticeTarget?.dueTargetId && (
+                <div className="load-error-state" role="alert">
+                  <p className="state-title">无法开始到期复测</p>
+                  <p className="state-desc">{practiceError}</p>
+                  <button type="button" className="state-action" onClick={handleRetryPractice}>
+                    重试
+                  </button>
+                </div>
+              )}
               {dueReviews.length > 8 && (
                 <p className="card-desc">还有 {dueReviews.length - 8} 个知识点到期</p>
               )}
@@ -890,7 +1135,7 @@ export default function Dashboard() {
               <p className="card-empty">文档列表暂不可用，暂时无法查看错题</p>
             )}
 
-            {practiceConflict && !wrongLoading && !wrongError && (
+            {practiceConflict && !lastPracticeTarget?.dueTargetId && !wrongLoading && !wrongError && (
               <section
                 className="practice-intent-conflict"
                 role="region"
@@ -937,11 +1182,11 @@ export default function Dashboard() {
               </div>
             )}
 
-            {practiceError && !wrongLoading && !wrongError && (
+            {practiceError && !lastPracticeTarget?.dueTargetId && !wrongLoading && !wrongError && (
               <div className="load-error-state" role="alert">
                 <p className="state-title">无法开始错题重练</p>
                 <p className="state-desc">{practiceError}</p>
-                <button type="button" className="state-action" onClick={handleRepractice}>
+                <button type="button" className="state-action" onClick={handleRetryPractice}>
                   重试
                 </button>
               </div>
@@ -984,7 +1229,7 @@ export default function Dashboard() {
       )}
 
       {/* ── 学习偏好与记忆管理（Stage F） ──────────────────────── */}
-      {(memoryPrefs || memoryPanelEverLoaded) && (
+      {(memoryPrefs || memoryOverview || memoryPanelEverLoaded || memoryLoadError) && (
         <section className="dash-card memory-control-card" aria-label="学习偏好与记忆管理">
           <div className="memory-header-row">
             <div>
@@ -1021,7 +1266,29 @@ export default function Dashboard() {
               <button
                 type="button"
                 className="btn-secondary"
-                onClick={() => loadMemoryPanel(prefDoc)}
+                onClick={() => {
+                  loadMemoryPanel(prefDoc)
+                  refreshDueReviews()
+                }}
+              >
+                重试加载
+              </button>
+            </div>
+          )}
+          {!memoryLoadError && memoryDegraded && (
+            <div className="memory-alert memory-alert-error" role="alert">
+              <span>
+                {memoryUnavailableLabels.length > 0
+                  ? `以下数据暂不可用（${memoryUnavailableLabels.join('、')}），当前显示并非真实空状态，依赖这些数据的操作已暂时禁用。`
+                  : '部分学习记忆数据暂不可用，当前显示并非真实空状态，相关操作已暂时禁用。'}
+              </span>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => {
+                  loadMemoryPanel(prefDoc)
+                  refreshDueReviews()
+                }}
               >
                 重试加载
               </button>
@@ -1039,20 +1306,26 @@ export default function Dashboard() {
           )}
 
           {/* 当前生效偏好与来源标注 */}
-          <div className="pref-summary-grid">
-            {Object.entries(memoryPrefs?.effective || {}).map(([key, info]) => (
-              <div key={key} className="pref-summary-item">
-                <div className="pref-summary-top">
-                  <strong>{PREF_LABELS[key] || key}</strong>
-                  <span className={`pref-source-badge source-${info.source}`}>
-                    {info.source_label || info.source}
-                  </span>
+          {preferencesUnavailable ? (
+            <p className="card-empty">
+              学习偏好存储暂不可用，当前并非未设置状态，已暂时禁用保存与清除操作。
+            </p>
+          ) : (
+            <div className="pref-summary-grid">
+              {Object.entries(memoryPrefs?.effective || {}).map(([key, info]) => (
+                <div key={key} className="pref-summary-item">
+                  <div className="pref-summary-top">
+                    <strong>{PREF_LABELS[key] || key}</strong>
+                    <span className={`pref-source-badge source-${info.source}`}>
+                      {info.source_label || info.source}
+                    </span>
+                  </div>
+                  <div className="pref-summary-val">{info.value || '未设置'}</div>
+                  <div className="pref-summary-reason">{info.effective_reason}</div>
                 </div>
-                <div className="pref-summary-val">{info.value || '未设置'}</div>
-                <div className="pref-summary-reason">{info.effective_reason}</div>
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          )}
 
           {/* 一句话生成未保存草稿 */}
           <div className="pref-draft-box">
@@ -1062,7 +1335,7 @@ export default function Dashboard() {
                 id="pref-draft-input"
                 type="text"
                 value={draftSentence}
-                disabled={memoryControlsDisabled}
+                disabled={prefControlsDisabled}
                 onChange={e => setDraftSentence(e.target.value)}
                 placeholder="例如：以后用 C++ 举例，答题先提示"
                 maxLength={500}
@@ -1070,7 +1343,7 @@ export default function Dashboard() {
               <button
                 type="button"
                 className="btn-secondary"
-                disabled={memoryControlsDisabled || !draftSentence.trim()}
+                disabled={prefControlsDisabled || !draftSentence.trim()}
                 onClick={handleGenerateDraft}
               >
                 生成草稿
@@ -1096,7 +1369,7 @@ export default function Dashboard() {
               <select
                 aria-label="回答语言"
                 value={prefForm.language}
-                disabled={memoryControlsDisabled}
+                disabled={prefControlsDisabled}
                 onChange={e => setPrefForm(prev => ({ ...prev, language: e.target.value }))}
               >
                 <option value="">跟随默认/全局</option>
@@ -1110,7 +1383,7 @@ export default function Dashboard() {
               <select
                 aria-label="示例语言"
                 value={prefForm.example_language}
-                disabled={memoryControlsDisabled}
+                disabled={prefControlsDisabled}
                 onChange={e => setPrefForm(prev => ({ ...prev, example_language: e.target.value }))}
               >
                 <option value="">不限</option>
@@ -1130,7 +1403,7 @@ export default function Dashboard() {
               <select
                 aria-label="讲解方式"
                 value={prefForm.explanation_style}
-                disabled={memoryControlsDisabled}
+                disabled={prefControlsDisabled}
                 onChange={e => setPrefForm(prev => ({ ...prev, explanation_style: e.target.value }))}
               >
                 <option value="">不限</option>
@@ -1145,7 +1418,7 @@ export default function Dashboard() {
               <select
                 aria-label="默认难度"
                 value={prefForm.difficulty}
-                disabled={memoryControlsDisabled}
+                disabled={prefControlsDisabled}
                 onChange={e => setPrefForm(prev => ({ ...prev, difficulty: e.target.value }))}
               >
                 <option value="">不覆盖</option>
@@ -1159,7 +1432,7 @@ export default function Dashboard() {
               <select
                 aria-label="默认题型"
                 value={prefForm.question_type}
-                disabled={memoryControlsDisabled}
+                disabled={prefControlsDisabled}
                 onChange={e => setPrefForm(prev => ({ ...prev, question_type: e.target.value }))}
               >
                 <option value="">不覆盖</option>
@@ -1175,7 +1448,7 @@ export default function Dashboard() {
                 type="text"
                 maxLength={160}
                 value={prefForm.learning_goal}
-                disabled={memoryControlsDisabled}
+                disabled={prefControlsDisabled}
                 onChange={e => setPrefForm(prev => ({ ...prev, learning_goal: e.target.value }))}
                 placeholder="仅用于学习界面展示，不拼入系统指令"
               />
@@ -1186,7 +1459,7 @@ export default function Dashboard() {
             <button
               type="button"
               className="btn-primary"
-              disabled={memoryControlsDisabled}
+              disabled={prefControlsDisabled}
               onClick={handleConfirmSavePreferences}
             >
               确认保存偏好
@@ -1194,7 +1467,7 @@ export default function Dashboard() {
             <button
               type="button"
               className="btn-secondary"
-              disabled={memoryControlsDisabled}
+              disabled={clearPrefsDisabled}
               onClick={handleClearExplicitPreferences}
             >
               清除主动偏好
@@ -1203,7 +1476,7 @@ export default function Dashboard() {
               <button
                 type="button"
                 className="btn-secondary"
-                disabled={memoryControlsDisabled}
+                disabled={pauseControlDisabled}
                 onClick={handleToggleDocumentPause}
               >
                 {memoryOverview.personalization_paused ? '恢复本文档个性化' : '暂停本文档个性化'}
@@ -1212,31 +1485,57 @@ export default function Dashboard() {
           </div>
 
           {/* 有界弱点控制列表 */}
-          {memoryScopeReady && memoryOverview && Array.isArray(memoryOverview.weak_points) && memoryOverview.weak_points.length > 0 && (
+          {memoryScopeReady && weakPointsUnavailable && (
+            <div className="memory-weak-controls">
+              <h4>记忆弱点与推荐控制（保留原始历史，不导出原答正文）</h4>
+              <p className="card-empty">
+                薄弱知识点或记忆控制状态暂不可用，无法确认当前为空，已暂时禁用弱点控制操作。
+              </p>
+            </div>
+          )}
+          {memoryScopeReady && !weakPointsUnavailable && memoryOverview && Array.isArray(memoryOverview.weak_points) && memoryOverview.weak_points.length > 0 && (
             <div className="memory-weak-controls">
               <h4>记忆弱点与推荐控制（保留原始历史，不导出原答正文）</h4>
               <ul className="memory-weak-list">
-                {memoryOverview.weak_points.map(item => (
-                  <li key={`${item.document_id || 'global'}:${item.point}`} className="memory-weak-row">
-                    <div>
-                      <strong>{item.point}</strong>
-                      <span className={`pref-source-badge status-${item.status}`}>
-                        {item.status === 'ignored' ? '已忽略' : item.status === 'resolved' ? '已解决' : '生效中'}
-                      </span>
-                      <div className="pref-summary-reason">
-                        出现 {item.error_count} 次{item.next_due ? ` · 下次到期 ${item.next_due}` : ''} · {item.recommendation_reason}
+                {memoryOverview.weak_points.map(item => {
+                  const displayPoint = item.display_point || item.point
+                  const ignoreBadge = weakPointIgnoreBadge(item)
+                  return (
+                    <li key={weakPointRowKey(item)} className="memory-weak-row">
+                      <div>
+                        <strong>{item.point_truncated ? `${displayPoint}…` : displayPoint}</strong>
+                        <span className={`pref-source-badge status-${item.status}`}>
+                          {item.status === 'ignored' ? '已忽略' : item.status === 'resolved' ? '已解决' : '生效中'}
+                        </span>
+                        <span className="pref-source-badge">
+                          {weakPointSourceLabel(item)}
+                        </span>
+                        {ignoreBadge && (
+                          <span className="pref-source-badge">
+                            {ignoreBadge}
+                          </span>
+                        )}
+                        <div className="pref-summary-reason">
+                          {item.error_count == null ? '错题统计暂不可用' : `出现 ${item.error_count} 次`}
+                          {memoryOverview?.source_status?.review_schedule === 'unavailable'
+                            ? ' · 复习计划暂不可用'
+                            : item.next_due
+                              ? ` · 下次到期 ${item.next_due}`
+                              : ''}
+                          {` · ${item.recommendation_reason}`}
+                        </div>
                       </div>
-                    </div>
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      disabled={memoryControlsDisabled}
-                      onClick={() => handleToggleWeakPointIgnore(item)}
-                    >
-                      {item.status === 'ignored' ? '恢复推荐' : '忽略弱点'}
-                    </button>
-                  </li>
-                ))}
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        disabled={weakPointControlDisabled}
+                        onClick={() => handleToggleWeakPointIgnore(item)}
+                      >
+                        {item.status === 'ignored' ? '恢复推荐' : '忽略弱点'}
+                      </button>
+                    </li>
+                  )
+                })}
               </ul>
             </div>
           )}
@@ -1247,7 +1546,7 @@ export default function Dashboard() {
       <NextStepPlanPanel
         key={prefDoc}
         documentId={prefDoc || null}
-        refreshKey={`${memoryOverview?.control_revision ?? ''}:${memoryPrefs?.revision ?? ''}`}
+        refreshKey={`${memoryOverview?.control_revision ?? ''}:${memoryPrefs?.revision ?? ''}:${planRefreshTick}`}
       />
 
       {/* ── 模型用量 ──────────────────────────────────────────────

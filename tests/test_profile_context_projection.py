@@ -276,7 +276,7 @@ class TestProfileContextProjectionEndToEnd(unittest.IsolatedAsyncioTestCase):
         self.snap_patch = patch.object(
             memory,
             "persist_memory_snapshot",
-            AsyncMock(side_effect=lambda: save_snapshot(self.snapshot_path)),
+            AsyncMock(side_effect=lambda *, strict=False: save_snapshot(self.snapshot_path)),
         )
         self.snap_patch.start()
         self.addCleanup(self.snap_patch.stop)

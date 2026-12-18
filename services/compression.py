@@ -165,8 +165,9 @@ def _select_fitting_prefix(
     best_delta: tuple[ChatTurnRecord, ...] | None = None
     best_messages: list[dict[str, str]] | None = None
 
-    # Grow delta one complete turn at a time; never split a single turn.
-    for end_idx in range(1, len(delta_turns) + 1):
+    # Without an enforced budget only the complete delta can be selected.
+    first_end = 1 if budget is not None else len(delta_turns)
+    for end_idx in range(first_end, len(delta_turns) + 1):
         candidate_delta = delta_turns[:end_idx]
         candidate_text = _format_turns_for_summary(
             candidate_delta,

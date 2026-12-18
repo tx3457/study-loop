@@ -158,6 +158,7 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npm run build
+      - run: npm run check:sw
 
   e2e:
     name: Browser E2E (Chromium, mocked API)

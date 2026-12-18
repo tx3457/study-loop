@@ -1,15 +1,17 @@
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 import logging
 import uuid
 
-from fastapi import Depends, APIRouter, Header
+from fastapi import Depends, APIRouter, Header, HTTPException
 from fastapi.responses import StreamingResponse
 
 from models.chat import ChatRequest, HistoryRequest, ToolChatRequest, ToolChatResponse
 from services.auth import require_user_id
 from services.chat_history import (
     PREFIX_CHAIN_DIGEST_PREFIX,
+    ChatHistoryConflictError,
     ChatSummaryCheckpoint,
+    ChatTurnLeaseKeeper,
     ChatTurnRecord,
     chat_history_store,
     chat_request_digest,
@@ -20,7 +22,12 @@ from services.context_control import (
     estimate_request_tokens,
     prepare_model_context,
 )
-from services.llm import _client as _client, chat_stream, chat_history
+from services.llm import (
+    EmptyModelOutputError,
+    _client as _client,
+    chat_history,
+    chat_stream,
+)
 from services.provider_config import resolve_context_policy
 import services.compression as compression_service
 from services.compression import COMPRESS_THRESHOLD, COMPRESSION_RULE_VERSION, KEEP_RECENT
@@ -46,6 +53,26 @@ from services.tool_scope import RequestToolScope, build_business_tool_scope_guar
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+
+
+def _empty_model_output_detail(
+    exc: EmptyModelOutputError,
+    *,
+    saved_history: bool = True,
+) -> str:
+    suffix = "未保存对话" if saved_history else "未生成有效回答"
+    if exc.reason == "refusal":
+        return f"模型明确拒绝生成回答，{suffix}；请调整问题后重试"
+    if exc.reason == "content_filter":
+        return f"模型响应被内容过滤，{suffix}；请调整问题后重试"
+    return f"模型返回空响应，{suffix}；请重试"
+
+
+def _validate_chat_response_text(response: object) -> str:
+    """Reject non-string or blank replies before commit while preserving original text."""
+    if not isinstance(response, str) or not response.strip():
+        raise EmptyModelOutputError("empty")
+    return response
 
 
 async def _load_committed_turn_range(
@@ -88,6 +115,7 @@ async def _maintain_summary_checkpoint(
     prior_checkpoint: ChatSummaryCheckpoint | None,
     keep_recent_turns: int,
     uncovered_turns: Sequence[ChatTurnRecord] | None = None,
+    on_after_summarize: Callable[[], Awaitable[object]] | None = None,
 ) -> bool:
     """Run at most one bounded rolling summary and persist via CAS."""
     if expected_raw_revision <= 0:
@@ -164,6 +192,8 @@ async def _maintain_summary_checkpoint(
         prefix_candidates,
         prior_checkpoint=effective_prior,
     )
+    if on_after_summarize is not None:
+        await on_after_summarize()
     structured_policy = resolve_context_policy("structured")
     checkpoint = ChatSummaryCheckpoint(
         checkpoint_revision=expected_checkpoint_revision + 1,
@@ -204,6 +234,16 @@ async def llm_service_stream(request:ChatRequest):
                 detail="模型输出达到长度上限，请精简问题后重试",
                 code="model_output_truncated",
             )
+        except EmptyModelOutputError as exc:
+            logger.warning(
+                "[chat/stream] empty output request_id=%s reason=%s",
+                current_request_id(),
+                exc.reason,
+            )
+            yield safe_sse_error(
+                detail=_empty_model_output_detail(exc, saved_history=False),
+                code="chat_stream_failed",
+            )
         except Exception as exc:
             logger.error(
                 "[chat/stream] execution failed request_id=%s error_type=%s",
@@ -240,69 +280,98 @@ async def llm_service_history(
 
     committed = False
     summary_calls_used = 0
+    lease_keeper = ChatTurnLeaseKeeper(chat_history_store, claim)
     try:
-        view = await chat_history_store.read_model_view(owner, request.conversation_id)
-        current_user_msg = {"role": "user", "content": request.message}
-        candidate_messages = list(view.messages) + [current_user_msg]
-        chat_policy = resolve_context_policy("chat")
-
-        if chat_policy.mode == "enforce":
-            hard_budget = chat_policy.input_hard_budget or 0
-            single_est = estimate_request_tokens([current_user_msg])
-            if single_est.total_tokens > hard_budget:
-                raise ContextBudgetExceeded(
-                    estimated_tokens=single_est.total_tokens,
-                    hard_budget=hard_budget,
-                    capability="chat",
-                )
-            full_est = estimate_request_tokens(candidate_messages)
-            if (
-                full_est.total_tokens > hard_budget
-                and view.raw_revision > 0
-                and view.covered_through_turn < view.raw_revision
-                and summary_calls_used == 0
-            ):
-                # Pre-model compression covers ONLY previously committed turns (never the uncommitted message).
-                summary_calls_used += 1
-                try:
-                    saved = await _maintain_summary_checkpoint(
-                        subject=owner,
-                        conversation_id=request.conversation_id,
-                        expected_raw_revision=view.raw_revision,
-                        expected_checkpoint_revision=view.checkpoint_revision,
-                        prior_checkpoint=view.checkpoint,
-                        keep_recent_turns=0,
-                        uncovered_turns=view.uncovered_turns,
-                    )
-                    if saved:
-                        view = await chat_history_store.read_model_view(
-                            owner, request.conversation_id
-                        )
-                        candidate_messages = list(view.messages) + [current_user_msg]
-                except Exception as exc:
-                    logger.warning(
-                        "[chat/history] pre-model summary failed; falling back to bounded projection error_type=%s",
-                        type(exc).__name__,
-                    )
-
-            prepared = prepare_model_context(
-                candidate_messages,
-                policy=chat_policy,
-                source_revision=f"{request.conversation_id}:r{view.raw_revision}",
+        async with lease_keeper:
+            view = await lease_keeper.run(
+                chat_history_store.read_model_view(owner, request.conversation_id)
             )
-            if prepared.hard_budget_exceeded:
-                raise ContextBudgetExceeded(
-                    estimated_tokens=prepared.estimated_input_tokens,
-                    hard_budget=hard_budget,
-                    capability="chat",
-                )
-            candidate_messages = prepared.messages
+            current_user_msg = {"role": "user", "content": request.message}
+            candidate_messages = list(view.messages) + [current_user_msg]
+            chat_policy = resolve_context_policy("chat")
 
-        response = await chat_history(candidate_messages, context_policy=chat_policy)
-        if response is None:
-            response = ""
+            if chat_policy.mode == "enforce":
+                hard_budget = chat_policy.input_hard_budget or 0
+                single_est = estimate_request_tokens([current_user_msg])
+                if single_est.total_tokens > hard_budget:
+                    raise ContextBudgetExceeded(
+                        estimated_tokens=single_est.total_tokens,
+                        hard_budget=hard_budget,
+                        capability="chat",
+                    )
+                full_est = estimate_request_tokens(candidate_messages)
+                if (
+                    full_est.total_tokens > hard_budget
+                    and view.raw_revision > 0
+                    and view.covered_through_turn < view.raw_revision
+                    and summary_calls_used == 0
+                ):
+                    # Pre-model compression covers ONLY previously committed turns (never the uncommitted message).
+                    summary_calls_used += 1
+                    try:
+                        saved = await lease_keeper.run(
+                            _maintain_summary_checkpoint(
+                                subject=owner,
+                                conversation_id=request.conversation_id,
+                                expected_raw_revision=view.raw_revision,
+                                expected_checkpoint_revision=view.checkpoint_revision,
+                                prior_checkpoint=view.checkpoint,
+                                keep_recent_turns=0,
+                                uncovered_turns=view.uncovered_turns,
+                                on_after_summarize=lease_keeper.renew_now,
+                            )
+                        )
+                        if saved:
+                            view = await lease_keeper.run(
+                                chat_history_store.read_model_view(
+                                    owner, request.conversation_id
+                                )
+                            )
+                            candidate_messages = list(view.messages) + [current_user_msg]
+                    except ChatHistoryConflictError:
+                        raise
+                    except Exception as exc:
+                        if lease_keeper.lost_error is not None:
+                            raise lease_keeper.lost_error from exc
+                        logger.warning(
+                            "[chat/history] pre-model summary failed; falling back to bounded projection error_type=%s",
+                            type(exc).__name__,
+                        )
+
+                prepared = prepare_model_context(
+                    candidate_messages,
+                    policy=chat_policy,
+                    source_revision=f"{request.conversation_id}:r{view.raw_revision}",
+                )
+                if prepared.hard_budget_exceeded:
+                    raise ContextBudgetExceeded(
+                        estimated_tokens=prepared.estimated_input_tokens,
+                        hard_budget=hard_budget,
+                        capability="chat",
+                    )
+                candidate_messages = prepared.messages
+
+            await lease_keeper.renew_now()
+
+            try:
+                raw_response = await lease_keeper.run(
+                    chat_history(candidate_messages, context_policy=chat_policy)
+                )
+                response = _validate_chat_response_text(raw_response)
+            except EmptyModelOutputError as exc:
+                logger.warning(
+                    "[chat/history] empty model output rejected request_id=%s reason=%s",
+                    current_request_id(),
+                    exc.reason,
+                )
+                raise HTTPException(
+                    status_code=503,
+                    detail=_empty_model_output_detail(exc),
+                ) from None
+
+        lease_keeper.raise_if_lost()
         new_raw_rev = await chat_history_store.complete_turn(
-            claim, request.message, response
+            lease_keeper.claim, request.message, response
         )
         committed = True
 
@@ -330,7 +399,7 @@ async def llm_service_history(
     except BaseException:
         if not committed:
             try:
-                await chat_history_store.fail_turn(claim)
+                await chat_history_store.fail_turn(lease_keeper.claim)
             except Exception as cleanup_exc:
                 logger.warning(
                     "[chat/history] failed to release turn claim: error_type=%s",

@@ -27,6 +27,16 @@ from typing import Any, Literal
 
 import services.memory as memory
 from services.injection import scan_untrusted_content
+from services.memory_weak_points import (
+    ACTION_WEAK_POINT_MAX_CHARS,
+    WEAK_POINT_ID_RE,
+    aggregate_active_weak_points,
+    aggregate_effective_due_dates,
+    aggregate_unresolved_errors,
+    display_weak_point_text,
+    make_weak_point_id,
+    normalize_document_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -477,6 +487,55 @@ def paused_document_ids(controls: dict[str, Any]) -> set[str]:
     }
 
 
+def _find_matching_ignore_rule(
+    controls: dict[str, Any],
+    document_id: str | None,
+    point: str,
+    *,
+    concept_state: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Return the exact stored ignore rule suppressing ``(document_id, point)``.
+
+    Prefers a document-scoped rule over a global rule so document-level restores
+    do not inadvertently clear a separate global rule.
+    """
+    ignored = controls.get("ignored_weak_points")
+    if not isinstance(ignored, dict) or not point:
+        return None
+    clean_pt = point.strip()
+    if not clean_pt:
+        return None
+    clean_doc = normalize_document_id(document_id)
+    effective_concepts = (
+        concept_state if concept_state is not None else controls.get("_concept_state")
+    )
+    candidates = [clean_pt]
+    if clean_doc is not None and isinstance(effective_concepts, dict):
+        from services.concept_identity import equivalent_point_names
+
+        for name in sorted(
+            equivalent_point_names(effective_concepts, document_id=clean_doc, point=clean_pt)
+        ):
+            if name != clean_pt:
+                candidates.append(name)
+    if clean_doc is not None:
+        for candidate in candidates:
+            key = _ignored_point_key(clean_doc, candidate)
+            if key in ignored:
+                entry = ignored[key]
+                return (
+                    entry
+                    if isinstance(entry, dict)
+                    else {"document_id": clean_doc, "point": candidate}
+                )
+    for candidate in candidates:
+        key = _ignored_point_key(None, candidate)
+        if key in ignored:
+            entry = ignored[key]
+            return entry if isinstance(entry, dict) else {"document_id": None, "point": candidate}
+    return None
+
+
 def is_weak_point_ignored(
     controls: dict[str, Any],
     document_id: str | None,
@@ -484,30 +543,15 @@ def is_weak_point_ignored(
     *,
     concept_state: dict[str, Any] | None = None,
 ) -> bool:
-    ignored = controls.get("ignored_weak_points")
-    if not isinstance(ignored, dict) or not point:
-        return False
-    clean_pt = point.strip()
-    if not clean_pt:
-        return False
-    effective_concepts = (
-        concept_state if concept_state is not None else controls.get("_concept_state")
-    )
-    candidates = {clean_pt}
-    if document_id is not None and isinstance(effective_concepts, dict):
-        from services.concept_identity import equivalent_point_names
-
-        candidates |= equivalent_point_names(
-            effective_concepts,
-            document_id=document_id,
-            point=clean_pt,
+    return (
+        _find_matching_ignore_rule(
+            controls,
+            document_id,
+            point,
+            concept_state=concept_state,
         )
-    for candidate in candidates:
-        if document_id is not None and _ignored_point_key(document_id, candidate) in ignored:
-            return True
-        if _ignored_point_key(None, candidate) in ignored:
-            return True
-    return False
+        is not None
+    )
 
 
 def filter_weak_points_with_controls(
@@ -724,6 +768,7 @@ async def resolve_effective_preferences(
     controls, controls_unavailable = await get_memory_controls_fail_closed(user_id)
     paused = controls_unavailable or is_document_personalization_paused(controls, document_id)
 
+    preferences_unavailable = False
     try:
         declared_state = await get_declared_preferences_state(user_id)
     except Exception as exc:
@@ -732,7 +777,9 @@ async def resolve_effective_preferences(
             type(exc).__name__,
         )
         declared_state = _empty_declared_state()
+        preferences_unavailable = True
 
+    legacy_unavailable = False
     legacy_prefs: dict[str, Any] = {}
     if not paused:
         try:
@@ -743,8 +790,9 @@ async def resolve_effective_preferences(
                 type(exc).__name__,
             )
             legacy_prefs = {}
+            legacy_unavailable = True
 
-    return _build_effective_preferences_view(
+    view = _build_effective_preferences_view(
         declared_state,
         controls=controls,
         controls_unavailable=controls_unavailable,
@@ -752,6 +800,17 @@ async def resolve_effective_preferences(
         document_id=document_id,
         now=now,
     )
+    unavailable_sources: list[str] = []
+    if controls_unavailable:
+        unavailable_sources.append("memory_controls")
+    if preferences_unavailable:
+        unavailable_sources.append("declared_preferences")
+    if legacy_unavailable:
+        unavailable_sources.append("legacy_preferences")
+    view["preferences_unavailable"] = preferences_unavailable
+    view["unavailable_sources"] = unavailable_sources
+    view["degraded"] = bool(unavailable_sources)
+    return view
 
 
 async def _set_receipt_status(
@@ -1025,6 +1084,7 @@ async def update_memory_controls(
     user_id: str,
     *,
     expected_revision: int,
+    expected_preference_revision: int | None = None,
     pause_document_id: str | None = None,
     resume_document_id: str | None = None,
     ignore_weak_points: list[dict[str, Any]] | None = None,
@@ -1032,41 +1092,71 @@ async def update_memory_controls(
     clear_explicit_preferences_scope: Literal["global", "document", "all"] | None = None,
     clear_document_id: str | None = None,
     idempotency_key: str | None = None,
+    require_clear_guards: bool = False,
 ) -> dict[str, Any]:
     """Apply CAS-guarded memory controls without deleting learning history or forging answers."""
     if isinstance(expected_revision, bool) or not isinstance(expected_revision, int) or expected_revision < 0:
         raise LearnerMemoryValidationError("expected_revision 必须为非负整数")
+    if expected_preference_revision is not None and (
+        isinstance(expected_preference_revision, bool)
+        or not isinstance(expected_preference_revision, int)
+        or expected_preference_revision < 0
+    ):
+        raise LearnerMemoryValidationError("expected_preference_revision 必须为非负整数")
+    if clear_explicit_preferences_scope is None and expected_preference_revision is not None:
+        raise LearnerMemoryValidationError("仅在清除显式偏好时使用 expected_preference_revision")
 
-    clean_pause = pause_document_id.strip() if isinstance(pause_document_id, str) and pause_document_id.strip() else None
-    clean_resume = resume_document_id.strip() if isinstance(resume_document_id, str) and resume_document_id.strip() else None
+    clean_pause = normalize_document_id(pause_document_id)
+    clean_resume = normalize_document_id(resume_document_id)
     if clean_pause and clean_resume and clean_pause == clean_resume:
         raise LearnerMemoryValidationError("不能在同一次请求中同时暂停和恢复同一文档")
 
-    def _clean_point_list(raw_list: list[dict[str, Any]] | None) -> list[dict[str, str | None]]:
-        out: list[dict[str, str | None]] = []
+    def _clean_point_list(
+        raw_list: list[dict[str, Any]] | None,
+    ) -> tuple[list[dict[str, str | None]], list[dict[str, str | None]]]:
+        cleaned_refs: list[dict[str, str | None]] = []
+        digest_refs: list[dict[str, str | None]] = []
         for item in raw_list or []:
             if not isinstance(item, dict):
                 raise LearnerMemoryValidationError("弱点操作项格式无效")
-            pt = item.get("point")
-            if not isinstance(pt, str) or not pt.strip():
+            clean_d = normalize_document_id(item.get("document_id"))
+            raw_pt = item.get("point")
+            clean_pt: str | None = None
+            if raw_pt is not None:
+                if not isinstance(raw_pt, str) or not raw_pt.strip():
+                    raise LearnerMemoryValidationError("弱点名称不能为空")
+                clean_pt = raw_pt.strip()
+            raw_pid = item.get("point_id")
+            clean_pid: str | None = None
+            if raw_pid is not None:
+                if not isinstance(raw_pid, str) or not WEAK_POINT_ID_RE.fullmatch(raw_pid.strip()):
+                    raise LearnerMemoryValidationError("弱点标识格式无效")
+                clean_pid = raw_pid.strip()
+            if clean_pt is None and clean_pid is None:
                 raise LearnerMemoryValidationError("弱点名称不能为空")
-            doc = item.get("document_id")
-            clean_d = doc.strip() if isinstance(doc, str) and doc.strip() else None
-            out.append({"document_id": clean_d, "point": pt.strip()})
-        return out
+            if clean_pt is not None and clean_pid is not None:
+                if make_weak_point_id(clean_d, clean_pt) != clean_pid:
+                    raise LearnerMemoryValidationError("弱点标识与弱点名称或文档归属不一致")
+            cleaned_refs.append({"document_id": clean_d, "point": clean_pt, "point_id": clean_pid})
+            if clean_pt is not None:
+                digest_refs.append({"document_id": clean_d, "point": clean_pt})
+            else:
+                digest_refs.append({"document_id": clean_d, "point_id": clean_pid})
+        return cleaned_refs, digest_refs
 
-    clean_ignore = _clean_point_list(ignore_weak_points)
-    clean_restore = _clean_point_list(restore_weak_points)
+    clean_ignore, digest_ignore = _clean_point_list(ignore_weak_points)
+    clean_restore, digest_restore = _clean_point_list(restore_weak_points)
 
-    if clear_explicit_preferences_scope == "document" and not (
-        isinstance(clear_document_id, str) and clear_document_id.strip()
-    ):
-        raise LearnerMemoryValidationError("清除文档级偏好时必须提供 clear_document_id")
-    clean_clear_doc = (
-        clear_document_id.strip()
-        if isinstance(clear_document_id, str) and clear_document_id.strip()
-        else None
-    )
+    if clear_explicit_preferences_scope is not None:
+        if not idempotency_key:
+            raise LearnerMemoryValidationError("清除显式偏好必须提供有效的 Idempotency-Key")
+        if require_clear_guards and expected_preference_revision is None:
+            raise LearnerMemoryValidationError("清除显式偏好必须提供 expected_preference_revision")
+        if clear_explicit_preferences_scope == "document" and not normalize_document_id(
+            clear_document_id
+        ):
+            raise LearnerMemoryValidationError("清除文档级偏好时必须提供 clear_document_id")
+    clean_clear_doc = normalize_document_id(clear_document_id)
 
     if not any(
         [
@@ -1084,29 +1174,14 @@ async def update_memory_controls(
             "op": "update_memory_controls",
             "pause_document_id": clean_pause,
             "resume_document_id": clean_resume,
-            "ignore_weak_points": clean_ignore,
-            "restore_weak_points": clean_restore,
+            "ignore_weak_points": digest_ignore,
+            "restore_weak_points": digest_restore,
             "clear_explicit_preferences_scope": clear_explicit_preferences_scope,
             "clear_document_id": clean_clear_doc,
         }
     )
     async with memory.track_memory_commit() as commit_token, _user_mutation_lock(user_id):
         now_iso = _utc_now_iso()
-        captured_declared_revision: int | None = None
-        if clear_explicit_preferences_scope is not None:
-            declared_snapshot = await get_declared_preferences_state(user_id)
-            captured_declared_revision = int(declared_snapshot.get("revision", 0))
-
-        restore_keys = set()
-        if clean_restore:
-            from services.concept_identity import equivalent_point_names, get_concept_identity_state
-
-            concept_state = await get_concept_identity_state(user_id)
-            for item in clean_restore:
-                names = equivalent_point_names(
-                    concept_state, document_id=item["document_id"], point=str(item["point"])
-                )
-                restore_keys.update(_ignored_point_key(item["document_id"], name) for name in names)
 
         def _mutate_controls(current: dict | None) -> tuple[dict, dict[str, Any]]:
             state = copy.deepcopy(current) if isinstance(current, dict) else _empty_controls_state()
@@ -1119,6 +1194,21 @@ async def update_memory_controls(
                     raise LearnerMemoryConflictError(
                         "idempotency_conflict",
                         "该 Idempotency-Key 已用于不同的控制修改请求，请生成新 key",
+                        current_revision=current_rev,
+                    )
+                rec_pref_rev = rec.get("expected_preference_revision")
+                if rec_pref_rev is None and isinstance(rec.get("clear_task"), dict):
+                    raw_target_pref = rec["clear_task"].get("target_declared_revision")
+                    if raw_target_pref is not None:
+                        rec_pref_rev = int(raw_target_pref)
+                if (
+                    expected_preference_revision is not None
+                    and rec_pref_rev is not None
+                    and int(rec_pref_rev) != expected_preference_revision
+                ):
+                    raise LearnerMemoryConflictError(
+                        "idempotency_conflict",
+                        "该 Idempotency-Key 已用于不同偏好版本的清除请求，请生成新 key",
                         current_revision=current_rev,
                     )
                 status = rec.get("status", "complete")
@@ -1141,10 +1231,94 @@ async def update_memory_controls(
                     current_revision=current_rev,
                 )
 
-            new_rev = current_rev + 1
+            captured_declared_revision: int | None = None
+            if clear_explicit_preferences_scope is not None:
+                declared_snapshot = memory._read_bank_state_sync(
+                    user_id, DECLARED_PREFERENCES_BANK
+                )
+                current_pref_rev = (
+                    int(declared_snapshot.get("revision", 0))
+                    if isinstance(declared_snapshot, dict)
+                    else 0
+                )
+                if (
+                    expected_preference_revision is not None
+                    and expected_preference_revision != current_pref_rev
+                ):
+                    raise LearnerMemoryConflictError(
+                        "revision_conflict",
+                        "偏好版本已变化，请刷新最新偏好后重试",
+                        current_revision=current_pref_rev,
+                    )
+                captured_declared_revision = current_pref_rev
+
             paused_docs = dict(state.get("paused_documents") or {})
             ignored_pts = dict(state.get("ignored_weak_points") or {})
 
+            needs_point_id_lookup = any(
+                item["point"] is None for item in (*clean_ignore, *clean_restore)
+            )
+            concept_state: dict[str, Any] | None = None
+            if clean_restore or needs_point_id_lookup:
+                from services.concept_identity import get_concept_identity_state_sync
+
+                concept_state = get_concept_identity_state_sync(user_id)
+
+            point_id_index: dict[tuple[str | None, str], str] = {}
+            if needs_point_id_lookup:
+                raw_wp_state = memory._read_bank_state_sync(user_id, "weak_points") or {}
+                raw_points = raw_wp_state.get("points") if isinstance(raw_wp_state, dict) else []
+                if isinstance(raw_points, list):
+                    for agg in aggregate_active_weak_points(raw_points, concept_state):
+                        p_doc = agg["document_id"]
+                        p_name = agg["point"]
+                        point_id_index[(p_doc, make_weak_point_id(p_doc, p_name))] = p_name
+                    for raw_entry in raw_points:
+                        if not isinstance(raw_entry, dict):
+                            continue
+                        raw_pt = (raw_entry.get("point") or "").strip()
+                        if not raw_pt:
+                            continue
+                        p_doc = normalize_document_id(raw_entry.get("document_id"))
+                        point_id_index.setdefault(
+                            (p_doc, make_weak_point_id(p_doc, raw_pt)), raw_pt
+                        )
+                for ig_entry in ignored_pts.values():
+                    if not isinstance(ig_entry, dict):
+                        continue
+                    ig_pt = str(ig_entry.get("point") or "").strip()
+                    if not ig_pt:
+                        continue
+                    ig_doc = normalize_document_id(ig_entry.get("document_id"))
+                    point_id_index[(ig_doc, make_weak_point_id(ig_doc, ig_pt))] = ig_pt
+
+            resolved_ignore: list[dict[str, str | None]] = []
+            for item in clean_ignore:
+                pt = item["point"]
+                if pt is None:
+                    pt = point_id_index.get((item["document_id"], str(item["point_id"])))
+                    if not pt:
+                        raise LearnerMemoryValidationError("未找到对应的弱点标识，请刷新后重试")
+                resolved_ignore.append({"document_id": item["document_id"], "point": pt})
+
+            restore_keys: set[str] = set()
+            if clean_restore:
+                from services.concept_identity import equivalent_point_names
+
+                for item in clean_restore:
+                    pt = item["point"]
+                    if pt is None:
+                        pt = point_id_index.get((item["document_id"], str(item["point_id"])))
+                        if not pt:
+                            continue
+                    names = equivalent_point_names(
+                        concept_state, document_id=item["document_id"], point=pt
+                    )
+                    restore_keys.update(
+                        _ignored_point_key(item["document_id"], name) for name in names
+                    )
+
+            new_rev = current_rev + 1
             if clean_pause:
                 paused_docs[clean_pause] = {
                     "paused": True,
@@ -1157,7 +1331,7 @@ async def update_memory_controls(
             # An explicit ignore in the same request takes priority over an alias restore.
             for key in restore_keys:
                 ignored_pts.pop(key, None)
-            for item in clean_ignore:
+            for item in resolved_ignore:
                 k = _ignored_point_key(item["document_id"], str(item["point"]))
                 ignored_pts[k] = {
                     "document_id": item["document_id"],
@@ -1195,7 +1369,7 @@ async def update_memory_controls(
                 else None
             )
             if idempotency_key:
-                receipts[idempotency_key] = {
+                receipt_record: dict[str, Any] = {
                     "status": "pending",
                     "digest": digest,
                     "target_revision": new_rev,
@@ -1203,6 +1377,9 @@ async def update_memory_controls(
                     "clear_task": copy.deepcopy(clear_task),
                     "updated_at": now_iso,
                 }
+                if expected_preference_revision is not None:
+                    receipt_record["expected_preference_revision"] = expected_preference_revision
+                receipts[idempotency_key] = receipt_record
                 state["_receipts"] = _prune_receipts(receipts)
             return state, {
                 "action": "applied",
@@ -1316,167 +1493,317 @@ async def build_memory_overview(
     document_id: str | None = None,
 ) -> dict[str, Any]:
     """Build bounded, inspectable memory explanation & control view (no raw answer export)."""
-    from services.srs import _REVIEW_BANK
+    from services.concept_identity import resolve_confirmed_point
+    from services.srs import _REVIEW_BANK, _effective_schedule_items
 
     pref_view = await resolve_effective_preferences(user_id, document_id=document_id)
-    controls, controls_unavailable = await get_memory_controls_fail_closed(user_id)
+    controls, controls_read_failed = await get_memory_controls_fail_closed(user_id)
+    controls_unavailable = bool(controls_read_failed or pref_view.get("controls_unavailable"))
+    preferences_unavailable = bool(pref_view.get("preferences_unavailable"))
     paused = controls_unavailable or is_document_personalization_paused(controls, document_id)
+    concept_state = controls.get("_concept_state")
 
-    try:
-        raw_weak_entries = (
-            await memory.get_scoped_weak_point_entries(
+    weak_points_unavailable = False
+    raw_weak_entries: list[dict[str, Any]] = []
+    if not controls_unavailable:
+        try:
+            fetched_weak = await memory.get_scoped_weak_point_entries(
                 user_id,
                 document_id=document_id,
                 global_only=False,
             )
-            or []
-        )
-    except Exception:
-        raw_weak_entries = []
+            raw_weak_entries = list(fetched_weak) if fetched_weak is not None else []
+        except Exception as exc:
+            logger.warning(
+                "[learner_preferences] weak_points read failed in overview: error_type=%s",
+                type(exc).__name__,
+            )
+            weak_points_unavailable = True
+            raw_weak_entries = []
 
+    errors_unavailable = False
+    unresolved_errors: list[dict[str, Any]] = []
     try:
         all_errors = await memory.list_errors(user_id, document_id=document_id, limit=200)
-        unresolved_errors = [e for e in all_errors if isinstance(e, dict) and not e.get("resolved")]
-    except Exception:
+        unresolved_errors = [
+            e
+            for e in all_errors
+            if isinstance(e, dict) and not e.get("resolved") and not e.get("resolved_at")
+        ]
+    except Exception as exc:
+        logger.warning(
+            "[learner_preferences] error_log read failed in overview: error_type=%s",
+            type(exc).__name__,
+        )
+        errors_unavailable = True
         unresolved_errors = []
 
+    sessions_unavailable = False
+    session_count: int | None = 0
     try:
         session_count = await memory.get_user_session_count(user_id, document_id=document_id)
-    except Exception:
-        session_count = 0
+    except Exception as exc:
+        logger.warning(
+            "[learner_preferences] session_count read failed in overview: error_type=%s",
+            type(exc).__name__,
+        )
+        sessions_unavailable = True
+        session_count = None
 
+    review_schedule_unavailable = False
+    review_state: dict[str, Any] = {}
     try:
-        review_state = await memory.read_bank_state(user_id, _REVIEW_BANK) or {}
-    except Exception:
+        raw_review = await memory.read_bank_state(user_id, _REVIEW_BANK)
+        review_state = raw_review if isinstance(raw_review, dict) else {}
+    except Exception as exc:
+        logger.warning(
+            "[learner_preferences] review_schedule read failed in overview: error_type=%s",
+            type(exc).__name__,
+        )
+        review_schedule_unavailable = True
         review_state = {}
-    review_items = review_state.get("items") if isinstance(review_state.get("items"), dict) else {}
 
-    # Aggregate bounded per-point stats (NEVER exporting user_answer / raw question text!)
-    error_counts: dict[tuple[str | None, str], int] = {}
-    error_last_seen: dict[tuple[str | None, str], str] = {}
-    for err in unresolved_errors:
-        if not isinstance(err, dict):
-            continue
-        gap = (err.get("knowledge_gap") or "").strip()
-        if not gap:
-            continue
-        doc = err.get("document_id")
-        if document_id is not None and doc not in (document_id, None):
-            continue
-        k = (doc, gap)
-        error_counts[k] = error_counts.get(k, 0) + 1
-        ts = str(err.get("timestamp") or "")
-        if ts > error_last_seen.get(k, ""):
-            error_last_seen[k] = ts
+    # Aggregate bounded per-point stats using confirmed concept mapping and SRS effective
+    # schedule replay (NEVER mutating raw events or exporting raw user answers!).
+    error_counts, error_last_seen = aggregate_unresolved_errors(
+        unresolved_errors,
+        concept_state,
+        document_id=document_id,
+    )
+    effective_schedule = (
+        []
+        if (review_schedule_unavailable or controls_unavailable)
+        else _effective_schedule_items(review_state, concept_state)
+    )
+    due_by_point = aggregate_effective_due_dates(
+        effective_schedule,
+        document_id=document_id,
+    )
 
-    due_by_point: dict[tuple[str | None, str], str] = {}
-    for item in review_items.values():
-        if not isinstance(item, dict):
-            continue
-        pt = (item.get("point") or "").strip()
-        if not pt:
-            continue
-        doc = item.get("document_id")
-        if document_id is not None and doc not in (document_id, None):
-            continue
-        due_on = str(item.get("due") or "")
-        k = (doc, pt)
-        if due_on and (k not in due_by_point or due_on < due_by_point[k]):
-            due_by_point[k] = due_on
+    def _build_action_ref(action_doc: str | None, action_pt: str) -> dict[str, Any]:
+        ref: dict[str, Any] = {
+            "document_id": action_doc,
+            "point_id": make_weak_point_id(action_doc, action_pt),
+        }
+        if len(action_pt) <= ACTION_WEAK_POINT_MAX_CHARS:
+            ref["point"] = action_pt
+        return ref
 
     weak_rows: list[dict[str, Any]] = []
     seen_keys: set[tuple[str | None, str]] = set()
-    for entry in raw_weak_entries:
-        if not isinstance(entry, dict):
-            continue
-        pt = (entry.get("point") or "").strip()
-        if not pt:
-            continue
-        doc = entry.get("document_id") if "document_id" in entry else document_id
-        if document_id is not None and doc not in (document_id, None):
-            continue
-        k = (doc, pt)
-        if k in seen_keys:
-            continue
-        seen_keys.add(k)
-        ignored = is_weak_point_ignored(controls, doc, pt)
-        raw_status = str(entry.get("status") or "active")
-        status = "ignored" if ignored else raw_status
-        next_due = due_by_point.get(k)
-        err_cnt = max(int(entry.get("occurrences", 1) or 1), error_counts.get(k, 0))
-        last_seen = str(entry.get("last_seen") or error_last_seen.get(k) or "") or None
+    represented_ignore_keys: set[str] = set()
 
-        if paused:
-            rec_reason = "当前文档已暂停个性化推荐，该知识点暂不参与出题与复习推荐"
-        elif ignored:
-            rec_reason = "你已手动忽略该弱点（保留原学习历史，恢复前不再推荐）"
-        elif raw_status == "resolved":
-            rec_reason = "已在后续练习中解决"
-        elif next_due:
-            rec_reason = f"存在 {err_cnt} 次历史薄弱记录，计划于 {next_due} 到期复习"
-        else:
-            rec_reason = f"近期练习中出现 {err_cnt} 次薄弱记录"
+    if not controls_unavailable:
+        for entry in raw_weak_entries:
+            if not isinstance(entry, dict):
+                continue
+            pt = (entry.get("point") or "").strip()
+            if not pt:
+                continue
+            doc = (
+                normalize_document_id(entry.get("document_id"))
+                if "document_id" in entry
+                else normalize_document_id(document_id)
+            )
+            if document_id is not None and doc not in (document_id, None):
+                continue
+            cid, canonical = resolve_confirmed_point(
+                concept_state,
+                document_id=doc,
+                point=pt,
+            )
+            dedup_key = (doc, cid or canonical)
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
 
-        weak_rows.append(
-            {
-                "point": pt[:200],
-                "document_id": doc,
-                "error_count": err_cnt,
-                "last_seen": last_seen,
-                "status": status,
-                "next_due": next_due,
-                "recommendation_reason": rec_reason,
-            }
-        )
+            matched_rule = _find_matching_ignore_rule(
+                controls,
+                doc,
+                canonical,
+                concept_state=concept_state,
+            )
+            ignored = matched_rule is not None
+            raw_status = str(entry.get("status") or "active")
+            status = "ignored" if ignored else raw_status
 
-    # Also include ignored points that may no longer be in top-20 raw_weak_entries
-    for ig in (controls.get("ignored_weak_points") or {}).values():
-        if not isinstance(ig, dict):
-            continue
-        pt = str(ig.get("point") or "").strip()
-        doc = ig.get("document_id")
-        if not pt:
-            continue
-        if document_id is not None and doc not in (document_id, None):
-            continue
-        k = (doc, pt)
-        if k in seen_keys:
-            continue
-        seen_keys.add(k)
-        weak_rows.append(
-            {
-                "point": pt[:200],
-                "document_id": doc,
-                "error_count": error_counts.get(k, 0),
-                "last_seen": error_last_seen.get(k),
-                "status": "ignored",
-                "next_due": due_by_point.get(k),
-                "recommendation_reason": "你已手动忽略该弱点（保留原学习历史，恢复前不再推荐）",
-            }
-        )
+            if matched_rule is not None:
+                ignore_doc = normalize_document_id(matched_rule.get("document_id"))
+                ignore_pt = str(matched_rule.get("point") or canonical).strip()
+                ignore_scope: str | None = "global" if ignore_doc is None else "document"
+                ignore_document_id = ignore_doc
+                action_ref = _build_action_ref(ignore_doc, ignore_pt)
+                represented_ignore_keys.add(_ignored_point_key(ignore_doc, ignore_pt))
+            else:
+                ignore_scope = None
+                ignore_document_id = None
+                action_ref = _build_action_ref(doc, canonical)
+
+            stat_key = (doc, canonical)
+            next_due = None if review_schedule_unavailable else due_by_point.get(stat_key)
+            raw_occ = entry.get("occurrences")
+            occ = (
+                int(raw_occ)
+                if isinstance(raw_occ, int) and not isinstance(raw_occ, bool) and raw_occ > 0
+                else 1
+            )
+            err_cnt = max(occ, error_counts.get(stat_key, 0))
+            last_seen = str(entry.get("last_seen") or error_last_seen.get(stat_key) or "") or None
+            display_pt, truncated = display_weak_point_text(canonical)
+
+            if paused:
+                rec_reason = "当前文档已暂停个性化推荐，该知识点暂不参与出题与复习推荐"
+            elif ignored:
+                rec_reason = (
+                    "你已全局忽略该弱点（保留原学习历史，恢复前所有文档均不再推荐）"
+                    if ignore_scope == "global"
+                    else "你已手动忽略该弱点（保留原学习历史，恢复前不再推荐）"
+                )
+            elif raw_status == "resolved":
+                rec_reason = "已在后续练习中解决"
+            elif next_due:
+                rec_reason = f"存在 {err_cnt} 次历史薄弱记录，计划于 {next_due} 到期复习"
+            else:
+                rec_reason = f"近期练习中出现 {err_cnt} 次薄弱记录"
+
+            weak_rows.append(
+                {
+                    "point": display_pt,
+                    "display_point": display_pt,
+                    "point_id": make_weak_point_id(doc, canonical),
+                    "point_truncated": truncated,
+                    "document_id": doc,
+                    "source_document_id": doc,
+                    "error_count": err_cnt,
+                    "last_seen": last_seen,
+                    "status": status,
+                    "ignore_scope": ignore_scope,
+                    "ignore_document_id": ignore_document_id,
+                    "action_ref": action_ref,
+                    "next_due": next_due,
+                    "recommendation_reason": rec_reason,
+                }
+            )
+
+        # Also include ignored points not already represented by an active weak-point row
+        if not weak_points_unavailable:
+            for ig_key, ig in (controls.get("ignored_weak_points") or {}).items():
+                if not isinstance(ig, dict):
+                    continue
+                pt = str(ig.get("point") or "").strip()
+                doc = normalize_document_id(ig.get("document_id"))
+                if not pt:
+                    continue
+                canonical_ig_key = _ignored_point_key(doc, pt)
+                if (
+                    ig_key in represented_ignore_keys
+                    or canonical_ig_key in represented_ignore_keys
+                ):
+                    continue
+                if document_id is not None and doc not in (document_id, None):
+                    continue
+                cid, canonical = resolve_confirmed_point(
+                    concept_state,
+                    document_id=doc,
+                    point=pt,
+                )
+                dedup_key = (doc, cid or canonical)
+                if dedup_key in seen_keys:
+                    continue
+                seen_keys.add(dedup_key)
+                stat_key = (doc, canonical)
+                display_pt, truncated = display_weak_point_text(canonical)
+                ignore_scope = "global" if doc is None else "document"
+                weak_rows.append(
+                    {
+                        "point": display_pt,
+                        "display_point": display_pt,
+                        "point_id": make_weak_point_id(doc, canonical),
+                        "point_truncated": truncated,
+                        "document_id": doc,
+                        "source_document_id": doc,
+                        "error_count": (
+                            None if errors_unavailable else error_counts.get(stat_key, 0)
+                        ),
+                        "last_seen": None if errors_unavailable else error_last_seen.get(stat_key),
+                        "status": "ignored",
+                        "ignore_scope": ignore_scope,
+                        "ignore_document_id": doc,
+                        "action_ref": _build_action_ref(doc, pt),
+                        "next_due": (
+                            None if review_schedule_unavailable else due_by_point.get(stat_key)
+                        ),
+                        "recommendation_reason": (
+                            "你已全局忽略该弱点（保留原学习历史，恢复前所有文档均不再推荐）"
+                            if ignore_scope == "global"
+                            else "你已手动忽略该弱点（保留原学习历史，恢复前不再推荐）"
+                        ),
+                    }
+                )
 
     weak_rows = weak_rows[:20]
-    active_cnt = sum(1 for row in weak_rows if row["status"] == "active")
-    ignored_cnt = sum(1 for row in weak_rows if row["status"] == "ignored")
+    active_cnt = (
+        None
+        if (controls_unavailable or weak_points_unavailable)
+        else sum(1 for row in weak_rows if row["status"] == "active")
+    )
+    ignored_cnt = (
+        None
+        if controls_unavailable
+        else sum(1 for row in weak_rows if row["status"] == "ignored")
+    )
+    source_status = {
+        "controls": "unavailable" if controls_unavailable else "available",
+        "preferences": "unavailable" if preferences_unavailable else "available",
+        "weak_points": "unavailable" if weak_points_unavailable else "available",
+        "errors": "unavailable" if errors_unavailable else "available",
+        "sessions": "unavailable" if sessions_unavailable else "available",
+        "review_schedule": "unavailable" if review_schedule_unavailable else "available",
+    }
+    unavailable_sources = [k for k, v in source_status.items() if v == "unavailable"]
+
+    ignored_list: list[dict[str, Any]] = []
+    if not controls_unavailable:
+        for raw_ig in sorted(
+            (controls.get("ignored_weak_points") or {}).values(),
+            key=lambda x: (str(x.get("document_id") or ""), str(x.get("point") or "")),
+        )[:50]:
+            if not isinstance(raw_ig, dict):
+                continue
+            ig_doc = normalize_document_id(raw_ig.get("document_id"))
+            ig_pt = str(raw_ig.get("point") or "").strip()
+            display_pt, truncated = display_weak_point_text(ig_pt)
+            ignored_list.append(
+                {
+                    **copy.deepcopy(raw_ig),
+                    "document_id": ig_doc,
+                    "display_point": display_pt,
+                    "point_id": make_weak_point_id(ig_doc, ig_pt),
+                    "point_truncated": truncated,
+                    "ignore_scope": "global" if ig_doc is None else "document",
+                    "action_ref": _build_action_ref(ig_doc, ig_pt),
+                }
+            )
 
     return {
         "user_id": user_id,
         "document_id": document_id,
         "personalization_paused": paused,
         "controls_unavailable": controls_unavailable,
+        "preferences_unavailable": preferences_unavailable,
+        "degraded": bool(unavailable_sources),
+        "source_status": source_status,
+        "unavailable_sources": unavailable_sources,
         "control_revision": int(controls.get("revision", 0)),
         "preference_revision": pref_view["revision"],
         "learning_data_retained": True,
-        "preferences": pref_view["effective"],
+        "preferences": {} if preferences_unavailable else pref_view["effective"],
         "weak_points": weak_rows,
-        "paused_documents": sorted(paused_document_ids(controls)),
-        "ignored_weak_points": sorted(
-            (controls.get("ignored_weak_points") or {}).values(),
-            key=lambda x: (str(x.get("document_id") or ""), str(x.get("point") or "")),
-        )[:50],
+        "paused_documents": [] if controls_unavailable else sorted(paused_document_ids(controls)),
+        "ignored_weak_points": ignored_list,
         "sources_summary": {
             "session_count": session_count,
-            "unresolved_error_count": len(unresolved_errors),
+            "unresolved_error_count": None if errors_unavailable else len(unresolved_errors),
             "active_weak_count": active_cnt,
             "ignored_weak_count": ignored_cnt,
         },

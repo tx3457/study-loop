@@ -37,6 +37,27 @@ def _parsed_resp(summary: str, key_points: list[str]):
 
 
 class TestCompressionE2(unittest.IsolatedAsyncioTestCase):
+    def test_unenforced_budget_formats_the_full_delta_once(self):
+        turns = tuple(_turn(i, f"问题{i}", f"回答{i}") for i in range(1, 101))
+        for mode in ("off", "shadow"):
+            policy = cc.ContextPolicy.create(
+                capability="structured",
+                provider_identity="https://provider.test/v1",
+                model="m-8k",
+                context_window_tokens=8192,
+                output_tokens=1024,
+                mode=mode,
+            )
+            with self.subTest(mode=mode), patch.object(
+                comp, "_format_turns_for_summary", wraps=comp._format_turns_for_summary
+            ) as render:
+                selected, messages = comp._select_fitting_prefix(
+                    turns, prior_checkpoint=None, policy=policy
+                )
+                self.assertEqual(selected, turns)
+                self.assertIn("回答100", messages[-1]["content"])
+                self.assertEqual(render.call_count, 1)
+
     def test_compression_result_enforces_strict_length_and_item_bounds(self):
         ok = comp.CompressionResult(summary="简明摘要", key_points=["要点A", "要点B"])
         self.assertEqual(ok.summary, "简明摘要")

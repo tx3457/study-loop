@@ -2,7 +2,15 @@ import hashlib
 import json
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from models.grader import GradingReport, QuestionGrade
 from models.quiz import Question
@@ -162,6 +170,8 @@ class SessionStartRequest(BaseModel):
     user_id: str = Field(default="default_user", min_length=1, max_length=128)
     learning_path_source: LearningPathQuizSource | None = None
 
+    _legacy_omitted_explicit_fields: tuple[str, ...] = PrivateAttr(default=())
+
     @field_validator("document_id", "user_id")
     @classmethod
     def reject_blank_text(cls, value: str) -> str:
@@ -174,6 +184,67 @@ class SessionStartRequest(BaseModel):
     @classmethod
     def normalize_description(cls, value: str) -> str:
         return value.strip()
+
+    @model_validator(mode="after")
+    def normalize_explicit_selection(self):
+        omitted_flags: list[str] = []
+        if self.difficulty_explicit is None:
+            omitted_flags.append("difficulty_explicit")
+        if self.type_explicit is None:
+            omitted_flags.append("type_explicit")
+        self._legacy_omitted_explicit_fields = tuple(omitted_flags)
+        difficulty_explicit, type_explicit = self.resolved_explicit_selection()
+        object.__setattr__(self, "difficulty_explicit", difficulty_explicit)
+        object.__setattr__(self, "type_explicit", type_explicit)
+        return self
+
+    def resolved_explicit_selection(self) -> tuple[bool, bool]:
+        """Return ``(difficulty_explicit, type_explicit)`` using one shared rule."""
+        difficulty_explicit = (
+            self.difficulty_explicit
+            if self.difficulty_explicit is not None
+            else ("difficulty" in self.model_fields_set)
+        )
+        type_explicit = (
+            self.type_explicit
+            if self.type_explicit is not None
+            else ("type" in self.model_fields_set)
+        )
+        return bool(difficulty_explicit), bool(type_explicit)
+
+    def normalized_start_intent(self) -> dict[str, object]:
+        """Normalized quiz-start intent shared by fingerprinting and generation.
+
+        Always encodes resolved boolean ``difficulty_explicit`` and
+        ``type_explicit`` so omitting ``difficulty``/``type`` stays distinct
+        from explicitly passing ``medium``/``choice`` without relying on
+        post-default ``model_fields_set``.
+        """
+        difficulty_explicit, type_explicit = self.resolved_explicit_selection()
+        payload = self.model_dump(mode="json", exclude_none=True)
+        payload["difficulty_explicit"] = difficulty_explicit
+        payload["type_explicit"] = type_explicit
+        return payload
+
+    def legacy_start_request_payload(self) -> dict[str, object] | None:
+        """Pre-normalization hash payload for legacy receipts without explicit flags.
+
+        Pre-normalization receipts stored only the SHA-256 digest of the
+        default-filled request body with ``None`` explicit flags excluded.
+        Because that one-way digest cannot be inverted to recover whether a
+        historical caller omitted ``difficulty``/``type`` or passed
+        ``medium``/``choice`` explicitly, this fallback applies only when
+        replaying an existing legacy receipt for a request that omitted at
+        least one explicit flag; all newly created receipts hash
+        :meth:`normalized_start_intent`.
+        """
+        if not self._legacy_omitted_explicit_fields:
+            return None
+        return self.model_dump(
+            mode="json",
+            exclude=set(self._legacy_omitted_explicit_fields),
+            exclude_none=True,
+        )
 
 
 class QuestionView(BaseModel):

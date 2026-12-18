@@ -92,6 +92,8 @@ _MEMORY_COMMIT_SHUTDOWN_DRAIN_TIMEOUT_ENV = (
     "MEMORY_COMMIT_SHUTDOWN_DRAIN_TIMEOUT_SECONDS"
 )
 _MEMORY_COMMIT_SHUTDOWN_DRAIN_TIMEOUT_SECONDS = 15.0
+_MEMORY_SNAPSHOT_WAIT_TIMEOUT_ENV = "MEMORY_SNAPSHOT_WAIT_TIMEOUT_SECONDS"
+_MEMORY_SNAPSHOT_WAIT_TIMEOUT_SECONDS = 5.0
 _WRONG_QUESTION_SOURCE_PREFIX = "wrong-question:"
 _STORE_LOCK = threading.RLock()
 _MEMORY_COMMIT_LIFECYCLE_LOCK = threading.RLock()
@@ -928,28 +930,9 @@ def _canonicalize_active_weak_points(
     concept_state: dict | None,
 ) -> list[tuple[str | None, str]]:
     """Collapse active weak points that share a confirmed same-document concept alias."""
-    from services.concept_identity import resolve_confirmed_point
+    from services.memory_weak_points import canonicalize_active_weak_points
 
-    seen: set[tuple[str | None, str]] = set()
-    out: list[tuple[str | None, str]] = []
-    for entry in entries:
-        if not isinstance(entry, dict) or entry.get("status") == "resolved":
-            continue
-        raw_point = entry.get("point")
-        if not isinstance(raw_point, str) or not raw_point.strip():
-            continue
-        entry_doc = entry.get("document_id")
-        cid, canonical = resolve_confirmed_point(
-            concept_state,
-            document_id=entry_doc,
-            point=raw_point,
-        )
-        dedup_key = (entry_doc, cid or canonical)
-        if dedup_key in seen:
-            continue
-        seen.add(dedup_key)
-        out.append((entry_doc, canonical))
-    return out
+    return canonicalize_active_weak_points(entries, concept_state)
 
 
 async def get_weak_points(user_id: str, document_id: str | None = None) -> list[str]:
@@ -1067,7 +1050,7 @@ async def get_scoped_weak_point_entries(
     *,
     global_only: bool = False,
 ) -> list[dict] | None:
-    """Return recency-ordered active weak points with document vs legacy provenance.
+    """Return recency-ordered active weak points with document provenance, counts, and recency.
 
     Returns ``None`` when the user has no ``weak_points`` bank state at all.
     When ``document_id`` is given, returns that document's active points plus
@@ -1075,31 +1058,20 @@ async def get_scoped_weak_point_entries(
     ``global_only`` is true (and ``document_id`` is None), returns only
     unscoped legacy points so per-document points never leak into global views.
     """
+    from services.memory_weak_points import build_scoped_weak_point_entries
+
     await _maybe_migrate_legacy(user_id)
     state = await read_bank_state(user_id, "weak_points")
     if state is None:
         return None
     points = state.get("points", [])
-    ordered = sorted(
-        points,
-        key=lambda e: e.get("last_seen") or e.get("ts", ""),
-        reverse=True,
-    )
     concept_state = await _read_concept_state_safe(user_id)
-    entries: list[dict] = []
-    for entry_doc, canonical in _canonicalize_active_weak_points(ordered, concept_state):
-        if document_id is not None:
-            if entry_doc not in (document_id, None):
-                continue
-            source = "document" if entry_doc == document_id else "legacy"
-        elif global_only:
-            if entry_doc is not None:
-                continue
-            source = "legacy"
-        else:
-            source = "document" if entry_doc is not None else "legacy"
-        entries.append({"point": canonical, "source": source})
-    return entries
+    return build_scoped_weak_point_entries(
+        points,
+        concept_state,
+        document_id=document_id,
+        global_only=global_only,
+    )
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -2445,37 +2417,79 @@ async def update_semantic_memory(user_id: str, report: GradingReport, document_i
     _update_semantic_memory_sync(user_id, report, document_id)
 
 
-async def persist_memory_snapshot() -> bool:
-    """把当前 InMemoryStore 原子落盘；PostgreSQL 后端自动 no-op。"""
-    from services.memory_persist import persist_snapshot
-
-    try:
-        return await persist_snapshot()
-    except Exception as exc:
-        logger.warning(
-            "[memory] persist snapshot 失败（保留进程内状态）: error_type=%s",
-            type(exc).__name__,
+def _memory_snapshot_wait_timeout_seconds() -> float:
+    raw_env = os.getenv(_MEMORY_SNAPSHOT_WAIT_TIMEOUT_ENV)
+    if raw_env is not None and raw_env.strip():
+        try:
+            value = float(raw_env)
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"{_MEMORY_SNAPSHOT_WAIT_TIMEOUT_ENV} must be a non-negative number"
+            ) from None
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(
+                f"{_MEMORY_SNAPSHOT_WAIT_TIMEOUT_ENV} must be a non-negative number"
+            )
+        return value
+    value = float(_MEMORY_SNAPSHOT_WAIT_TIMEOUT_SECONDS)
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(
+            f"{_MEMORY_SNAPSHOT_WAIT_TIMEOUT_ENV} must be a non-negative number"
         )
+    return value
+
+
+def _notify_snapshot_coordinator() -> None:
+    from services.memory_snapshot_coordinator import snapshot_coordinator
+
+    snapshot_coordinator.notify_commits_changed()
+
+
+async def persist_memory_snapshot(
+    *,
+    wait_timeout_seconds: float | None = None,
+    strict: bool = False,
+) -> bool:
+    """Flush local state, optionally propagating the specific persistence failure."""
+    from services.memory_persist import SnapshotPersistenceError, persist_snapshot_detailed
+
+    if DATABASE_URL:
         return False
+    timeout = (
+        _memory_snapshot_wait_timeout_seconds()
+        if wait_timeout_seconds is None
+        else float(wait_timeout_seconds)
+    )
+    try:
+        result = await persist_snapshot_detailed(wait_timeout_seconds=timeout)
+    except Exception as exc:
+        if strict:
+            raise
+        logger.warning("Snapshot failed: error_type=%s", type(exc).__name__)
+        return False
+    if strict and not result.persisted:
+        raise SnapshotPersistenceError(
+            result.status, f"learner-memory snapshot was not persisted ({result.status})"
+        ) from result.error
+    return result.persisted
 
 
 async def ensure_durable_memory_persistence(
     *,
     persist_fn: Callable[[], Awaitable[bool]] | None = None,
 ) -> None:
-    """Enforce backend-appropriate durable persistence before confirming a write.
+    """Require a confirmed local flush. PostgreSQL persists each Store operation."""
+    from services.memory_persist import SnapshotPersistenceError
 
-    Local InMemoryStore mode requires a confirmed snapshot flush (True).
-    PostgreSQL mode relies on the Store write itself succeeding, where the
-    local snapshot helper legitimately returns False (no-op).
-    """
-    fn = persist_memory_snapshot if persist_fn is None else persist_fn
-    snapshot_written = await fn()
-    if not DATABASE_URL and not snapshot_written:
-        raise RuntimeError("learner-memory snapshot was not persisted")
+    saved = await persist_memory_snapshot(strict=True) if persist_fn is None else await persist_fn()
+    if not DATABASE_URL and not saved:
+        raise SnapshotPersistenceError(
+            "persistence_failed", "learner-memory snapshot was not persisted"
+        )
 
 
-def _prune_finished_commit_tasks_unlocked() -> None:
+def _prune_finished_commit_tasks_unlocked() -> bool:
+    had_mutating = bool(_MUTATING_MEMORY_COMMITS)
     for task_set in (
         _ACTIVE_MEMORY_COMMITS,
         _BACKGROUND_MEMORY_COMMITS,
@@ -2494,16 +2508,18 @@ def _prune_finished_commit_tasks_unlocked() -> None:
             _ACTIVE_MEMORY_COMMIT_EVENTS.pop(token, None)
             _MUTATING_MEMORY_COMMITS.discard(token)
             _ACTIVE_MEMORY_COMMIT_SPECS.pop(token, None)
+    return had_mutating and not _MUTATING_MEMORY_COMMITS
 
 
 def start_memory_commits() -> None:
     """Open a fresh memory-commit lifecycle; never reopen while timed-out commits still run."""
     global _MEMORY_COMMITS_ACCEPTING
+    notify = False
     with _MEMORY_COMMIT_LIFECYCLE_LOCK:
-        _prune_finished_commit_tasks_unlocked()
+        notify = _prune_finished_commit_tasks_unlocked()
         if _MEMORY_COMMITS_ACCEPTING:
-            return
-        if (
+            pass
+        elif (
             _ACTIVE_MEMORY_COMMITS
             or _BACKGROUND_MEMORY_COMMITS
             or _BACKGROUND_STORE_IO
@@ -2513,7 +2529,10 @@ def start_memory_commits() -> None:
             raise MemoryCommitShuttingDownError(
                 "learner-memory commits are still draining from a previous shutdown"
             )
-        _MEMORY_COMMITS_ACCEPTING = True
+        else:
+            _MEMORY_COMMITS_ACCEPTING = True
+    if notify:
+        _notify_snapshot_coordinator()
 
 
 def _reset_memory_commit_lifecycle_for_tests() -> None:
@@ -2529,6 +2548,7 @@ def _reset_memory_commit_lifecycle_for_tests() -> None:
             or _MUTATING_MEMORY_COMMITS
         ):
             _MEMORY_COMMITS_ACCEPTING = True
+    _notify_snapshot_coordinator()
 
 
 def is_accepting_memory_commits() -> bool:
@@ -2544,11 +2564,16 @@ def has_incomplete_memory_commits() -> bool:
 
 
 def _mark_memory_commit_mutating(token: object, active: bool) -> None:
+    notify = False
     with _MEMORY_COMMIT_LIFECYCLE_LOCK:
         if active:
             _MUTATING_MEMORY_COMMITS.add(token)
         else:
+            had_token = token in _MUTATING_MEMORY_COMMITS
             _MUTATING_MEMORY_COMMITS.discard(token)
+            notify = had_token and not _MUTATING_MEMORY_COMMITS
+    if notify:
+        _notify_snapshot_coordinator()
 
 
 @asynccontextmanager
@@ -2569,10 +2594,15 @@ async def track_memory_commit(*, pending_spec: dict | None = None):
         yield token
     finally:
         done_event.set()
+        notify = False
         with _MEMORY_COMMIT_LIFECYCLE_LOCK:
             _ACTIVE_MEMORY_COMMIT_EVENTS.pop(token, None)
+            had_token = token in _MUTATING_MEMORY_COMMITS
             _MUTATING_MEMORY_COMMITS.discard(token)
+            notify = had_token and not _MUTATING_MEMORY_COMMITS
             _ACTIVE_MEMORY_COMMIT_SPECS.pop(token, None)
+        if notify:
+            _notify_snapshot_coordinator()
 
 
 def _serialize_learning_memory_commit_spec(
@@ -2633,12 +2663,17 @@ async def _complete_memory_commit(
             _ACTIVE_MEMORY_COMMIT_SPECS[task] = copy.deepcopy(pending_spec)
 
         def on_active_done(completed: asyncio.Task) -> None:
+            notify = False
             with _MEMORY_COMMIT_LIFECYCLE_LOCK:
                 _ACTIVE_MEMORY_COMMITS.discard(completed)
                 _ACTIVE_TASK_MUTATING_TOKENS.pop(completed, None)
                 if mutating_token is not None:
+                    had_token = mutating_token in _MUTATING_MEMORY_COMMITS
                     _MUTATING_MEMORY_COMMITS.discard(mutating_token)
+                    notify = had_token and not _MUTATING_MEMORY_COMMITS
                 _ACTIVE_MEMORY_COMMIT_SPECS.pop(completed, None)
+            if notify:
+                _notify_snapshot_coordinator()
 
         task.add_done_callback(on_active_done)
 

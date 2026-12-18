@@ -15,19 +15,49 @@
 
 路径 env MEMORY_SNAPSHOT_PATH（默认 ./.memory_snapshot.json，已加入 .gitignore）。
 """
-import asyncio
 import copy
 import json
 import logging
 import os
-import tempfile
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
 from langgraph.store.memory import InMemoryStore
+
+from services.memory_snapshot_coordinator import (
+    SnapshotPersistenceError,
+    SnapshotSaveResult,
+    SnapshotSaveStatus,
+    atomic_write_text,
+    fsync_directory,
+    snapshot_coordinator,
+)
+
+__all__ = [
+    "SnapshotIntegrityError",
+    "SnapshotLoadResult",
+    "SnapshotPersistenceError",
+    "SnapshotSaveResult",
+    "SnapshotSaveStatus",
+    "atomic_write_text",
+    "clear_pending_commits",
+    "fsync_directory",
+    "load_pending_commits",
+    "load_snapshot",
+    "load_snapshot_detailed",
+    "pending_commits_path",
+    "persist_snapshot",
+    "persist_snapshot_detailed",
+    "save_pending_commits",
+    "save_snapshot",
+    "save_snapshot_detailed",
+    "snapshot_coordinator",
+    "snapshot_path",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -89,87 +119,148 @@ def _all_items(store, namespace: tuple) -> list:
         offset += len(batch)
 
 
-def save_snapshot(path: str | None = None) -> bool:
-    """导出 InMemoryStore 全量数据到 JSON（原子写）。返回是否实际写入。"""
-    if not _is_inmemory():
-        return False
-    with _SNAPSHOT_LOCK:
-        return _save_snapshot_unlocked(path)
-
-
-def _save_snapshot_unlocked(path: str | None = None) -> bool:
+def _dump_and_write_snapshot(
+    resolved_path: str,
+    mark_dump_started: Callable[[int], None],
+) -> SnapshotSaveResult:
     # 延迟导入避免与 memory.py 的模块级循环依赖。通过模块属性读取 memory.store，
     # 确保 load_snapshot 发布新 Store 后始终访问最新实例。
     import services.memory as memory
 
-    if memory.has_incomplete_memory_commits():
-        logger.warning(
-            "[memory_persist] skipped snapshot while learner-memory commit is mid-flight"
-        )
-        return False
+    with _SNAPSHOT_LOCK:
+        if memory.has_incomplete_memory_commits():
+            logger.warning(
+                "[memory_persist] deferred snapshot while learner-memory commit is mid-flight"
+            )
+            return SnapshotSaveResult(status="deferred_mid_commit")
 
-    path = path or snapshot_path()
-    try:
-        with memory._STORE_LOCK:
-            if memory.has_incomplete_memory_commits():
-                logger.warning(
-                    "[memory_persist] skipped snapshot while learner-memory commit is mid-flight"
-                )
-                return False
-            current_store = memory.store
-            items: list[dict] = []
-            for ns in _all_namespaces(current_store):
-                for it in _all_items(current_store, ns):
-                    items.append(
-                        {
-                            "ns": list(it.namespace),
-                            "key": it.key,
-                            "value": copy.deepcopy(it.value),
-                        }
-                    )
-            if memory.has_incomplete_memory_commits():
-                logger.warning(
-                    "[memory_persist] aborted snapshot because a commit was active during dump"
-                )
-                return False
-        # 值在写入 Store 时也会 deepcopy；拿到独立副本后即可释放锁，避免
-        # JSON 编码大快照时阻塞事件循环里的下一次记忆写入。
-        serialized = json.dumps(
-            {"version": _SNAPSHOT_VERSION, "items": items},
-            ensure_ascii=False,
-        )
-    except Exception as e:
-        logger.warning(
-            "[memory_persist] dump store failed: error_type=%s",
-            type(e).__name__,
-        )
-        return False
-
-    try:
-        directory = os.path.dirname(path) or "."
-        os.makedirs(directory, exist_ok=True)
-        # 原子写：同目录临时文件 + os.replace（rename 原子，崩溃时旧快照不被腐坏）
-        fd, tmp = tempfile.mkstemp(dir=directory, prefix=".memsnap_", suffix=".tmp")
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(serialized)
-            os.replace(tmp, path)
-        finally:
-            if os.path.exists(tmp):
-                os.remove(tmp)
-        logger.info("[memory_persist] saved items count=%d", len(items))
-        return True
-    except Exception as e:
-        logger.warning(
-            "[memory_persist] save_snapshot failed: error_type=%s",
-            type(e).__name__,
-        )
-        return False
+            with memory._STORE_LOCK:
+                if memory.has_incomplete_memory_commits():
+                    logger.warning(
+                        "[memory_persist] deferred snapshot while learner-memory commit is mid-flight"
+                    )
+                    return SnapshotSaveResult(status="deferred_mid_commit")
+                current_store = memory.store
+                mark_dump_started(id(current_store))
+                items: list[dict] = []
+                for ns in _all_namespaces(current_store):
+                    for it in _all_items(current_store, ns):
+                        items.append(
+                            {
+                                "ns": list(it.namespace),
+                                "key": it.key,
+                                "value": copy.deepcopy(it.value),
+                            }
+                        )
+                if memory.has_incomplete_memory_commits():
+                    logger.warning(
+                        "[memory_persist] aborted snapshot because a commit became active during dump"
+                    )
+                    return SnapshotSaveResult(status="deferred_mid_commit")
+            # 值在写入 Store 时也会 deepcopy；拿到独立副本后即可释放锁，避免
+            # JSON 编码大快照时阻塞事件循环里的下一次记忆写入。
+            serialized = json.dumps(
+                {"version": _SNAPSHOT_VERSION, "items": items},
+                ensure_ascii=False,
+            )
+        except Exception as exc:
+            logger.warning(
+                "[memory_persist] dump store failed: error_type=%s",
+                type(exc).__name__,
+            )
+            return SnapshotSaveResult(
+                status="io_error",
+                error_type=type(exc).__name__,
+                error=exc,
+            )
+
+        try:
+            atomic_write_text(
+                resolved_path,
+                serialized,
+                prefix=".memsnap_",
+                suffix=".tmp",
+            )
+            logger.info("[memory_persist] saved items count=%d", len(items))
+            return SnapshotSaveResult(status="written", item_count=len(items))
+        except Exception as exc:
+            logger.warning(
+                "[memory_persist] save_snapshot failed: error_type=%s",
+                type(exc).__name__,
+            )
+            return SnapshotSaveResult(
+                status="io_error",
+                error_type=type(exc).__name__,
+                error=exc,
+            )
 
 
-async def persist_snapshot(path: str | None = None) -> bool:
-    """在线程中串行刷新快照，避免阻塞 FastAPI 事件循环。"""
-    return await asyncio.to_thread(save_snapshot, path)
+def save_snapshot_detailed(
+    path: str | None = None,
+    *,
+    wait_timeout_seconds: float = 0.0,
+) -> SnapshotSaveResult:
+    """导出 InMemoryStore 全量数据到 JSON，显式区分 PG 跳过、并发暂缓、合并写入与真实 I/O 错误。"""
+    if not _is_inmemory():
+        return SnapshotSaveResult(status="skipped_postgres")
+
+    import services.memory as memory
+
+    resolved = path or snapshot_path()
+    return snapshot_coordinator.save_sync(
+        resolved,
+        has_incomplete_commits=memory.has_incomplete_memory_commits,
+        current_store_id=lambda: id(memory.store),
+        dump_and_write=lambda mark_started: _dump_and_write_snapshot(resolved, mark_started),
+        wait_timeout_seconds=wait_timeout_seconds,
+    )
+
+
+def save_snapshot(
+    path: str | None = None,
+    *,
+    wait_timeout_seconds: float = 0.0,
+) -> bool:
+    """导出 InMemoryStore 全量数据到 JSON（原子写 + fsync）。返回是否已确认落盘。"""
+    return save_snapshot_detailed(
+        path,
+        wait_timeout_seconds=wait_timeout_seconds,
+    ).persisted
+
+
+async def persist_snapshot_detailed(
+    path: str | None = None,
+    *,
+    wait_timeout_seconds: float = 0.0,
+) -> SnapshotSaveResult:
+    """异步协调并发快照并在线程中执行落盘，等待期间不持有存储锁、不做忙等。"""
+    if not _is_inmemory():
+        return SnapshotSaveResult(status="skipped_postgres")
+
+    import services.memory as memory
+
+    resolved = path or snapshot_path()
+    return await snapshot_coordinator.save_async(
+        resolved,
+        has_incomplete_commits=memory.has_incomplete_memory_commits,
+        current_store_id=lambda: id(memory.store),
+        dump_and_write=lambda mark_started: _dump_and_write_snapshot(resolved, mark_started),
+        wait_timeout_seconds=wait_timeout_seconds,
+    )
+
+
+async def persist_snapshot(
+    path: str | None = None,
+    *,
+    wait_timeout_seconds: float = 0.0,
+) -> bool:
+    """在线程中协调并刷新快照，避免阻塞 FastAPI 事件循环。"""
+    result = await persist_snapshot_detailed(
+        path,
+        wait_timeout_seconds=wait_timeout_seconds,
+    )
+    return result.persisted
 
 
 def _validate_snapshot_payload(payload: object) -> list[tuple[tuple[str, ...], str, dict]]:
@@ -318,6 +409,7 @@ def load_snapshot_detailed(path: str | None = None) -> SnapshotLoadResult:
 
         with memory._STORE_LOCK:
             memory.store = staged
+        snapshot_coordinator.invalidate_path(resolved)
 
         status: Literal["loaded_empty", "loaded"] = (
             "loaded_empty" if restored == 0 else "loaded"
@@ -464,16 +556,7 @@ def save_pending_commits(
             "pending_commits": merged,
         }
         serialized = json.dumps(payload, ensure_ascii=False)
-        directory = os.path.dirname(target) or "."
-        os.makedirs(directory, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=directory, prefix=".mempend_", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(serialized)
-            os.replace(tmp, target)
-        finally:
-            if os.path.exists(tmp):
-                os.remove(tmp)
+        atomic_write_text(target, serialized, prefix=".mempend_", suffix=".tmp")
         logger.warning(
             "[memory_persist] saved pending shutdown commits count=%d",
             len(merged),

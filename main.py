@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 
@@ -71,6 +72,25 @@ async def _start_memory_commits():
     from services.memory import start_memory_commits
 
     start_memory_commits()
+
+
+async def _initialize_postgres_schemas():
+    """Initialize required PostgreSQL business schemas once at startup."""
+    from services.postgres_readiness import initialize_postgres_schemas
+    from services.storage_readiness import (
+        _configured_database_url,
+        storage_readiness_checker,
+    )
+
+    database_url = _configured_database_url()
+    if database_url is None:
+        return
+    initialized = await asyncio.to_thread(
+        initialize_postgres_schemas,
+        database_url_loader=lambda: database_url,
+    )
+    if initialized:
+        storage_readiness_checker.clear_cache()
 
 
 async def _load_memory_snapshot():
@@ -191,6 +211,7 @@ async def lifespan(_app: FastAPI):
         # 页面放到本机以外却没设令牌，同样拒绝启动。
         require_token_for_remote_origins(_TRUSTED_ORIGINS, token_enabled=auth_enabled())
         await _start_vectorstore_io()
+        await _initialize_postgres_schemas()
         await _start_memory_commits()
         await _load_memory_snapshot()
         memory_snapshot_loaded = True

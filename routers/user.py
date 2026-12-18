@@ -12,7 +12,9 @@ from services.concept_identity import (
 )
 from services.idempotency import normalize_idempotency_key
 from services.learner_preferences import (
+    LearnerMemoryValidationError,
     build_memory_overview,
+    get_memory_controls_fail_closed,
     parse_preference_draft,
     resolve_effective_preferences,
     update_declared_preferences,
@@ -24,6 +26,7 @@ from services.learning_strategy import (
     skip_plan_item,
 )
 from services.memory import get_user_profile, get_user_sessions
+from services.memory_weak_points import ACTION_WEAK_POINT_MAX_CHARS, WEAK_POINT_ID_PATTERN
 from services.srs import get_due_review_items
 from services.vectorstore import NotFoundError, ensure_document_available
 
@@ -51,13 +54,15 @@ class WeakPointRef(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     document_id: str | None = Field(default=None, min_length=1, max_length=512)
-    point: str = Field(min_length=1, max_length=512)
+    point: str | None = Field(default=None, min_length=1, max_length=ACTION_WEAK_POINT_MAX_CHARS)
+    point_id: str | None = Field(default=None, pattern=WEAK_POINT_ID_PATTERN)
 
 
 class MemoryControlsPatchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     expected_revision: int = Field(ge=0)
+    expected_preference_revision: int | None = Field(default=None, ge=0)
     pause_document_id: str | None = Field(default=None, min_length=1, max_length=512)
     resume_document_id: str | None = Field(default=None, min_length=1, max_length=512)
     ignore_weak_points: list[WeakPointRef] = Field(default_factory=list, max_length=50)
@@ -109,6 +114,12 @@ async def due_reviews(
     what updates the schedule, not looking at it.
     """
     user_id = require_own_subject(user_id, subject)
+    _, controls_unavailable = await get_memory_controls_fail_closed(user_id)
+    if controls_unavailable:
+        raise HTTPException(
+            status_code=503,
+            detail="记忆控制状态暂不可用，无法加载复习安排",
+        )
     items = await get_due_review_items(user_id, document_id, limit=limit)
     return {"items": items, "total": len(items)}
 
@@ -184,6 +195,19 @@ async def put_memory_controls(
     """管理记忆控制：暂停/恢复文档个性化、忽略/恢复单个弱点、清除主动偏好（保留学习历史）。"""
     user_id = require_own_subject(user_id, subject)
     key = normalize_idempotency_key(idempotency_key)
+    if req.clear_explicit_preferences_scope is not None:
+        if not key:
+            raise LearnerMemoryValidationError(
+                "清除显式偏好必须提供有效的 Idempotency-Key 请求头"
+            )
+        if req.expected_preference_revision is None:
+            raise LearnerMemoryValidationError(
+                "清除显式偏好必须提供 expected_preference_revision"
+            )
+    elif req.expected_preference_revision is not None:
+        raise LearnerMemoryValidationError(
+            "仅在清除显式偏好时使用 expected_preference_revision"
+        )
     if req.pause_document_id:
         await _verify_owned_document(req.pause_document_id, user_id)
     if req.clear_explicit_preferences_scope == "document" and req.clear_document_id:
@@ -194,6 +218,7 @@ async def put_memory_controls(
     return await update_memory_controls(
         user_id,
         expected_revision=req.expected_revision,
+        expected_preference_revision=req.expected_preference_revision,
         pause_document_id=req.pause_document_id,
         resume_document_id=req.resume_document_id,
         ignore_weak_points=[ref.model_dump() for ref in req.ignore_weak_points],
@@ -201,6 +226,7 @@ async def put_memory_controls(
         clear_explicit_preferences_scope=req.clear_explicit_preferences_scope,
         clear_document_id=req.clear_document_id,
         idempotency_key=key,
+        require_clear_guards=True,
     )
 
 

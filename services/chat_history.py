@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -22,11 +23,11 @@ import secrets
 import sqlite3
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Awaitable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, TypeVar
 
 from dotenv import load_dotenv
 
@@ -324,6 +325,10 @@ class ChatHistoryStore:
     def is_postgres(self) -> bool:
         return bool(self._database_url)
 
+    @property
+    def lease_seconds(self) -> float:
+        return self._lease_seconds
+
     def _ph(self, count: int = 1) -> str:
         token = "%s" if self.is_postgres else "?"
         return ", ".join([token] * count)
@@ -335,9 +340,11 @@ class ChatHistoryStore:
         if self.is_postgres:
             import psycopg
 
+            from services.postgres_readiness import postgres_connection_options
+
             options = (
+                f"{postgres_connection_options(self._database_url, self._postgres_statement_timeout_ms)} "
                 f"-c lock_timeout={self._postgres_lock_timeout_ms}ms "
-                f"-c statement_timeout={self._postgres_statement_timeout_ms}ms "
                 f"-c tcp_user_timeout={self._postgres_tcp_user_timeout_ms}"
             )
             return psycopg.connect(
@@ -465,7 +472,16 @@ class ChatHistoryStore:
 
     def _track_background_worker(self, task: asyncio.Task) -> None:
         self._background_workers.add(task)
-        task.add_done_callback(self._background_workers.discard)
+
+        def _on_done(completed: asyncio.Task) -> None:
+            self._background_workers.discard(completed)
+            if not completed.cancelled():
+                try:
+                    completed.exception()
+                except Exception:
+                    pass
+
+        task.add_done_callback(_on_done)
 
     async def _drain_cancelled_worker(self, worker: asyncio.Task, *, deadline: float | None = None) -> tuple[bool, Any]:
         remaining = (
@@ -752,7 +768,7 @@ class ChatHistoryStore:
                     "lease_expired",
                     "当前请求租约已过期，无法续租，请重新发送",
                 )
-            new_expires_at = now + self._lease_seconds
+            new_expires_at = max(float(pending_expires_at), now + self._lease_seconds)
             conn.execute(
                 f"""
                 UPDATE {_CONVERSATIONS_TABLE}
@@ -1467,6 +1483,179 @@ class ChatHistoryStore:
                 checkpoint=checkpoint,
             )
         )
+
+
+_T = TypeVar("_T")
+
+
+class ChatTurnLeaseKeeper:
+    """Keep a fenced ``ChatTurnClaim`` alive across slow phases via ``renew_turn``.
+
+    Combines periodic background heartbeats with serialized phase-boundary
+    ``renew_now()`` calls. Any renewal failure records ownership loss, cancels
+    the active guarded await promptly, and stops stale commits. Exiting the
+    context always cancels and reaps all internal tasks.
+    """
+
+    def __init__(
+        self,
+        store: ChatHistoryStore,
+        claim: ChatTurnClaim,
+        *,
+        interval_seconds: float | None = None,
+    ) -> None:
+        self._store = store
+        self._claim = claim
+        lease_window = float(
+            getattr(store, "lease_seconds", getattr(store, "_lease_seconds", 120.0))
+        )
+        if interval_seconds is not None:
+            if not math.isfinite(interval_seconds) or interval_seconds <= 0:
+                raise ValueError("interval_seconds must be positive")
+            self._interval_seconds = interval_seconds
+        else:
+            self._interval_seconds = max(0.001, min(lease_window / 3.0, 30.0))
+        self._renew_lock = asyncio.Lock()
+        self._stop_event = asyncio.Event()
+        self._lost_event = asyncio.Event()
+        self._lost_error: Exception | None = None
+        self._task: asyncio.Task[None] | None = None
+        self.renew_count: int = 0
+
+    @property
+    def claim(self) -> ChatTurnClaim:
+        return self._claim
+
+    @property
+    def lost_error(self) -> Exception | None:
+        return self._lost_error
+
+    def raise_if_lost(self) -> None:
+        if self._lost_error is not None:
+            raise self._lost_error
+
+    def _mark_lost(self, exc: Exception) -> None:
+        if self._lost_error is None:
+            self._lost_error = exc
+        self._lost_event.set()
+
+    async def renew_now(self) -> ChatTurnClaim:
+        """Perform one serialized, lock-verified lease renewal via ``store.renew_turn``."""
+        async with self._renew_lock:
+            if self._lost_error is not None:
+                raise self._lost_error
+            if self._stop_event.is_set():
+                return self._claim
+            try:
+                renewed = await self._store.renew_turn(self._claim)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._mark_lost(exc)
+                raise
+            if renewed is None:
+                exc = ChatHistoryConflictError(
+                    "conversation_busy",
+                    "当前请求租约已失效，无法续租，请重新发送",
+                )
+                self._mark_lost(exc)
+                raise exc
+            self._claim = renewed
+            self.renew_count += 1
+            return renewed
+
+    async def _heartbeat_loop(self) -> None:
+        while not self._stop_event.is_set() and self._lost_error is None:
+            try:
+                await asyncio.wait_for(
+                    self._stop_event.wait(),
+                    timeout=self._interval_seconds,
+                )
+                return
+            except asyncio.TimeoutError:
+                pass
+            if self._stop_event.is_set() or self._lost_error is not None:
+                return
+            try:
+                await self.renew_now()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return
+
+    async def start(self) -> "ChatTurnLeaseKeeper":
+        if self._task is None and not self._stop_event.is_set():
+            self._task = asyncio.create_task(self._heartbeat_loop())
+        return self
+
+    async def stop(self) -> None:
+        self._stop_event.set()
+        task = self._task
+        self._task = None
+        if task is None:
+            return
+        if not task.done():
+            task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            if not task.done():
+                raise
+        except Exception:
+            pass
+
+    async def __aenter__(self) -> "ChatTurnLeaseKeeper":
+        return await self.start()
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        await self.stop()
+
+    async def run(self, awaitable: Awaitable[_T]) -> _T:
+        """Await ``awaitable`` while aborting immediately if lease ownership is lost."""
+        if self._lost_error is not None:
+            if inspect.iscoroutine(awaitable):
+                awaitable.close()
+            raise self._lost_error
+
+        op_task: asyncio.Task[_T] = asyncio.ensure_future(awaitable)
+        lost_waiter: asyncio.Task[bool] = asyncio.create_task(self._lost_event.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {op_task, lost_waiter},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if op_task in done:
+                if self._lost_error is not None:
+                    if not op_task.cancelled():
+                        try:
+                            op_task.exception()
+                        except BaseException:
+                            pass
+                    raise self._lost_error
+                return op_task.result()
+
+            op_task.cancel()
+            try:
+                await op_task
+            except BaseException:
+                pass
+            assert self._lost_error is not None
+            raise self._lost_error
+        except BaseException:
+            if not op_task.done():
+                op_task.cancel()
+                try:
+                    await op_task
+                except BaseException:
+                    pass
+            raise
+        finally:
+            if not lost_waiter.done():
+                lost_waiter.cancel()
+            try:
+                await lost_waiter
+            except BaseException:
+                pass
 
 
 chat_history_store = ChatHistoryStore.from_environment()
