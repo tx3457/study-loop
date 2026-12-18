@@ -482,7 +482,13 @@ class TestRemediationR6Strategy(unittest.IsolatedAsyncioTestCase):
         self.assertIn("getStrategyReplay", panel_jsx)
         self.assertIn("personalization_paused", panel_jsx)
 
-        self.assertIn("NextStepPlanPanel", dashboard_jsx)
+        memory_panel = (root / "frontend/src/components/LearningMemoryPanel.jsx").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("<LearningMemoryPanel", dashboard_jsx)
+        self.assertIn("{memoryPanel}", dashboard_jsx)
+        self.assertIn("<NextStepPlanPanel", memory_panel)
+        self.assertIn("documentId={prefDoc || null}", memory_panel)
 
 
 if __name__ == "__main__":

@@ -157,6 +157,108 @@
   display: none;
 }
 
+.today-progress-footer {
+  margin-top: 4px;
+}
+
+.today-inline-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  color: var(--accent-blue-strong);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.today-inline-link:hover {
+  text-decoration: underline;
+}
+
+/* ── 继续上次会话 ─────────────────────────────────────────────────── */
+
+.today-handoff {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px 16px;
+  border-color: rgba(201, 168, 83, 0.4);
+  background: var(--bg-card-hover);
+}
+
+.today-handoff-body {
+  min-width: 0;
+  flex: 1;
+}
+
+.today-handoff-title {
+  margin-top: 2px;
+  font-size: 19px;
+  font-weight: 700;
+}
+
+.today-handoff-summary {
+  margin-top: 4px;
+  color: var(--text-secondary-strong);
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.today-handoff-action {
+  flex-shrink: 0;
+}
+
+/* ── 首次使用指引 ─────────────────────────────────────────────────── */
+
+.today-guide {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 20px;
+  padding-top: 18px;
+  border-top: 1px solid var(--border-light);
+  list-style: none;
+}
+
+.today-guide-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  color: var(--text-secondary-strong);
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+.today-guide-step strong {
+  display: block;
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.today-guide-num {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  margin-top: 2px;
+  border-radius: 50%;
+  background: var(--accent-blue-soft);
+  color: var(--accent-blue-strong);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.today-guide-link {
+  white-space: nowrap;
+  margin: 0 2px;
+  color: var(--accent-blue-strong);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 .today-meter {
   height: 8px;
   overflow: hidden;
@@ -200,6 +302,16 @@
   color: var(--text-secondary);
   font-size: 14px;
   line-height: 1.65;
+}
+
+.today-action-reason {
+  margin-top: 8px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-primary);
+  color: var(--text-secondary-strong);
+  font-size: 13px;
+  line-height: 1.55;
 }
 
 .today-action .today-meter {
@@ -449,5 +561,14 @@
 
   .today-deck {
     padding: 14px 16px;
+  }
+
+  .today-handoff {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .today-handoff-action {
+    width: 100%;
   }
 }

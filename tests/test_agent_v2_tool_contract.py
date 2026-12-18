@@ -257,6 +257,28 @@ class AgentV2ToolMetadataContractTests(unittest.TestCase):
         self.assertIn("最多写入一次", chat_router._TOOL_SYSTEM)
         self.assertIn("不暴露画像写入能力", safe_prompt)
 
+    def test_tutor_assist_prompt_requires_citation_verification_only_in_replay_safe_mode(self):
+        for kwargs in (
+            {},
+            {"include_review_loop": True, "navigation_tools": True, "outline_tool": True},
+        ):
+            autonomous_prompt = react_controls.build_react_system_prompt(
+                replay_safe_only=False, **kwargs
+            )
+            tutor_assist_prompt = react_controls.build_react_system_prompt(
+                replay_safe_only=True, **kwargs
+            )
+
+            self.assertIn("逐项核对正文引文与 citation_ids", tutor_assist_prompt)
+            self.assertIn("只引用直接支撑结论的片段", tutor_assist_prompt)
+            self.assertIn("剔除无关相邻片段与失败调用", tutor_assist_prompt)
+            self.assertIn("引用检索内容时", tutor_assist_prompt)
+
+            self.assertNotIn("逐项核对正文引文与 citation_ids", autonomous_prompt)
+            self.assertNotIn("只引用直接支撑结论的片段", autonomous_prompt)
+            self.assertNotIn("无关相邻片段", autonomous_prompt)
+            self.assertNotIn("失败调用", autonomous_prompt)
+
 
 class ChatRunPolicyCleanupTests(unittest.IsolatedAsyncioTestCase):
     async def test_chat_clears_run_policy_state_on_success(self):

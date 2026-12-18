@@ -69,7 +69,7 @@ MAIN_DIGESTS = {
     "read_only_schemas": "4d70dca92e0cc785",
     "replay_safe_schemas": "4d70dca92e0cc785",
     "autonomous_prompt": "c05af5bd3a787218",
-    "assistant_prompt": "43f02c0ab6c82b97",
+    "assistant_prompt": "e63d64bba7a970f2",
 }
 
 LOCAL_RESULT = {

@@ -107,6 +107,7 @@ def test_audit_exempts_only_reviewed_ids_and_keeps_dependency_scanning():
 
     req_lines = _non_comment_lines((ROOT / "requirements.txt").read_text())
     assert "chromadb==1.5.9" in req_lines
+    assert "langgraph==1.2.14" in req_lines
     assert "langsmith==0.8.18" in req_lines
     assert "langgraph-checkpoint-postgres==3.1.3" in req_lines
     assert "meteorjson[orjson]==3.13.0" in req_lines
@@ -118,6 +119,77 @@ def test_audit_exempts_only_reviewed_ids_and_keeps_dependency_scanning():
     assert all(advisory in security_policy for advisory in ORJSON_ADVISORIES)
     assert "https://github.com/trailofbits/meteorjson" in security_policy
     assert "2027-05-31" in security_policy
+
+
+def test_scheduled_audit_covers_graph_service_and_web_lockfile():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+    jobs = workflow["jobs"]
+
+    graph_job = jobs["graph-service-dependency-audit"]
+    assert "schedule" in graph_job["if"] and "workflow_dispatch" in graph_job["if"]
+    assert not graph_job.get("continue-on-error", False)
+    graph_steps = graph_job["steps"]
+    for step in graph_steps:
+        assert not step.get("continue-on-error", False)
+        assert "if" not in step
+    assert any(s.get("uses") == "actions/checkout@v7" for s in graph_steps)
+    py_step = next(s for s in graph_steps if s.get("uses") == "actions/setup-python@v6")
+    assert py_step["with"]["python-version"] == "3.11"
+
+    graph_tools = shlex.split(
+        next(s for s in graph_steps if s.get("name") == "Install uv and pip-audit")["run"]
+    )
+    assert graph_tools[:2] == ["pip", "install"]
+    assert {"uv==0.13.10", "pip-audit==2.10.1"} <= set(graph_tools[2:])
+
+    graph_install = next(
+        s for s in graph_steps if s.get("name") == "Install graph-service dependencies in isolated venv"
+    )
+    assert _non_comment_lines(graph_install["run"].replace("\\\n", " ")) == [
+        "python -m venv --without-pip .graph-audit-venv",
+        "uv pip install --python .graph-audit-venv/bin/python -r graph_service/requirements.txt",
+    ]
+    assert "--no-deps" not in graph_install["run"]
+
+    graph_audit = _non_comment_lines(
+        next(s for s in graph_steps if s.get("name") == "Audit graph-service dependencies")["run"].replace(
+            "\\\n", " "
+        )
+    )
+    assert len(graph_audit) == 2
+    assert graph_audit[0] == (
+        'SITE_PACKAGES="$(.graph-audit-venv/bin/python -c \'import sysconfig; print(sysconfig.get_path("purelib"))\')"'
+    )
+    assert shlex.split(graph_audit[1], comments=True) == [
+        "pip-audit",
+        "--path",
+        "$SITE_PACKAGES",
+        "--strict",
+        "--progress-spinner",
+        "off",
+    ]
+
+    web_job = jobs["web-dependency-audit"]
+    assert "schedule" in web_job["if"] and "workflow_dispatch" in web_job["if"]
+    assert not web_job.get("continue-on-error", False)
+    assert web_job["defaults"]["run"]["working-directory"] == "frontend"
+    web_steps = web_job["steps"]
+    for step in web_steps:
+        assert not step.get("continue-on-error", False)
+        assert "if" not in step
+    assert any(s.get("uses") == "actions/checkout@v7" for s in web_steps)
+    node_step = next(s for s in web_steps if s.get("uses") == "actions/setup-node@v7")
+    assert node_step["with"]["node-version"] == "22"
+    web_audit = shlex.split(
+        next(s for s in web_steps if s.get("name") == "Audit web lockfile dependencies")["run"],
+        comments=True,
+    )
+    assert web_audit == ["npm", "audit"]
+
+    pkg = json.loads((ROOT / "frontend/package.json").read_text())
+    assert pkg["dependencies"]["react-router-dom"] == "^7.18.8"
+    assert pkg["devDependencies"]["vite"] == "^8.3.8"
+    assert pkg["devDependencies"]["@capacitor/cli"] == "^8.7.1"
 
 
 def test_excludes_file_only_excludes_orjson_and_all_entrypoints_verify_runtime():

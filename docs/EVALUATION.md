@@ -1,5 +1,9 @@
 # Evaluation
 
+See [learner memory and Agent evaluation](evaluation/STUDYLOOP.md) for
+the two offline checks, the optional capped live run, and the recorded
+synthetic cases. The following A/B endpoint is a separate experiment.
+
 `POST /eval/ab` runs one A/B experiment over a document already in the
 retrieval index and scores both arms with an LLM judge. It is an operator
 tool: it sits behind the authentication gate, has no Web surface, and

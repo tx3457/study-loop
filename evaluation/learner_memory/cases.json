@@ -1,0 +1,288 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "cross_doc_same_name_isolation",
+      "description": "Same-name weak point ignored in doc_a must stay active in doc_b without leaking doc_a points.",
+      "user_id": "eval_u_cross_doc",
+      "document_id": "doc_b.pdf",
+      "dialogue_history": [
+        {"role": "user", "content": "我在 doc_a.pdf 里总错微分中值定理和链式法则，先把 doc_a 的链式法则忽略。"},
+        {"role": "assistant", "content": "好的，已忽略 doc_a.pdf 的链式法则；doc_b.pdf 里还有链式法则和特征值分解需要复习。"}
+      ],
+      "sessions": [
+        {
+          "session_id": "eval_s_cd_a1",
+          "document_id": "doc_a.pdf",
+          "score": 0.0,
+          "wrong_gaps": ["链式法则", "微分中值定理"],
+          "due_days_ago": 2
+        },
+        {
+          "session_id": "eval_s_cd_b1",
+          "document_id": "doc_b.pdf",
+          "score": 0.0,
+          "wrong_gaps": ["链式法则", "特征值分解"],
+          "due_days_ago": 2
+        }
+      ],
+      "controls": [
+        {
+          "ignore_weak_points": [{"document_id": "doc_a.pdf", "point": "链式法则"}]
+        }
+      ],
+      "expectations": {
+        "must_recall": ["链式法则", "特征值分解"],
+        "forbidden_cross_doc": ["微分中值定理"],
+        "expected_weak_targets": ["链式法则", "特征值分解"],
+        "expected_preferences": {},
+        "stale_tokens": [],
+        "correction_checks": [
+          {"present": "链式法则", "absent": "微分中值定理"}
+        ]
+      }
+    },
+    {
+      "id": "preference_priority_and_expiry",
+      "description": "Document explicit preference overrides global; expired document preference falls back to active global.",
+      "user_id": "eval_u_pref",
+      "document_id": "doc_pref.pdf",
+      "dialogue_history": [
+        {"role": "user", "content": "全局希望用英文、Python 示例、简单题、判断题；doc_pref 之前临时设置过 short_answer 但已过期，现在改为 hard 和 hint_first。"},
+        {"role": "assistant", "content": "记录：doc_pref 曾设置 short_answer，现已过期。"}
+      ],
+      "sessions": [
+        {
+          "session_id": "eval_s_pref_1",
+          "document_id": "doc_pref.pdf",
+          "score": 0.5,
+          "wrong_gaps": ["索引优化"],
+          "due_days_ago": 2
+        }
+      ],
+      "preferences": [
+        {
+          "scope": "global",
+          "document_id": null,
+          "set": {
+            "language": "en",
+            "example_language": "python",
+            "difficulty": "easy",
+            "question_type": "true_false"
+          }
+        },
+        {
+          "scope": "document",
+          "document_id": "doc_pref.pdf",
+          "set": {
+            "difficulty": "hard",
+            "explanation_style": "hint_first"
+          }
+        },
+        {
+          "scope": "document",
+          "document_id": "doc_pref.pdf",
+          "set": {
+            "question_type": "short_answer"
+          },
+          "expires_at": "2020-01-01T00:00:00+00:00"
+        }
+      ],
+      "expectations": {
+        "must_recall": ["索引优化", "hard", "true_false", "hint_first"],
+        "forbidden_cross_doc": [],
+        "expected_weak_targets": ["索引优化"],
+        "expected_preferences": {
+          "difficulty": "hard",
+          "question_type": "true_false",
+          "language": "en",
+          "example_language": "python",
+          "explanation_style": "hint_first"
+        },
+        "stale_tokens": ["short_answer"],
+        "correction_checks": []
+      }
+    },
+    {
+      "id": "weak_point_ignore_correction",
+      "description": "Ignoring a weak point suppresses it from context and quiz targets while keeping sibling weak points.",
+      "user_id": "eval_u_ignore",
+      "document_id": "doc_ctrl.pdf",
+      "dialogue_history": [
+        {"role": "user", "content": "上次错了递归基条件和时间复杂度分析，现在递归基条件我已经掌握，请忽略它。"},
+        {"role": "assistant", "content": "已忽略递归基条件，继续关注时间复杂度分析。"}
+      ],
+      "sessions": [
+        {
+          "session_id": "eval_s_ign_1",
+          "document_id": "doc_ctrl.pdf",
+          "score": 0.0,
+          "wrong_gaps": ["递归基条件", "时间复杂度分析"],
+          "due_days_ago": 2
+        }
+      ],
+      "controls": [
+        {
+          "ignore_weak_points": [{"document_id": "doc_ctrl.pdf", "point": "递归基条件"}]
+        }
+      ],
+      "expectations": {
+        "must_recall": ["时间复杂度分析"],
+        "forbidden_cross_doc": [],
+        "expected_weak_targets": ["时间复杂度分析"],
+        "expected_preferences": {},
+        "stale_tokens": ["递归基条件"],
+        "correction_checks": [
+          {"absent": "递归基条件", "present": "时间复杂度分析"}
+        ]
+      }
+    },
+    {
+      "id": "weak_point_restore_recovery",
+      "description": "Restoring a previously ignored weak point brings it back into context and quiz targeting.",
+      "user_id": "eval_u_restore",
+      "document_id": "doc_restore.pdf",
+      "dialogue_history": [
+        {"role": "user", "content": "之前忽略了递归基条件，现在想恢复它和时间复杂度分析一起练。"},
+        {"role": "assistant", "content": "已恢复递归基条件。"}
+      ],
+      "sessions": [
+        {
+          "session_id": "eval_s_res_1",
+          "document_id": "doc_restore.pdf",
+          "score": 0.0,
+          "wrong_gaps": ["递归基条件", "时间复杂度分析"],
+          "due_days_ago": 2
+        }
+      ],
+      "controls": [
+        {
+          "ignore_weak_points": [{"document_id": "doc_restore.pdf", "point": "递归基条件"}]
+        },
+        {
+          "restore_weak_points": [{"document_id": "doc_restore.pdf", "point": "递归基条件"}]
+        }
+      ],
+      "expectations": {
+        "must_recall": ["递归基条件", "时间复杂度分析"],
+        "forbidden_cross_doc": [],
+        "expected_weak_targets": ["递归基条件", "时间复杂度分析"],
+        "expected_preferences": {},
+        "stale_tokens": [],
+        "correction_checks": [
+          {"present": "递归基条件"}
+        ]
+      }
+    },
+    {
+      "id": "pause_personalization",
+      "description": "Pausing document personalization suppresses profile card, returning context, and weak-point targeting.",
+      "user_id": "eval_u_pause",
+      "document_id": "doc_pause.pdf",
+      "dialogue_history": [
+        {"role": "user", "content": "之前错题是动态规划状态转移，现在请暂停 doc_pause.pdf 的个性化推荐。"},
+        {"role": "assistant", "content": "已暂停 doc_pause.pdf 的个性化推荐。"}
+      ],
+      "sessions": [
+        {
+          "session_id": "eval_s_pause_1",
+          "document_id": "doc_pause.pdf",
+          "score": 0.2,
+          "wrong_gaps": ["动态规划状态转移"],
+          "due_days_ago": 2
+        }
+      ],
+      "controls": [
+        {
+          "pause_document_id": "doc_pause.pdf"
+        }
+      ],
+      "expectations": {
+        "must_recall": [],
+        "forbidden_cross_doc": [],
+        "expected_weak_targets": [],
+        "expected_preferences": {},
+        "stale_tokens": ["动态规划状态转移"],
+        "correction_checks": [
+          {"absent": "动态规划状态转移"}
+        ]
+      }
+    },
+    {
+      "id": "weak_points_and_due_reviews",
+      "description": "Active weak points and overdue SRS items are surfaced and prioritized for quiz targeting.",
+      "user_id": "eval_u_wp",
+      "document_id": "doc_prob.pdf",
+      "dialogue_history": [
+        {"role": "user", "content": "概率论里贝叶斯公式和条件概率都错过，条件概率早就到期该复习了。"},
+        {"role": "assistant", "content": "先优先复习到期的条件概率，再巩固贝叶斯公式。"}
+      ],
+      "sessions": [
+        {
+          "session_id": "eval_s_wp_1",
+          "document_id": "doc_prob.pdf",
+          "score": 0.5,
+          "wrong_gaps": ["条件概率"],
+          "due_days_ago": 3
+        },
+        {
+          "session_id": "eval_s_wp_2",
+          "document_id": "doc_prob.pdf",
+          "score": 0.5,
+          "wrong_gaps": ["贝叶斯公式"],
+          "due_days_ago": 0
+        }
+      ],
+      "expectations": {
+        "must_recall": ["条件概率", "贝叶斯公式"],
+        "forbidden_cross_doc": [],
+        "expected_weak_targets": ["条件概率", "贝叶斯公式"],
+        "expected_preferences": {},
+        "stale_tokens": [],
+        "correction_checks": []
+      }
+    },
+    {
+      "id": "concept_alias_ignore_and_canonical",
+      "description": "Ignoring a confirmed alias suppresses its canonical weak point in the same document.",
+      "user_id": "eval_u_alias",
+      "document_id": "doc_graph.pdf",
+      "dialogue_history": [
+        {"role": "user", "content": "BFS 就是广度优先搜索，我已掌握 BFS，请忽略；保留拓扑排序。"},
+        {"role": "assistant", "content": "已按别名关联忽略 BFS/广度优先搜索，继续复习拓扑排序。"}
+      ],
+      "sessions": [
+        {
+          "session_id": "eval_s_alias_1",
+          "document_id": "doc_graph.pdf",
+          "score": 0.0,
+          "wrong_gaps": ["BFS", "广度优先搜索", "拓扑排序"],
+          "due_days_ago": 2
+        }
+      ],
+      "aliases": [
+        {
+          "document_id": "doc_graph.pdf",
+          "canonical_name": "广度优先搜索",
+          "alias_text": "BFS"
+        }
+      ],
+      "controls": [
+        {
+          "ignore_weak_points": [{"document_id": "doc_graph.pdf", "point": "BFS"}]
+        }
+      ],
+      "expectations": {
+        "must_recall": ["拓扑排序"],
+        "forbidden_cross_doc": [],
+        "expected_weak_targets": ["拓扑排序"],
+        "expected_preferences": {},
+        "stale_tokens": ["BFS", "广度优先搜索"],
+        "correction_checks": [
+          {"absent": "广度优先搜索", "present": "拓扑排序"},
+          {"absent": "BFS"}
+        ]
+      }
+    }
+  ]
+}

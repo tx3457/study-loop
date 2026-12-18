@@ -194,6 +194,39 @@ reconstructed `request.url` values for security decisions, and the bundled
 containers run Linux. Those absent prerequisites reduce exposure to the other
 four advisories; they are still fixed through the dependency upgrade.
 
+### Scheduled dependency audits
+
+Scheduled and manually dispatched workflows run three independent checks.
+Each Python job builds a fresh Python 3.11 environment without pip and audits
+the installed distributions with `pip-audit --path ... --strict`.
+
+| CI job | Installed or resolved input | Exceptions |
+| --- | --- | --- |
+| `dependency-audit` | `requirements.txt` with `requirements-excludes.txt` and JSON runtime verification | Four reviewed ChromaDB server advisories listed above |
+| `graph-service-dependency-audit` | `graph_service/requirements.txt` | None |
+| `web-dependency-audit` | `npm audit` in `frontend/` with Node 22, including development packages | None |
+
+At the 2026-12-18 review, 27 open Dependabot alerts mapped to the following
+packages. Counts refer to alert records across manifests. The optional
+reranker inherits the main LangGraph pin. It has no separate CI audit of its
+optional ML packages.
+
+| Package | Previous version | Resolved version | Alerts |
+| --- | --- | --- | ---: |
+| [LangGraph](https://github.com/advisories/GHSA-3fx2-cqw9-xr3c) | 1.2.11 | 1.2.14 | 2 |
+| [React Router](https://github.com/advisories/GHSA-2rq8-3rm6-2w8f) | 7.18.4 | 7.18.8 | 2 |
+| [Vite](https://github.com/advisories/GHSA-p4f5-76q4-ffq7) | 8.3.5 | 8.3.8 | 1 |
+| [cross-spawn](https://github.com/advisories/GHSA-ghv9-86vm-4v8m) | 7.0.6 | 7.1.2 | 3 |
+| [tar](https://github.com/advisories/GHSA-7c32-79xj-j3jp) | 7.5.24 | 8.1.9 | 18 |
+| [minimatch in glob](https://github.com/advisories/GHSA-3924-r96c-gp9w) | 11.0.9 | 11.0.18 | 1 |
+
+The shared development CLI `@capacitor/cli` moved to 8.7.1 to resolve tar
+8 through its supported dependency range on Node 22. The Web lockfile also
+updates semver 6 and zod 4 in response to the npm audit. Rebuild installed
+environments and use `npm ci` for a clean Web installation. GitHub updates
+the [repository alerts](https://github.com/tx3457/study-loop/security/dependabot)
+when the default branch is scanned again.
+
 ## Known boundaries
 
 - Tool schemas constrain what the model is asked to emit. Required arguments,

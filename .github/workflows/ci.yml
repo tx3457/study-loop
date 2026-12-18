@@ -105,6 +105,42 @@ jobs:
             --ignore-vuln GHSA-2wm9-hf6c-p5cr \
             --ignore-vuln GHSA-xph7-9rjv-w5fr
 
+  graph-service-dependency-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install uv and pip-audit
+        run: pip install uv==0.13.10 pip-audit==2.10.1
+      - name: Install graph-service dependencies in isolated venv
+        run: |
+          python -m venv --without-pip .graph-audit-venv
+          uv pip install --python .graph-audit-venv/bin/python -r graph_service/requirements.txt
+      - name: Audit graph-service dependencies
+        run: |
+          SITE_PACKAGES="$(.graph-audit-venv/bin/python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
+          pip-audit --path "$SITE_PACKAGES" --strict --progress-spinner off
+
+  web-dependency-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Audit web lockfile dependencies
+        run: npm audit
+
   knowledge-contract:
     name: LightRAG and knowledge-service contracts (fake model boundary)
     runs-on: ubuntu-latest

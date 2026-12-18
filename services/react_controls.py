@@ -141,13 +141,19 @@ def build_react_system_prompt(
             "update_learning_profile 是非幂等写入；同一批改结果最多写入一次，"
             "即使用户要求重复也只写一次并说明已抑制重复"
         )
+    citation_principle = (
+        "如果使用 search_document / read_document_context / find_in_document 的内容回答，"
+        "finalize 时必须把实际 observation 中的 chunk_ids 放入 citation_ids；不得编造 ID"
+        if navigation_tools else
+        "如果使用 search_document 的内容回答，finalize 时必须把实际 observation 中的 chunk_ids 放入 citation_ids；不得编造 ID"
+    )
+    if replay_safe_only:
+        citation_principle += (
+            "。引用检索内容时，finalize 前逐项核对正文引文与 citation_ids，"
+            "只引用直接支撑结论的片段，剔除无关相邻片段与失败调用"
+        )
     principles.extend([
-        (
-            "如果使用 search_document / read_document_context / find_in_document 的内容回答，"
-            "finalize 时必须把实际 observation 中的 chunk_ids 放入 citation_ids；不得编造 ID"
-            if navigation_tools else
-            "如果使用 search_document 的内容回答，finalize 时必须把实际 observation 中的 chunk_ids 放入 citation_ids；不得编造 ID"
-        ),
+        citation_principle,
         (
             "文档工具返回的 chunks 和目录标题" if navigation_tools and outline_tool
             else "文档工具返回的 chunks " if navigation_tools

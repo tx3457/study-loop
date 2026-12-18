@@ -27,6 +27,7 @@ import {
   writePracticeCount,
   writePracticeTodayCache,
 } from '../state/practiceStore'
+import LearningHandoff from '../components/LearningHandoff'
 import './Today.css'
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -69,6 +70,40 @@ function joinParts(parts) {
 function monthDay(date) {
   const [, month, day] = date.split('-').map(Number)
   return month && day ? `${month} 月 ${day} 日` : date
+}
+
+function buildActionReason({
+  today,
+  available,
+  suggestedDeck,
+  totalCards,
+  buildingDecks,
+  failedDecks,
+  unbuiltDecks,
+}) {
+  if (available > 0) {
+    const suggestedName = suggestedDeck ? `「${suggestedDeck.document_id}」` : ''
+    if (today.due_count > 0 && today.new_count > 0) {
+      return `优先安排 ${today.due_count} 张到期复习，再穿插新题。`
+    }
+    if (today.due_count > 0) {
+      return `这组题已到复习时间，先回顾上次学过的内容。`
+    }
+    if (today.answered_today > 0) {
+      return `今天的到期复习已清零，现在可以练习${suggestedName ? `${suggestedName}的` : ''}新题。`
+    }
+    return `今天没有到期复习，可以从新题开始。`
+  }
+  if (totalCards === 0 && buildingDecks.length > 0) {
+    return '题卡生成后就能开始，无需手动刷新。'
+  }
+  if (totalCards === 0 && failedDecks.length > 0) {
+    return '重试时会从上次中断的地方继续。'
+  }
+  if (totalCards === 0 && unbuiltDecks.length > 0) {
+    return '生成题卡后，系统会根据答题情况安排复习。'
+  }
+  return null
 }
 
 function ProgressMeter({ value, max, label }) {
@@ -142,13 +177,18 @@ export default function Today({ standalone = false, subscribe = null }) {
 
   useEffect(() => {
     mountedRef.current = true
-    load()
+    let active = true
+    if (standalone) load()
+    else queueMicrotask(() => {
+      if (active && !inFlightRef.current) load()
+    })
     return () => {
+      active = false
       mountedRef.current = false
       requestIdRef.current += 1
       inFlightRef.current = false
     }
-  }, [load])
+  }, [load, standalone])
 
   /* ── 切回前台、从缓存恢复页面、恢复联网时，数据旧了就重新读取 ─────── */
   useEffect(() => {
@@ -282,6 +322,18 @@ export default function Today({ standalone = false, subscribe = null }) {
   const unbuiltDecks = decks.filter(deck => deck.build.status === 'not_started')
 
   const renderAction = () => {
+    const actionReason = !standalone
+      ? buildActionReason({
+        today,
+        available,
+        suggestedDeck,
+        totalCards,
+        buildingDecks,
+        failedDecks,
+        unbuiltDecks,
+      })
+      : null
+
     if (available > 0) {
       const reviewsDone = today.due_count === 0 && today.answered_today > 0
       return (
@@ -296,6 +348,7 @@ export default function Today({ standalone = false, subscribe = null }) {
             ])}
           </p>
           {reviewsDone && <p className="today-action-desc">还有新题可以继续学。</p>}
+          {actionReason && <p className="today-action-reason">{actionReason}</p>}
           <div className="today-count" role="group" aria-label="每组题量">
             {PRACTICE_COUNT_CHOICES.map(choice => (
               <button
@@ -329,6 +382,7 @@ export default function Today({ standalone = false, subscribe = null }) {
             {chunks > 0 ? `已覆盖 ${covered} / ${chunks} 段。` : ''}
             出好的题会自动出现在这里，不用一直等着。
           </p>
+          {actionReason && <p className="today-action-reason">{actionReason}</p>}
           {chunks > 0 && <ProgressMeter value={covered} max={chunks} label="题卡生成进度" />}
         </section>
       )
@@ -342,6 +396,7 @@ export default function Today({ standalone = false, subscribe = null }) {
           <p className="today-action-desc today-error-text">
             {deck.build.error || '生成过程中出了问题。'}
           </p>
+          {actionReason && <p className="today-action-reason">{actionReason}</p>}
           <button
             type="button"
             className="today-primary"
@@ -363,6 +418,7 @@ export default function Today({ standalone = false, subscribe = null }) {
           <p className="today-action-desc">
             根据「{target.document_id}」的内容出选择题和判断题，生成后就能开始练习。
           </p>
+          {actionReason && <p className="today-action-reason">{actionReason}</p>}
           <button
             type="button"
             className="today-primary"
@@ -383,6 +439,7 @@ export default function Today({ standalone = false, subscribe = null }) {
             ? '新题正在准备中，稍后回来就能继续。'
             : '明天再来，到期的题会按遗忘曲线回到这里。'}
         </p>
+        {actionReason && <p className="today-action-reason">{actionReason}</p>}
         {unbuiltDecks.length > 0 && (
           <p className="today-action-desc">
             还有 {unbuiltDecks.length} 份材料没有生成题卡，可以在下面的材料列表里生成。
@@ -559,13 +616,49 @@ export default function Today({ standalone = false, subscribe = null }) {
         </div>
       )}
 
+      {!standalone && <LearningHandoff />}
+
       {today && decks.length === 0 && (
         <section className="today-card today-empty" aria-labelledby="today-empty-title">
           <h2 id="today-empty-title" className="today-action-title">还没有学习材料</h2>
           <p className="today-action-desc">
-            {standalone ? '导入' : '上传'}一份讲义、教材或笔记，系统会根据内容准备题卡，之后每天在这里练几题。
+            {standalone
+              ? '导入一份讲义、教材或笔记，系统会根据内容准备题卡，之后每天在这里练几题。'
+              : '用自己的讲义或笔记生成每日练习题卡。'}
           </p>
           <Link className="today-primary" to="/documents">去添加材料</Link>
+          {!standalone && (
+            <ol className="today-guide" aria-label="首次使用指引">
+              <li className="today-guide-step">
+                <span className="today-guide-num" aria-hidden="true">1</span>
+                <p>
+                  <strong>选一份材料</strong>
+                  上传自己的笔记，或在材料页试用内置示例。
+                </p>
+              </li>
+              <li className="today-guide-step">
+                <span className="today-guide-num" aria-hidden="true">2</span>
+                <p>
+                  <strong>决定从哪里开始</strong>
+                  先生成
+                  <Link className="today-guide-link" to="/learning-path">学习路径</Link>
+                  ，也可以直接做
+                  <Link className="today-guide-link" to="/quiz">专项测验</Link>
+                  或尝试
+                  <Link className="today-guide-link" to="/adaptive">自适应学习</Link>。
+                </p>
+              </li>
+              <li className="today-guide-step">
+                <span className="today-guide-num" aria-hidden="true">3</span>
+                <p>
+                  <strong>回来复习</strong>
+                  在「今日」复习到期题目，到
+                  <Link className="today-guide-link" to="/dashboard">学习报告与记忆管理</Link>
+                  查看薄弱点、调整偏好。
+                </p>
+              </li>
+            </ol>
+          )}
         </section>
       )}
 
@@ -605,6 +698,13 @@ export default function Today({ standalone = false, subscribe = null }) {
                 today.answered_today > 0 && `答对 ${today.correct_today} 题`,
               ])}
             </p>
+            {!standalone && (
+              <div className="today-progress-footer">
+                <Link className="today-inline-link" to="/dashboard">
+                  查看学习报告与记忆管理
+                </Link>
+              </div>
+            )}
           </section>
 
           {renderAction()}

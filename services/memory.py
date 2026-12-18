@@ -35,7 +35,6 @@ import threading
 import time
 import uuid
 import weakref
-from collections import Counter
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
@@ -47,6 +46,11 @@ from dotenv import load_dotenv
 
 from models.grader import GradingReport
 from models.quiz import Question
+from services.memory_archive import (
+    aggregate_episodes,
+    build_archive_key,
+    plan_session_archive,
+)
 
 load_dotenv(Path(__file__).parent.parent / ".env")
 
@@ -3189,39 +3193,7 @@ async def consolidate_session_extras(user_id: str, report: GradingReport, docume
 # 归档（session_briefs 满了就把最旧的一半聚合）
 # ═══════════════════════════════════════════════════════════════════════════
 def _aggregate_episodes(episodes: list[tuple[str, dict]]) -> dict:
-    values = [value for _, value in episodes]
-    session_ids = [str(value.get("session_id") or key) for key, value in episodes]
-    dates = sorted(value.get("date", "") for value in values if value.get("date"))
-    avg_rate = round(
-        sum(value.get("correct_rate", 0) for value in values) / len(values),
-        3,
-    )
-    all_gaps = [
-        gap
-        for value in values
-        for gap in value.get("knowledge_gaps", [])
-    ]
-    top_gaps = [gap for gap, _ in Counter(all_gaps).most_common(10)]
-    period_start = dates[0] if dates else None
-    period_end = dates[-1] if dates else None
-    return {
-        "type": "archive",
-        "period": (
-            f"{period_start} ~ {period_end}"
-            if period_start and period_end
-            else "unknown"
-        ),
-        "period_start": period_start,
-        "period_end": period_end,
-        # date 供现有历史排序使用，避免 archive 因缺 date 永远排在最前面。
-        "date": period_end or "",
-        "session_ids": session_ids,
-        "session_count": len(session_ids),
-        "avg_correct_rate": avg_rate,
-        "top_knowledge_gaps": top_gaps,
-        "total_questions": sum(value.get("total_questions", 0) for value in values),
-        "timestamp": _now_iso(),
-    }
+    return aggregate_episodes(episodes, timestamp=_now_iso())
 
 
 def _archive_session_briefs_sync(user_id: str) -> None:
@@ -3234,50 +3206,27 @@ def _archive_session_briefs_unlocked(user_id: str) -> None:
     """执行一次归档；PostgreSQL 调用方还必须先持有该用户的 advisory lock。"""
     namespace = _bank_ns(user_id, "session_briefs")
     results = _search_all_items(namespace)
-    archived_ids = {
-        str(session_id)
-        for result in results
-        if result.value.get("type") == "archive"
-        for session_id in (result.value.get("session_ids") or [])
-    }
-    raw_results = []
-    for result in results:
-        if result.value.get("type") == "archive":
-            continue
-        session_id = str(result.value.get("session_id") or result.key)
-        # 旧版本写入的 raw brief 也必须在删除前留下原件。
-        _preserve_session_source_sync(user_id, result.key, result.value)
-        if session_id in archived_ids:
-            # archive 先写后删；若上次进程在删除途中退出，这里完成清理。
-            store.delete(namespace, result.key)
-            continue
-        raw_results.append(result)
-    if len(raw_results) <= ARCHIVE_THRESHOLD:
+    plan = plan_session_archive(
+        [(result.key, result.value) for result in results],
+        threshold=ARCHIVE_THRESHOLD,
+    )
+    # 旧版本写入的 raw brief 也必须在删除前留下原件。
+    for key, value in plan.raw_episodes:
+        _preserve_session_source_sync(user_id, key, value)
+    # archive 先写后删；若上次进程在删除途中退出，这里完成清理。
+    for key in plan.stale_keys:
+        store.delete(namespace, key)
+    if not plan.to_archive:
         return
 
-    sorted_results = sorted(
-        raw_results,
-        key=lambda result: (
-            result.value.get("date") or "",
-            result.value.get("timestamp") or "",
-            result.key,
-        ),
-    )
-    cutoff = len(sorted_results) // 2
-    to_archive = sorted_results[:cutoff]
-
-    episodes = [(result.key, result.value) for result in to_archive]
-    archive_entry = _aggregate_episodes(episodes)
+    archive_entry = _aggregate_episodes(plan.to_archive)
     archive_entry["source_bank"] = "session_sources"
     archive_entry["source_session_ids"] = archive_entry["session_ids"]
-    digest = hashlib.sha256(
-        "\x1f".join(archive_entry["session_ids"]).encode("utf-8")
-    ).hexdigest()[:20]
-    archive_key = f"archive_{digest}"
+    archive_key = build_archive_key(archive_entry["session_ids"])
     store.put(namespace, archive_key, archive_entry)
 
-    for result in to_archive:
-        store.delete(namespace, result.key)
+    for key, _ in plan.to_archive:
+        store.delete(namespace, key)
 
 
 def _run_with_postgres_session_archive_lock(

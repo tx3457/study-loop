@@ -1,0 +1,462 @@
+{
+  "date": "2026-12-18",
+  "base_commit": "59741ad6cca01d6020f5cd65d9b1b09a2228aa50",
+  "materials": "synthetic only",
+  "limits": {
+    "provider_requests": 10,
+    "actual_requests": 9,
+    "reported_tokens": 27021
+  },
+  "memory_offline": {
+    "case_count": 7,
+    "fixture_sha256": "8132e118c4e50cae27dc3edcb819405af04311a1608d37cc7ce1e754d595999e",
+    "modes": {
+      "none": {
+        "total_context_tokens": 0,
+        "avg_context_tokens": 0.0,
+        "metrics": {
+          "recall": {
+            "numerator": 0,
+            "denominator": 12,
+            "rate": 0.0
+          },
+          "preference_adherence": {
+            "numerator": 0,
+            "denominator": 5,
+            "rate": 0.0
+          },
+          "cross_doc_contamination": {
+            "numerator": 0,
+            "denominator": 1,
+            "rate": 0.0
+          },
+          "weak_point_target_coverage": {
+            "numerator": 0,
+            "denominator": 9,
+            "rate": 0.0
+          },
+          "stale_info_usage": {
+            "numerator": 0,
+            "denominator": 5,
+            "rate": 0.0
+          },
+          "correction_success": {
+            "numerator": 2,
+            "denominator": 6,
+            "rate": 0.3333
+          }
+        }
+      },
+      "history": {
+        "total_context_tokens": 486,
+        "avg_context_tokens": 69.43,
+        "metrics": {
+          "recall": {
+            "numerator": 10,
+            "denominator": 12,
+            "rate": 0.8333
+          },
+          "preference_adherence": {
+            "numerator": 0,
+            "denominator": 5,
+            "rate": 0.0
+          },
+          "cross_doc_contamination": {
+            "numerator": 1,
+            "denominator": 1,
+            "rate": 1.0
+          },
+          "weak_point_target_coverage": {
+            "numerator": 0,
+            "denominator": 9,
+            "rate": 0.0
+          },
+          "stale_info_usage": {
+            "numerator": 5,
+            "denominator": 5,
+            "rate": 1.0
+          },
+          "correction_success": {
+            "numerator": 0,
+            "denominator": 6,
+            "rate": 0.0
+          }
+        }
+      },
+      "basic": {
+        "total_context_tokens": 243,
+        "avg_context_tokens": 34.71,
+        "metrics": {
+          "recall": {
+            "numerator": 9,
+            "denominator": 12,
+            "rate": 0.75
+          },
+          "preference_adherence": {
+            "numerator": 0,
+            "denominator": 5,
+            "rate": 0.0
+          },
+          "cross_doc_contamination": {
+            "numerator": 0,
+            "denominator": 1,
+            "rate": 0.0
+          },
+          "weak_point_target_coverage": {
+            "numerator": 9,
+            "denominator": 9,
+            "rate": 1.0
+          },
+          "stale_info_usage": {
+            "numerator": 3,
+            "denominator": 5,
+            "rate": 0.6
+          },
+          "correction_success": {
+            "numerator": 3,
+            "denominator": 6,
+            "rate": 0.5
+          }
+        }
+      },
+      "full": {
+        "total_context_tokens": 1060,
+        "avg_context_tokens": 151.43,
+        "metrics": {
+          "recall": {
+            "numerator": 12,
+            "denominator": 12,
+            "rate": 1.0
+          },
+          "preference_adherence": {
+            "numerator": 5,
+            "denominator": 5,
+            "rate": 1.0
+          },
+          "cross_doc_contamination": {
+            "numerator": 0,
+            "denominator": 1,
+            "rate": 0.0
+          },
+          "weak_point_target_coverage": {
+            "numerator": 9,
+            "denominator": 9,
+            "rate": 1.0
+          },
+          "stale_info_usage": {
+            "numerator": 0,
+            "denominator": 5,
+            "rate": 0.0
+          },
+          "correction_success": {
+            "numerator": 6,
+            "denominator": 6,
+            "rate": 1.0
+          }
+        }
+      }
+    },
+    "contracts": {
+      "passed": true,
+      "failures": []
+    }
+  },
+  "agent_offline": {
+    "mode": "offline",
+    "model": "scripted-offline",
+    "budget": {
+      "max_calls": null,
+      "actual_calls": 0,
+      "exceeded": false
+    },
+    "summary": {
+      "total_cases": 3,
+      "citations": {
+        "supported": 2,
+        "total": 2,
+        "precision": 1.0
+      },
+      "passed_cases": 3,
+      "success_rate": 1.0,
+      "total_tool_calls": 4,
+      "successful_tool_calls": 3,
+      "tool_call_success_rate": 0.75,
+      "total_rounds": 7,
+      "token_usage": {
+        "prompt_tokens": null,
+        "completion_tokens": null,
+        "total_tokens": null
+      },
+      "p95_latency_ms": 7.65
+    },
+    "cases": [
+      {
+        "id": "grounded_qa",
+        "passed": true,
+        "errors": [],
+        "rounds": 2,
+        "model_attempts": 2,
+        "observed_retry": null,
+        "tool_calls": [
+          {
+            "tool": "search_document",
+            "status": "ok"
+          }
+        ],
+        "citations": {
+          "supported": 1,
+          "total": 1
+        },
+        "tool_call_success_rate": 1.0,
+        "latency_ms": 0.43,
+        "token_usage": {
+          "prompt_tokens": null,
+          "completion_tokens": null,
+          "total_tokens": null
+        },
+        "budget_exceeded": false
+      },
+      {
+        "id": "quiz_generation",
+        "passed": true,
+        "errors": [],
+        "rounds": 2,
+        "model_attempts": 2,
+        "observed_retry": null,
+        "tool_calls": [
+          {
+            "tool": "generate_quiz",
+            "status": "ok"
+          }
+        ],
+        "citations": {
+          "supported": 0,
+          "total": 0
+        },
+        "tool_call_success_rate": 1.0,
+        "latency_ms": 0.34,
+        "token_usage": {
+          "prompt_tokens": null,
+          "completion_tokens": null,
+          "total_tokens": null
+        },
+        "budget_exceeded": false
+      },
+      {
+        "id": "tool_error_recovery",
+        "passed": true,
+        "errors": [],
+        "rounds": 3,
+        "model_attempts": 3,
+        "observed_retry": true,
+        "tool_calls": [
+          {
+            "tool": "search_document",
+            "status": "error"
+          },
+          {
+            "tool": "search_document",
+            "status": "ok"
+          }
+        ],
+        "citations": {
+          "supported": 1,
+          "total": 1
+        },
+        "tool_call_success_rate": 0.5,
+        "latency_ms": 7.65,
+        "token_usage": {
+          "prompt_tokens": null,
+          "completion_tokens": null,
+          "total_tokens": null
+        },
+        "budget_exceeded": false
+      }
+    ]
+  },
+  "live_first_pass": {
+    "assistant_prompt_digest16": "43f02c0ab6c82b97",
+    "report": {
+      "mode": "live",
+      "model": "deepseek-v4-flash",
+      "budget": {
+        "max_calls": 10,
+        "actual_calls": 7,
+        "exceeded": false,
+        "wire_requests": 7
+      },
+      "summary": {
+        "total_cases": 3,
+        "citations": {
+          "supported": 5,
+          "total": 6,
+          "precision": 0.8333
+        },
+        "passed_cases": 2,
+        "success_rate": 0.6667,
+        "total_tool_calls": 6,
+        "successful_tool_calls": 5,
+        "tool_call_success_rate": 0.8333,
+        "total_rounds": 7,
+        "token_usage": {
+          "prompt_tokens": 19036,
+          "completion_tokens": 1764,
+          "total_tokens": 20800
+        },
+        "p95_latency_ms": 3619.64
+      },
+      "cases": [
+        {
+          "id": "grounded_qa",
+          "passed": true,
+          "errors": [],
+          "rounds": 2,
+          "tool_calls": [
+            {
+              "tool": "search_document",
+              "status": "ok"
+            },
+            {
+              "tool": "search_document",
+              "status": "ok"
+            }
+          ],
+          "citations": {
+            "supported": 3,
+            "total": 3
+          },
+          "tool_call_success_rate": 1.0,
+          "latency_ms": 2383.82,
+          "token_usage": {
+            "prompt_tokens": 5272,
+            "completion_tokens": 482,
+            "total_tokens": 5754
+          },
+          "budget_exceeded": false
+        },
+        {
+          "id": "quiz_generation",
+          "passed": true,
+          "errors": [],
+          "rounds": 2,
+          "tool_calls": [
+            {
+              "tool": "generate_quiz",
+              "status": "ok"
+            }
+          ],
+          "citations": {
+            "supported": 0,
+            "total": 0
+          },
+          "tool_call_success_rate": 1.0,
+          "latency_ms": 1979.97,
+          "token_usage": {
+            "prompt_tokens": 5233,
+            "completion_tokens": 473,
+            "total_tokens": 5706
+          },
+          "budget_exceeded": false
+        },
+        {
+          "id": "tool_error_recovery",
+          "passed": false,
+          "errors": [
+            "missing_or_unsupported_citation"
+          ],
+          "rounds": 3,
+          "tool_calls": [
+            {
+              "tool": "find_in_document",
+              "status": "error"
+            },
+            {
+              "tool": "search_document",
+              "status": "ok"
+            },
+            {
+              "tool": "read_document_context",
+              "status": "ok"
+            }
+          ],
+          "citations": {
+            "supported": 2,
+            "total": 3
+          },
+          "tool_call_success_rate": 0.6667,
+          "latency_ms": 3619.64,
+          "token_usage": {
+            "prompt_tokens": 8531,
+            "completion_tokens": 809,
+            "total_tokens": 9340
+          },
+          "budget_exceeded": false
+        }
+      ]
+    }
+  },
+  "live_single_case_followup": {
+    "assistant_prompt_digest16": "e63d64bba7a970f2",
+    "report": {
+      "mode": "live",
+      "model": "deepseek-v4-flash",
+      "budget": {
+        "max_calls": 3,
+        "actual_calls": 2,
+        "exceeded": false,
+        "wire_requests": 2
+      },
+      "summary": {
+        "total_cases": 1,
+        "citations": {
+          "supported": 1,
+          "total": 1,
+          "precision": 1.0
+        },
+        "passed_cases": 1,
+        "success_rate": 1.0,
+        "total_tool_calls": 2,
+        "successful_tool_calls": 1,
+        "tool_call_success_rate": 0.5,
+        "total_rounds": 2,
+        "token_usage": {
+          "prompt_tokens": 5423,
+          "completion_tokens": 798,
+          "total_tokens": 6221
+        },
+        "p95_latency_ms": 3483.18
+      },
+      "cases": [
+        {
+          "id": "tool_error_recovery",
+          "passed": true,
+          "errors": [],
+          "rounds": 2,
+          "tool_calls": [
+            {
+              "tool": "find_in_document",
+              "status": "error"
+            },
+            {
+              "tool": "search_document",
+              "status": "ok"
+            }
+          ],
+          "citations": {
+            "supported": 1,
+            "total": 1
+          },
+          "tool_call_success_rate": 0.5,
+          "latency_ms": 3483.18,
+          "token_usage": {
+            "prompt_tokens": 5423,
+            "completion_tokens": 798,
+            "total_tokens": 6221
+          },
+          "budget_exceeded": false
+        }
+      ]
+    }
+  },
+  "live_caveat": "Initial live scoring used tool order. The later observed_retry check requires a separate model decision. No live response-boundary trace is available for these two runs. Never pool the follow-up into the first pass."
+}

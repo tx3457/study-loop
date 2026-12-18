@@ -94,6 +94,9 @@ eight-round budget on top of it.
   (plus unscoped legacy points). Returning context uses document-local history;
   its `session_count` is the global lifetime count and `document_session_count`
   counts document records whose original detail is still available.
+  `services/memory_archive.py` selects an ordered batch, identifies leftovers
+  from an interrupted archive, and computes the aggregate and its stable key.
+  The memory service owns locking, source retention and persistence.
   New briefs are first retained immutably in `session_sources`; the bounded
   `session_briefs` view can aggregate older records while retaining source IDs.
   Raw briefs from earlier versions are preserved before their next archive pass.
