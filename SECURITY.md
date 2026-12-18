@@ -118,6 +118,51 @@ text rather than executable embedding configuration. Any Chroma upgrade, remote
 client/server deployment, or changed advisory must trigger a new review of
 these exceptions. Remove an exception when a patched version is adopted.
 
+### PDF parsing
+
+The backend uses `pypdf==6.21.4` to cover the seven parser advisories
+CVE-2026-119203 through CVE-2026-119209 that affected 6.21.2.
+
+### orjson replacement (meteorjson)
+
+`orjson` has four unpatched advisories (`PYSEC-2026-4403`, `PYSEC-2026-4404`,
+`PYSEC-2026-4405`, and `PYSEC-2026-4406`; no upstream fix exists in `orjson`
+3.13.0). `chromadb==1.5.9`, `langsmith==0.8.18`, and
+`langgraph-checkpoint-postgres==3.1.3` depend on `orjson` transitively and are
+kept at their reviewed versions.
+
+StudyLoop excludes
+`orjson` via `requirements-excludes.txt` during installation with `uv==0.13.10`
+(`uv pip install --excludes requirements-excludes.txt`) and pins Trail of Bits'
+drop-in replacement `meteorjson[orjson]==3.13.0` together with its compatibility
+shim `meteorjson-orjson==0.1.0` (<https://github.com/trailofbits/meteorjson>).
+Both CI (`backend` and `dependency-audit`) and the container image run
+`scripts/verify_json_runtime.py` to confirm that no `orjson` distribution
+metadata is installed, `import orjson is meteorjson`, and core production
+packages are present. The `dependency-audit` job installs production
+`requirements.txt` into a clean isolated virtual environment and scans its
+actual `site-packages` with `pip-audit==2.10.1 --path ... --strict`, auditing
+all installed production packages and transitive dependencies without adding any
+new `--ignore-vuln` entries.
+
+The three upstream distributions still declare a dependency named `orjson`.
+Package metadata checks can therefore report those requirements as missing.
+The compatibility layer redirects the imports at interpreter startup.
+A plain pip reinstall can reintroduce the vulnerable package. Use the
+[documented installation commands](docs/DEVELOPMENT.md#local-development).
+
+Trail of Bits plans to maintain the fork through **2027-05-31**.
+Review the replacement before this date.
+
+- Re-evaluate on or before **2027-05-31**, or earlier whenever upstream `orjson`,
+  `meteorjson`, or the transitive dependents publish relevant releases.
+- Remove `requirements-excludes.txt` and the `meteorjson`/`meteorjson-orjson`
+  pins once upstream `orjson` releases a fix for `PYSEC-2026-4403` through
+  `PYSEC-2026-4406` (or all transitive dependents stop requiring `orjson`) and
+  `pip-audit` passes cleanly without exclusions.
+- If no upstream fix exists by **2027-05-31**, explicitly decide whether to
+  adopt a supported replacement or migrate the affected dependencies.
+
 ### Starlette security baseline
 
 Both API runtimes pin FastAPI 0.133.1 and Starlette 1.3.1. FastAPI 0.122.0
