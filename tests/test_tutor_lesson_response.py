@@ -176,8 +176,7 @@ class TestLessonDoesNotLeakAcrossTurns(unittest.IsolatedAsyncioTestCase):
         with patch.object(gw.grader_agent, "ainvoke", AsyncMock(return_value={"grading_report": report})), \
              patch.object(gw.adapt_writer, "ainvoke", AsyncMock(return_value={})), \
              patch.object(gw, "get_mastery", AsyncMock(return_value=0.9)), \
-             patch.object(gw, "consolidate_session_extras", AsyncMock(return_value=None)), \
-             patch.object(gw, "update_after_session", AsyncMock(return_value=None)):
+             patch.object(gw, "consolidate_session_extras", AsyncMock(return_value=None)):
             out = await gw.grader_worker(state)
         self.assertIn("lesson", out, "必须显式写回 None；不写的话 state 里的旧讲解会一直留着")
         self.assertIsNone(out["lesson"])

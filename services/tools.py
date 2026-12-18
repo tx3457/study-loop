@@ -20,16 +20,21 @@ import unicodedata
 from typing import Any, Awaitable, Callable, Optional
 from urllib.parse import quote, unquote, urlsplit
 
+from services.context_control import (
+    project_learner_profile,
+    serialize_tool_json,
+    valid_unit_score,
+)
 from services.document_outline import build_outline
 from services.learning_path import generate_learning_path
 from services.injection import scan_untrusted_content
 from services.mcp_client import mcp_registry
 from services.mcp_servers import mcp_live_enabled
 from services.memory import (
-    append_weak_points,
+    commit_tool_grade_event,
+    get_scoped_weak_point_entries,
     get_user_profile,
     persist_memory_snapshot,
-    update_mastery,
 )
 from services.rag import generate_question
 from services.session import adaptive_generation_params
@@ -38,7 +43,13 @@ from services.tool_registry import (
     Tool,
     ToolArgumentBinding,
     ToolMetadata,
+    ToolPolicyViolation,
     tool_registry,
+)
+from services.tool_scope import (
+    TOOL_GRADE_EVENT_PREFIX,
+    canonical_grade_digest,
+    current_tool_grade_context,
 )
 from services.retry import with_retry
 from services.vectorstore import (
@@ -644,24 +655,45 @@ async def _generate_quiz(
     user_id: str,
     topic: str = "",
     count: int = 3,
-    difficulty: str = "medium",
-    type: str = "choice",
+    difficulty: str | None = None,
+    type: str | None = None,
+    *,
+    difficulty_explicit: bool | None = None,
+    type_explicit: bool | None = None,
 ) -> str:
+    from services.session import resolve_quiz_generation_options
+
     effective_topic = str(topic or "").strip() or "文档综合内容"
-    # Same adaptation as the Quiz page: an Agent that sets a quiz should also
-    # aim it at this learner's weak and due-for-review points.
-    difficulty_score, weak_points = await adaptive_generation_params(
-        user_id, document_id, difficulty
+    diff_is_explicit = (
+        difficulty_explicit if difficulty_explicit is not None else (difficulty is not None)
     )
+    type_is_explicit = (
+        type_explicit if type_explicit is not None else (type is not None)
+    )
+    # Same adaptation & preference resolution as the Quiz page:
+    # explicit request > declared preference (doc > global) > mastery.
+    options = await resolve_quiz_generation_options(
+        user_id,
+        document_id,
+        difficulty=difficulty if difficulty is not None else "medium",
+        question_type=type if type is not None else "choice",
+        difficulty_explicit=diff_is_explicit,
+        type_explicit=type_is_explicit,
+        adaptive_params_fn=adaptive_generation_params,
+    )
+    extra_gen_kwargs: dict[str, Any] = {}
+    if options["prompt_safe_hints"]:
+        extra_gen_kwargs["preference_hints"] = options["prompt_safe_hints"]
     quiz = await generate_question(
         document_id=document_id,
         description=effective_topic,
         count=count,
-        difficulty=difficulty,
-        type=type,
-        difficulty_score=difficulty_score,
-        weak_points=weak_points,
+        difficulty=options["difficulty"],
+        type=options["question_type"],
+        difficulty_score=options["difficulty_score"],
+        weak_points=options["weak_points"],
         owner_id=user_id,
+        **extra_gen_kwargs,
     )
     return quiz.model_dump_json(ensure_ascii=False)
 
@@ -670,37 +702,88 @@ async def _get_user_profile(
     user_id: str,
     document_id: str | None = None,
 ) -> str:
-    profile = await get_user_profile(user_id)
-    if not isinstance(profile, dict):
-        return json.dumps(profile, ensure_ascii=False, default=str)
-
-    topic_mastery = profile.get("topic_mastery")
-    mastery_values = {
-        str(topic): float(value)
-        for topic, value in (
-            topic_mastery.items() if isinstance(topic_mastery, dict) else []
-        )
-        if isinstance(value, (int, float)) and not isinstance(value, bool)
-    }
-    if document_id and document_id in mastery_values:
-        mastery = mastery_values[document_id]
-        mastery_scope = document_id
-    elif mastery_values:
-        mastery = sum(mastery_values.values()) / len(mastery_values)
-        mastery_scope = "all_topics"
-    else:
-        mastery = None
-        mastery_scope = document_id or "all_topics"
-
-    return json.dumps(
-        {
-            **profile,
-            "mastery": round(mastery, 3) if mastery is not None else None,
-            "mastery_scope": mastery_scope,
-        },
-        ensure_ascii=False,
-        default=str,
+    from services.learner_preferences import (
+        get_memory_controls_fail_closed,
+        is_document_personalization_paused,
+        is_weak_point_ignored,
+        paused_document_ids,
+        resolve_effective_preferences,
     )
+
+    controls, controls_unavailable = await get_memory_controls_fail_closed(user_id)
+    doc_paused = controls_unavailable or (
+        document_id is not None and is_document_personalization_paused(controls, document_id)
+    )
+    resolved = await resolve_effective_preferences(user_id, document_id=document_id)
+    prompt_hints = dict(resolved.get("prompt_safe_hints") or {})
+
+    if doc_paused:
+        suppressed = project_learner_profile(
+            {"user_id": user_id, "topic_mastery": {}, "weak_points": [], "preferences": {}},
+            document_id=document_id,
+            scoped_weak_points=[],
+            user_id=user_id,
+            explicit_preferences=prompt_hints or None,
+            personalization_paused=True,
+        )
+        return serialize_tool_json(suppressed)
+
+    profile = await get_user_profile(user_id)
+    if profile is None:
+        if prompt_hints:
+            empty_proj = project_learner_profile(
+                {"user_id": user_id, "topic_mastery": {}, "weak_points": [], "preferences": {}},
+                document_id=document_id,
+                scoped_weak_points=[],
+                user_id=user_id,
+                explicit_preferences=prompt_hints,
+            )
+            return serialize_tool_json(empty_proj)
+        return serialize_tool_json(None)
+    if not isinstance(profile, dict):
+        return serialize_tool_json(project_learner_profile(profile, user_id=user_id))
+
+    paused_docs = paused_document_ids(controls)
+    filtered_profile = dict(profile)
+    if paused_docs and isinstance(profile.get("topic_mastery"), dict):
+        filtered_profile["topic_mastery"] = {
+            k: v
+            for k, v in profile["topic_mastery"].items()
+            if k not in paused_docs
+        }
+
+    raw_scoped_entries = await get_scoped_weak_point_entries(
+        user_id,
+        document_id=document_id,
+        global_only=(document_id is None),
+    )
+    scoped_entries = (
+        None
+        if raw_scoped_entries is None
+        else [
+            entry
+            for entry in raw_scoped_entries
+            if not (
+                isinstance(entry, dict)
+                and (
+                    ((entry.get("document_id") or document_id) in paused_docs)
+                    or is_weak_point_ignored(
+                        controls,
+                        entry.get("document_id") or document_id,
+                        str(entry.get("point") or ""),
+                    )
+                )
+            )
+        ]
+    )
+    projected = project_learner_profile(
+        filtered_profile,
+        document_id=document_id,
+        scoped_weak_points=scoped_entries,
+        user_id=user_id,
+        explicit_preferences=prompt_hints or None,
+    )
+    return serialize_tool_json(projected)
 
 
 async def _get_learning_path(document_id: str, user_id: str) -> str:
@@ -810,20 +893,34 @@ async def _grade_answer(
 
 async def _update_learning_profile(user_id: str, document_id: str, grade_result: dict | str) -> str:
     """Write a single-question grade result into the learner memory banks."""
-    _, score, gaps = _profile_update_values(grade_result)
-    mastery = await update_mastery(user_id, document_id, score)
-    if gaps:
-        await append_weak_points(user_id, gaps, document_id)
-    await persist_memory_snapshot()
+    ctx = current_tool_grade_context()
+    if ctx is None:
+        raise ToolPolicyViolation("missing_grade_event_context", "update_learning_profile")
+    if (
+        not isinstance(ctx.event_id, str)
+        or not ctx.event_id.startswith(TOOL_GRADE_EVENT_PREFIX)
+        or ctx.subject != user_id
+        or ctx.document_id != document_id
+    ):
+        raise ToolPolicyViolation("grade_event_context_mismatch", "update_learning_profile")
 
-    return json.dumps({
-        "user_id": user_id,
-        "document_id": document_id,
-        "score": round(float(score), 3),
-        "mastery": mastery,
-        "weak_points_added": gaps,
-        "mode": "memory_bank_update",
-    }, ensure_ascii=False)
+    result_dict, score, gaps = _profile_update_values(grade_result)
+    if canonical_grade_digest(result_dict) != ctx.grade_digest:
+        raise ToolPolicyViolation("grade_event_payload_mismatch", "update_learning_profile")
+
+    response = await commit_tool_grade_event(
+        user_id=user_id,
+        document_id=document_id,
+        score=score,
+        gaps=gaps,
+        event_id=ctx.event_id,
+        grade_digest=ctx.grade_digest,
+        observed_at=ctx.observed_at,
+        logical_session_id=ctx.logical_session_id,
+        grade_call_id=ctx.grade_call_id,
+        persist_fn=persist_memory_snapshot,
+    )
+    return json.dumps(response, ensure_ascii=False)
 
 
 async def _plan_next_step(
@@ -833,12 +930,46 @@ async def _plan_next_step(
     """Deterministic next-step planner for trace display."""
     profile_data = _coerce_dict(profile)
     result = _coerce_dict(last_result)
-    score = result.get("score")
-    if not isinstance(score, (int, float)):
-        score = 1.0 if result.get("is_correct") else 0.0
-    weak_points = profile_data.get("weak_points") or []
-    if result.get("knowledge_gap"):
-        weak_points = [result["knowledge_gap"], *weak_points]
+
+    if profile_data.get("personalization_paused") is True:
+        return json.dumps({
+            "action": "neutral_practice",
+            "recommendation": "当前文档已暂停个性化推荐，建议按常规节奏自由练习。",
+            "focus": [],
+            "based_on_score": None,
+            "personalization_paused": True,
+        }, ensure_ascii=False)
+
+    # Priority: explicit valid score -> explicit bool is_correct -> matched-scope mastery.
+    # Never substitute global average_correct_rate or turn missing score into 0.0.
+    score = valid_unit_score(result.get("score"))
+    if score is None and isinstance(result.get("is_correct"), bool):
+        score = 1.0 if result["is_correct"] else 0.0
+    if score is None:
+        score = valid_unit_score(profile_data.get("mastery"))
+
+    raw_points: list[str] = []
+    gap = result.get("knowledge_gap")
+    if isinstance(gap, str) and gap.strip():
+        raw_points.append(gap.strip())
+    for extra_gap in result.get("knowledge_gaps") or []:
+        if isinstance(extra_gap, str) and extra_gap.strip():
+            raw_points.append(extra_gap.strip())
+    for added in profile_data.get("weak_points_added") or []:
+        if isinstance(added, str) and added.strip():
+            raw_points.append(added.strip())
+    for existing in profile_data.get("weak_points") or []:
+        if isinstance(existing, str) and existing.strip():
+            raw_points.append(existing.strip())
+    weak_points = list(dict.fromkeys(raw_points))
+
+    if score is None:
+        return json.dumps({
+            "action": "diagnose",
+            "recommendation": "当前范围暂无可用作答或掌握度记录，建议先做一次基础诊断练习。",
+            "focus": weak_points[:3],
+            "based_on_score": None,
+        }, ensure_ascii=False)
 
     if score >= 0.8:
         action = "advance"
@@ -993,6 +1124,7 @@ def _register_all() -> None:
             max_retries=0,
             effect_mode=EffectMode.UNKNOWN,
             owner_argument="user_id",
+            contract_version="profile_projection_v2",
         ),
     ))
 
@@ -1087,6 +1219,7 @@ def _register_all() -> None:
                     target_argument="grade_result",
                 ),
             ),
+            contract_version="profile_projection_v2",
         ),
     ))
 
@@ -1140,6 +1273,7 @@ def _register_all() -> None:
                     target_argument="last_result.score",
                 ),
             ),
+            contract_version="profile_projection_v2",
         ),
     ))
 
@@ -1372,16 +1506,18 @@ async def dispatch_tool(
     idempotency_lease=None,
     on_before_handler: Callable[[], Awaitable[None]] | None = None,
     allowed_gated_arguments: frozenset[str] = frozenset(),
+    execution_context: object | None = None,
 ) -> str:
     """根据 tool_call 名字调用工具，返回 JSON 字符串。
 
     可选 run_id / user_id 用于 audit 关联，省略时按无关联标识执行。
     """
     logger.info("[tools] dispatch tool=%s arg_count=%d", name, len(arguments))
-    gated = (
-        {"allowed_gated_arguments": allowed_gated_arguments}
-        if allowed_gated_arguments else {}
-    )
+    extra: dict[str, Any] = {}
+    if allowed_gated_arguments:
+        extra["allowed_gated_arguments"] = allowed_gated_arguments
+    if execution_context is not None:
+        extra["execution_context"] = execution_context
     return await tool_registry.invoke(
         name,
         arguments,
@@ -1390,5 +1526,5 @@ async def dispatch_tool(
         idempotency_key=idempotency_key,
         idempotency_lease=idempotency_lease,
         on_before_handler=on_before_handler,
-        **gated,
+        **extra,
     )

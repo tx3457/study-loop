@@ -3,7 +3,7 @@
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 
 # Where a passage came from, ordered by how accountable that origin is. This is
@@ -97,6 +97,15 @@ class KnowledgeRunState(BaseModel):
     web_searches_used: int = Field(default=0, ge=0)
     web_fetches_used: int = Field(default=0, ge=0)
     evidence: dict[str, KnowledgeEvidence] = Field(default_factory=dict, max_length=64)
+    # Evidence IDs whose full text was visibly presented in an accepted model round.
+    observed_evidence_ids: list[str] = Field(default_factory=list, max_length=64)
+
+    @model_serializer(mode="wrap")
+    def omit_empty_observed_ids(self, handler):
+        data = handler(self)
+        if not data.get("observed_evidence_ids"):
+            data.pop("observed_evidence_ids", None)
+        return data
 
     @model_validator(mode="after")
     def validate_evidence_scope(self):

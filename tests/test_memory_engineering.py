@@ -60,31 +60,33 @@ class TestInferPreferences(unittest.TestCase):
     def test_difficulty_high_trend(self):
         history = [{"score": 0.9, "knowledge_gaps": []}, {"score": 0.85, "knowledge_gaps": []}]
         patch = self.infer(_report(0.9), history, {}, question_type="choice")
-        self.assertEqual(patch.get("preferred_difficulty"), "hard")
+        self.assertEqual(patch.get("recommended_difficulty"), "hard")
+        self.assertNotIn("preferred_difficulty", patch)
 
     def test_difficulty_low_trend(self):
         history = [{"score": 0.3, "knowledge_gaps": ["x"]}, {"score": 0.4, "knowledge_gaps": ["x"]}]
         patch = self.infer(_report(0.3), history, {})
-        self.assertEqual(patch.get("preferred_difficulty"), "easy")
+        self.assertEqual(patch.get("recommended_difficulty"), "easy")
 
     def test_difficulty_medium_trend(self):
         history = [{"score": 0.6}, {"score": 0.65}]
         patch = self.infer(_report(0.6), history, {})
-        self.assertEqual(patch.get("preferred_difficulty"), "medium")
+        self.assertEqual(patch.get("recommended_difficulty"), "medium")
 
     def test_insufficient_history_no_difficulty(self):
         # 仅 1 条 → 不推断难度（防单样本噪声）
         patch = self.infer(_report(0.9), [{"score": 0.9}], {})
-        self.assertNotIn("preferred_difficulty", patch)
+        self.assertNotIn("recommended_difficulty", patch)
 
     def test_type_perf_ema_and_preferred(self):
-        # 第一次 choice n=1 → 有 type_perf 但无 preferred_type；带入 current 第二次 n=2 → 有
+        # 第一次 choice n=1 → 有 type_perf 但无 strongest_type；第二次 n=2 → 有
         p1 = self.infer(_report(0.8), [{"score": 0.8}], {}, question_type="choice")
         self.assertIn("type_perf", p1)
-        self.assertNotIn("preferred_type", p1)
+        self.assertNotIn("strongest_type", p1)
         cur = {"type_perf": p1["type_perf"]}
         p2 = self.infer(_report(0.9), [{"score": 0.8}, {"score": 0.9}], cur, question_type="choice")
-        self.assertEqual(p2.get("preferred_type"), "choice")
+        self.assertEqual(p2.get("strongest_type"), "choice")
+        self.assertNotIn("preferred_type", p2)
 
     def test_repeated_gap_needs_explanation(self):
         history = [{"score": 0.4, "knowledge_gaps": ["递归"]}, {"score": 0.5, "knowledge_gaps": ["递归"]}]
@@ -169,8 +171,14 @@ class TestConsolidate(unittest.IsolatedAsyncioTestCase):
         )
 
         prefs = await m.get_preferences(uid)
-        self.assertEqual(prefs["type_perf"]["choice"]["n"], 1)
-        self.assertEqual(prefs["_consolidated_sessions"], ["replay-session"])
+        self.assertEqual(
+            prefs["learning_signals"][doc]["type_perf"]["choice"]["n"],
+            1,
+        )
+        self.assertEqual(
+            prefs["learning_signals"][doc]["_applied_session_ids"],
+            ["replay-session"],
+        )
 
     async def test_consolidate_writes_preferences_and_card(self):
         import services.memory as m
@@ -178,9 +186,12 @@ class TestConsolidate(unittest.IsolatedAsyncioTestCase):
         uid, doc = "cons_u1", "docA"
         history = [{"score": 0.85, "knowledge_gaps": []}, {"score": 0.9, "knowledge_gaps": []}]
         patch = await m.consolidate_session_extras(uid, _report(0.9), doc, history=history, question_type="choice")
-        self.assertEqual(patch.get("preferred_difficulty"), "hard")
+        self.assertEqual(patch.get("recommended_difficulty"), "hard")
         prefs = await m.get_preferences(uid)
-        self.assertEqual(prefs.get("preferred_difficulty"), "hard")
+        self.assertEqual(
+            prefs["learning_signals"][doc]["recommended_difficulty"],
+            "hard",
+        )
         self.assertIn("profile_card", prefs)
         self.assertIn("学习者画像", prefs["profile_card"])
 

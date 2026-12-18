@@ -147,6 +147,7 @@ class KnowledgeLLMProfile:
     extra_body: dict[str, object] | None = None
     semantic_fingerprint: str = "legacy"
     is_override: bool = False
+    provider_identity: str | None = None
 
     @property
     def call_kwargs(self) -> dict[str, object]:
@@ -317,6 +318,7 @@ def load_knowledge_llm_profile(
         },
         semantic_fingerprint=semantic_fingerprint,
         is_override=True,
+        provider_identity=_identity_url(config.base_url or ""),
     )
 
 

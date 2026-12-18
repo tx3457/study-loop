@@ -236,6 +236,8 @@ export async function startSession({
   count,
   difficulty,
   type,
+  difficulty_explicit,
+  type_explicit,
   user_id,
   learning_path_source,
   idempotency_key,
@@ -255,6 +257,8 @@ export async function startSession({
       difficulty,
       type,
       user_id,
+      ...(typeof difficulty_explicit === 'boolean' ? { difficulty_explicit } : {}),
+      ...(typeof type_explicit === 'boolean' ? { type_explicit } : {}),
       ...(learning_path_source ? { learning_path_source } : {}),
     }),
   })
@@ -424,23 +428,161 @@ export async function getDueReviews(userId = 'default_user') {
   return request(`/user/${encodeURIComponent(userId)}/reviews/due`)
 }
 
+/** 读取当前生效的学习偏好、来源标签与版本号。 */
+export async function getMemoryPreferences(
+  userId = 'default_user',
+  { documentId = null, signal } = {},
+) {
+  const query = documentId
+    ? `?${new URLSearchParams({ document_id: documentId })}`
+    : ''
+  return request(`/user/${encodeURIComponent(userId)}/memory/preferences${query}`, { signal })
+}
+
+/** 从用户主动粘贴的一句话生成未保存的偏好草稿（绝不自动落盘）。 */
+export async function parseMemoryPreferenceDraft(
+  sentence,
+  userId = 'default_user',
+  { signal } = {},
+) {
+  return request(`/user/${encodeURIComponent(userId)}/memory/preferences/draft`, {
+    method: 'POST',
+    signal,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sentence }),
+  })
+}
+
+/** 按作用域和版本 CAS 保存显式学习偏好。 */
+export async function updateMemoryPreferences(
+  {
+    scope = 'global',
+    document_id = null,
+    expected_revision = 0,
+    set_preferences = {},
+    unset_keys = [],
+    expires_at = null,
+    idempotency_key,
+  },
+  userId = 'default_user',
+) {
+  return request(`/user/${encodeURIComponent(userId)}/memory/preferences`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(idempotency_key ? { 'Idempotency-Key': idempotency_key } : {}),
+    },
+    body: JSON.stringify({
+      scope,
+      document_id,
+      expected_revision,
+      set_preferences,
+      unset_keys,
+      expires_at,
+    }),
+  })
+}
+
+/** 查看当前文档（或全局）的有界学习记忆说明与控制状态。 */
+export async function getMemoryOverview(
+  userId = 'default_user',
+  { documentId = null, signal } = {},
+) {
+  const query = documentId
+    ? `?${new URLSearchParams({ document_id: documentId })}`
+    : ''
+  return request(`/user/${encodeURIComponent(userId)}/memory${query}`, { signal })
+}
+
+/** 更新记忆控制（暂停/恢复个性化、忽略/恢复弱点、清除主动偏好），保留原始历史。 */
+export async function updateMemoryControls(
+  {
+    expected_revision = 0,
+    pause_document_id = null,
+    resume_document_id = null,
+    ignore_weak_points = [],
+    restore_weak_points = [],
+    clear_explicit_preferences_scope = null,
+    clear_document_id = null,
+    idempotency_key,
+  },
+  userId = 'default_user',
+) {
+  return request(`/user/${encodeURIComponent(userId)}/memory/controls`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(idempotency_key ? { 'Idempotency-Key': idempotency_key } : {}),
+    },
+    body: JSON.stringify({
+      expected_revision,
+      pause_document_id,
+      resume_document_id,
+      ignore_weak_points,
+      restore_weak_points,
+      clear_explicit_preferences_scope,
+      clear_document_id,
+    }),
+  })
+}
+
+/** 只读观察版下一步学习计划（最多 3 项，不影响当前自动出题）。 */
+export async function getNextStepPlan(
+  userId = 'default_user',
+  { documentId = null, signal } = {},
+) {
+  const query = documentId
+    ? `?${new URLSearchParams({ document_id: documentId })}`
+    : ''
+  return request(`/user/${encodeURIComponent(userId)}/memory/next-plan${query}`, { signal })
+}
+
+/** 跳过下一步学习计划中的某一项，跳过后不自动复活。 */
+export async function skipNextStepPlanItem(
+  { item_id, document_id = null },
+  userId = 'default_user',
+) {
+  return request(`/user/${encodeURIComponent(userId)}/memory/next-plan/skip`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ item_id, document_id }),
+  })
+}
+
+/** 只读观察版策略回放统计与轨迹（基于用户自己的真实决策与作答）。 */
+export async function getStrategyReplay(
+  userId = 'default_user',
+  { documentId = null, limit = 20, signal } = {},
+) {
+  const params = new URLSearchParams()
+  if (documentId) params.set('document_id', documentId)
+  if (limit) params.set('limit', String(limit))
+  const query = params.toString() ? `?${params}` : ''
+  return request(`/user/${encodeURIComponent(userId)}/memory/strategy-replay${query}`, { signal })
+}
+
 /** 错题本。身份由后端从 Authorization 头解析，这里不再自报 user_id。 */
 export async function getWrongQuestions(documentId) {
   return request(`/wrong-questions/${encodeURIComponent(documentId)}`)
 }
 
-/** 用当前文档的持久错题创建一轮重练会话 */
+/** 用当前文档的持久错题创建一轮重练会话（可选指定到期复习目标） */
 export async function startWrongQuestionPractice(
   documentId,
   idempotencyKey,
-  { signal } = {},
+  { signal, dueTargetId = null } = {},
 ) {
+  const headers = {
+    ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
+    ...(dueTargetId ? { 'Content-Type': 'application/json' } : {}),
+  }
   return request(
     `/wrong-questions/${encodeURIComponent(documentId)}/practice`,
     {
       method: 'POST',
       signal,
-      headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {},
+      headers,
+      ...(dueTargetId ? { body: JSON.stringify({ due_target_id: dueTargetId }) } : {}),
     },
   )
 }

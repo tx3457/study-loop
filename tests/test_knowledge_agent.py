@@ -521,8 +521,13 @@ class KnowledgeAgentTests(unittest.IsolatedAsyncioTestCase):
         context = self.context(client)
 
         first = json.loads(await context.search("first"))
-        repeated = json.loads(await context.search("again"))
         evidence_id = first["evidence"][0]["evidence_id"]
+        # Before the model has accepted this evidence into observed_evidence_ids,
+        # a repeated search must still carry text so omitted evidence can be re-shown.
+        before_seen = json.loads(await context.search("before seen"))
+        self.assertIn("text", before_seen["evidence"][0])
+        context.mark_observed([evidence_id])
+        repeated = json.loads(await context.search("again"))
 
         self.assertEqual(len(first["evidence"]), 1)
         self.assertIn("text", first["evidence"][0])

@@ -188,6 +188,16 @@ class ProviderConfig:
         return not self.issues
 
     @property
+    def provider_identity(self) -> str | None:
+        if (
+            self.base_url is None
+            or _is_placeholder(self.base_url)
+            or not _valid_base_url(self.base_url)
+        ):
+            return None
+        return _identity_url(self.base_url)
+
+    @property
     def credential_identity(self) -> tuple[str, str] | None:
         if self.connection_issues or self.base_url is None or self.api_key is None:
             return None
@@ -414,3 +424,177 @@ def build_async_openai(
         timeout=timeout,
         max_retries=max_retries,
     )
+
+
+def _positive_int_env(env: Mapping[str, str], name: str) -> int | None:
+    raw = _clean(env.get(name))
+    if raw is None:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be a positive integer") from None
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+def _non_negative_int_env(env: Mapping[str, str], name: str) -> int | None:
+    raw = _clean(env.get(name))
+    if raw is None:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be a non-negative integer") from None
+    if value < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
+    return value
+
+
+def _choice_env(
+    env: Mapping[str, str],
+    name: str,
+    allowed: frozenset[str],
+    default: str | None = None,
+) -> str | None:
+    raw = _clean(env.get(name))
+    if raw is None:
+        return default
+    normalized = raw.lower()
+    if normalized not in allowed:
+        raise ValueError(f"{name} must be one of {sorted(allowed)}")
+    return normalized
+
+
+def load_context_control_mode(
+    environ: Mapping[str, str] | None = None,
+):
+    """Parse CONTEXT_CONTROL_MODE (off | shadow | enforce), defaulting to off."""
+    from services.context_control import VALID_CONTEXT_CONTROL_MODES
+
+    env = os.environ if environ is None else environ
+    mode = _choice_env(env, "CONTEXT_CONTROL_MODE", VALID_CONTEXT_CONTROL_MODES, default="off")
+    assert mode is not None
+    return mode
+
+
+def resolve_context_policy(
+    capability: str,
+    *,
+    environ: Mapping[str, str] | None = None,
+    provider_configs: Mapping[str, ProviderConfig] | None = None,
+    knowledge_profile=None,
+    requested_output_tokens: int | None = None,
+):
+    """Build a route-bound ``ContextPolicy`` without guessing capacities from model names.
+
+    Inheritance from chat is permitted ONLY when both normalized base_url and model
+    are identical.
+    """
+    from services.context_control import (
+        DEFAULT_OUTPUT_TOKENS,
+        VALID_OUTPUT_PARAMETERS,
+        VALID_REASONING_POLICIES,
+        ContextPolicy,
+    )
+
+    env = os.environ if environ is None else environ
+    mode = load_context_control_mode(env)
+    configs = load_provider_configs(env) if provider_configs is None else provider_configs
+    chat_cfg = configs["chat"]
+    chat_window = _positive_int_env(env, "LLM_CONTEXT_WINDOW_TOKENS")
+    chat_output_param = _choice_env(
+        env, "LLM_OUTPUT_PARAMETER", VALID_OUTPUT_PARAMETERS, default="max_tokens"
+    )
+    chat_reasoning = _choice_env(
+        env, "LLM_REASONING_POLICY", VALID_REASONING_POLICIES, default="none"
+    )
+    chat_output_tokens = _positive_int_env(env, "LLM_MAX_OUTPUT_TOKENS") or DEFAULT_OUTPUT_TOKENS
+    chat_headroom = _non_negative_int_env(env, "LLM_CONTEXT_HEADROOM_TOKENS")
+
+    if capability == "chat":
+        provider_identity = chat_cfg.provider_identity
+        model_name = chat_cfg.model
+        window = chat_window
+        output_param = chat_output_param or "max_tokens"
+        reasoning_policy = chat_reasoning or "none"
+        output_tokens = requested_output_tokens or chat_output_tokens
+        headroom = chat_headroom
+    elif capability == "structured":
+        struct_cfg = configs["structured"]
+        provider_identity = struct_cfg.provider_identity
+        model_name = struct_cfg.model
+        same_route = bool(
+            provider_identity is not None
+            and chat_cfg.provider_identity is not None
+            and provider_identity == chat_cfg.provider_identity
+            and model_name is not None
+            and model_name == chat_cfg.model
+        )
+        explicit_window = _positive_int_env(env, "STRUCTURED_CONTEXT_WINDOW_TOKENS")
+        window = explicit_window if explicit_window is not None else (chat_window if same_route else None)
+        explicit_param = _choice_env(env, "STRUCTURED_OUTPUT_PARAMETER", VALID_OUTPUT_PARAMETERS)
+        output_param = explicit_param or (chat_output_param if same_route else "max_tokens") or "max_tokens"
+        explicit_reasoning = _choice_env(env, "STRUCTURED_REASONING_POLICY", VALID_REASONING_POLICIES)
+        reasoning_policy = explicit_reasoning or (chat_reasoning if same_route else "none") or "none"
+        default_out = _positive_int_env(env, "STRUCTURED_MAX_OUTPUT_TOKENS") or (
+            chat_output_tokens if same_route else DEFAULT_OUTPUT_TOKENS
+        )
+        output_tokens = requested_output_tokens or default_out
+        explicit_headroom = _non_negative_int_env(env, "STRUCTURED_CONTEXT_HEADROOM_TOKENS")
+        headroom = explicit_headroom if explicit_headroom is not None else (chat_headroom if same_route else None)
+    elif capability == "knowledge":
+        is_override = bool(getattr(knowledge_profile, "is_override", False))
+        if knowledge_profile is not None and is_override:
+            provider_identity = getattr(knowledge_profile, "provider_identity", None)
+            model_name = getattr(knowledge_profile, "model", None)
+            profile_out = getattr(knowledge_profile, "max_output_tokens", None) or DEFAULT_OUTPUT_TOKENS
+        else:
+            provider_identity = chat_cfg.provider_identity
+            model_name = getattr(knowledge_profile, "model", None) or chat_cfg.model
+            profile_out = chat_output_tokens
+        same_route = (not is_override) or bool(
+            provider_identity is not None
+            and chat_cfg.provider_identity is not None
+            and provider_identity == chat_cfg.provider_identity
+            and model_name is not None
+            and model_name == chat_cfg.model
+        )
+        explicit_window = _positive_int_env(env, "KNOWLEDGE_QA_CONTEXT_WINDOW_TOKENS")
+        window = explicit_window if explicit_window is not None else (chat_window if same_route else None)
+        explicit_param = _choice_env(env, "KNOWLEDGE_QA_OUTPUT_PARAMETER", VALID_OUTPUT_PARAMETERS)
+        output_param = explicit_param or (chat_output_param if same_route else "max_tokens") or "max_tokens"
+        explicit_reasoning = _choice_env(env, "KNOWLEDGE_QA_REASONING_POLICY", VALID_REASONING_POLICIES)
+        reasoning_policy = explicit_reasoning or (chat_reasoning if same_route else "none") or "none"
+        output_tokens = requested_output_tokens or int(profile_out)
+        explicit_headroom = _non_negative_int_env(env, "KNOWLEDGE_QA_CONTEXT_HEADROOM_TOKENS")
+        headroom = explicit_headroom if explicit_headroom is not None else (chat_headroom if same_route else None)
+    else:
+        raise ValueError(f"unsupported context capability: {capability!r}")
+
+    return ContextPolicy.create(
+        capability=capability,
+        provider_identity=provider_identity,
+        model=model_name,
+        context_window_tokens=window,
+        output_tokens=output_tokens,
+        headroom_tokens=headroom,
+        output_parameter=output_param,
+        reasoning_policy=reasoning_policy,
+        mode=mode,
+    )
+
+
+def validate_context_control_configuration(
+    environ: Mapping[str, str] | None = None,
+) -> None:
+    """Statically validate declared context-control settings during application startup."""
+    env = os.environ if environ is None else environ
+    mode = load_context_control_mode(env)
+    if mode == "off":
+        return
+    # Parse and validate all declared route settings; invalid values raise ValueError.
+    configs = load_provider_configs(env)
+    for capability in ("chat", "structured", "knowledge"):
+        resolve_context_policy(capability, environ=env, provider_configs=configs)

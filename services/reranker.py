@@ -9,11 +9,6 @@ Cross-Encoder Reranker(第二阶段精排)
   3. env 开关:RERANKER_ENABLED=false 时跳过(ablation 对照用)
   4. GPU 自适应:RERANKER_DEVICE env 可显式指定;未指定则 torch.cuda 自动检测
   5. 失败安全:模型加载或推理失败 → raise RerankerUnavailable,上游决定降级
-
-为什么是 cross-encoder 不是 RRF?
-  - RRF 只融合 rank 而忽略 query-document 语义相似度
-  - cross-encoder 对 (query, doc) 对进行语义评分
-  - 两阶段流程先召回 top-N，再由 cross-encoder 精排 top-K（N>>K）
 """
 import asyncio
 import logging

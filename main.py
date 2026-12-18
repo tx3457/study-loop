@@ -24,15 +24,28 @@ from routers.audit import router as audit_router
 from routers.usage import router as usage_router
 from routers.health import router as health_router
 from services.auth import auth_enabled, require_user_id, verify_configuration
+from services.chat_history import ChatHistoryConflictError
+from services.learner_preferences import (
+    LearnerMemoryConflictError,
+    LearnerMemoryValidationError,
+)
+from services.memory import MemoryCommitShuttingDownError
 from services.memory_persist import load_snapshot, persist_snapshot
 from services.idempotency import (
     IdempotencyConflictError,
     InvalidIdempotencyKeyError,
 )
+from services.context_control import (
+    ContextBudgetExceeded,
+    ContextPolicyConfigurationError,
+    ModelOutputTruncatedError,
+    ProviderContextOverflow,
+)
 from services.provider_config import (
     ProviderDeadlineExceeded,
     ProviderConfigurationError,
     close_managed_provider_clients,
+    validate_context_control_configuration,
 )
 from services.retry import RetryExhausted
 from services.tool_registry import SideEffectAmbiguousError
@@ -53,23 +66,43 @@ from services.origin_guard import (
 logger = logging.getLogger(__name__)
 
 
+async def _start_memory_commits():
+    """Open a fresh learner-memory commit lifecycle before accepting requests."""
+    from services.memory import start_memory_commits
+
+    start_memory_commits()
+
+
 async def _load_memory_snapshot():
-    """本机记忆快照兜底：InMemoryStore 重启后从 JSON 回灌（生产 DATABASE_URL→PostgresStore 时 no-op）。"""
-    try:
-        n = load_snapshot()
-        if n:
-            logger.info("[startup] 跨会话记忆：从本机快照恢复 %s 条", n)
-    except Exception as exc:
-        logger.warning(
-            "[startup] load_snapshot failed; continuing error_type=%s",
-            type(exc).__name__,
-        )
+    """本机记忆快照兜底：InMemoryStore 重启后从 JSON 完整恢复（生产 DATABASE_URL→PostgresStore 时 no-op）。
+
+    损坏或不可读的本地快照必须拒绝启动并传播到 lifespan，防止空内存 Store 在退出时覆盖原文件。
+    """
+    from services.memory import recover_pending_memory_commits
+
+    n = load_snapshot()
+    if n:
+        logger.info("[startup] 跨会话记忆：从本机快照恢复 %s 条", n)
+    recovered = await recover_pending_memory_commits()
+    if recovered:
+        logger.info("[startup] 跨会话记忆：恢复关机未完成提交 %s 条", recovered)
 
 
 async def _save_memory_snapshot():
-    """正常退出前刷新本机记忆快照；PostgreSQL 后端自动 no-op。"""
+    """停机屏障：先停止接纳新提交、等待已开始的提交完成，再刷新本机最终快照。
+
+    超时无法确认完成时保留上次可靠快照、记录可恢复 pending 信息并显式报错，
+    绝不把后台半成品覆盖为最终快照。PostgreSQL 后端本地快照自动 no-op。
+    """
+    from services.memory import MemoryShutdownTimeoutError, shutdown_memory_commits
+
     try:
-        await persist_snapshot()
+        await shutdown_memory_commits(persist_fn=persist_snapshot)
+    except MemoryShutdownTimeoutError:
+        logger.error(
+            "[shutdown] learner-memory commit drain timed out; last reliable snapshot preserved"
+        )
+        raise
     except Exception as exc:
         logger.warning(
             "[shutdown] persist_snapshot failed; continuing error_type=%s",
@@ -153,9 +186,12 @@ async def lifespan(_app: FastAPI):
     try:
         # 令牌配置错误在这里就让进程起不来，而不是每个请求各报一次 500。
         verify_configuration()
+        # 显式开启上下文硬预算但缺少容量配置时，在启动阶段 fail-closed。
+        validate_context_control_configuration()
         # 页面放到本机以外却没设令牌，同样拒绝启动。
         require_token_for_remote_origins(_TRUSTED_ORIGINS, token_enabled=auth_enabled())
         await _start_vectorstore_io()
+        await _start_memory_commits()
         await _load_memory_snapshot()
         memory_snapshot_loaded = True
         await _connect_mcp_live_servers()
@@ -301,6 +337,71 @@ async def side_effect_ambiguous_handler(
     )
 
 
+@app.exception_handler(LearnerMemoryValidationError)
+async def learner_memory_validation_handler(
+    request: Request, exc: LearnerMemoryValidationError
+):
+    return JSONResponse(
+        status_code=400,
+        content={
+            "error": "参数错误",
+            "detail": str(exc),
+            "code": "invalid_memory_request",
+        },
+    )
+
+
+@app.exception_handler(LearnerMemoryConflictError)
+async def learner_memory_conflict_handler(
+    request: Request, exc: LearnerMemoryConflictError
+):
+    content: dict[str, object] = {
+        "detail": exc.detail,
+        "code": exc.code,
+        "reason": exc.reason,
+    }
+    if exc.current_revision is not None:
+        content["current_revision"] = exc.current_revision
+    return JSONResponse(status_code=409, content=content)
+
+
+@app.exception_handler(MemoryCommitShuttingDownError)
+async def memory_commit_shutting_down_handler(
+    request: Request, exc: MemoryCommitShuttingDownError
+):
+    logger.warning(
+        "learner-memory commit rejected during shutdown request_id=%s",
+        current_request_id(),
+    )
+    return JSONResponse(
+        status_code=503,
+        content={
+            "error": "服务正在关闭",
+            "detail": "服务正在保存学习记录并关闭，请稍后重试",
+            "code": "service_shutting_down",
+        },
+    )
+
+
+@app.exception_handler(ChatHistoryConflictError)
+async def chat_history_conflict_handler(
+    request: Request, exc: ChatHistoryConflictError
+):
+    details = {
+        "idempotency_conflict": "该 Idempotency-Key 已用于不同的对话请求，请生成新 key",
+        "request_in_progress": "相同对话请求正在处理中，请稍后重试",
+        "conversation_busy": "当前会话正在处理其他请求，请稍后重试",
+    }
+    return JSONResponse(
+        status_code=409,
+        content={
+            "detail": details.get(exc.code, "当前对话请求冲突，请稍后重试"),
+            "code": exc.code,
+            "reason": exc.reason,
+        },
+    )
+
+
 @app.exception_handler(IdempotencyConflictError)
 async def idempotency_conflict_handler(
     request: Request, exc: IdempotencyConflictError
@@ -398,6 +499,83 @@ async def provider_configuration_handler(
             "error": "服务暂时不可用",
             "detail": "模型服务尚未正确配置",
             "code": "provider_not_configured",
+        },
+    )
+
+
+@app.exception_handler(ContextBudgetExceeded)
+async def context_budget_exceeded_handler(
+    request: Request, exc: ContextBudgetExceeded
+):
+    logger.warning(
+        "context budget exceeded request_id=%s capability=%s",
+        current_request_id(),
+        exc.capability,
+    )
+    return JSONResponse(
+        status_code=413,
+        content={
+            "error": "上下文超限",
+            "detail": "请求上下文超出当前模型窗口预算，请精简输入后重试",
+            "code": "context_budget_exceeded",
+        },
+    )
+
+
+@app.exception_handler(ContextPolicyConfigurationError)
+async def context_policy_configuration_handler(
+    request: Request, exc: ContextPolicyConfigurationError
+):
+    logger.warning(
+        "context policy unconfigured request_id=%s capability=%s reason=%s",
+        current_request_id(),
+        exc.capability,
+        exc.reason,
+    )
+    return JSONResponse(
+        status_code=503,
+        content={
+            "error": "服务暂时不可用",
+            "detail": "上下文预算策略尚未正确配置",
+            "code": "context_policy_unconfigured",
+        },
+    )
+
+
+@app.exception_handler(ProviderContextOverflow)
+async def provider_context_overflow_handler(
+    request: Request, exc: ProviderContextOverflow
+):
+    logger.warning(
+        "provider context overflow request_id=%s capability=%s",
+        current_request_id(),
+        exc.capability,
+    )
+    return JSONResponse(
+        status_code=503,
+        content={
+            "error": "服务暂时不可用",
+            "detail": "请求上下文超出模型服务限制，请精简后重试",
+            "code": "provider_context_overflow",
+        },
+    )
+
+
+@app.exception_handler(ModelOutputTruncatedError)
+async def model_output_truncated_handler(
+    request: Request, exc: ModelOutputTruncatedError
+):
+    logger.warning(
+        "model output truncated request_id=%s error_type=%s",
+        current_request_id(),
+        type(exc).__name__,
+    )
+    return JSONResponse(
+        status_code=503,
+        content={
+            "error": "服务暂时不可用",
+            "detail": "模型输出达到长度上限，未发布不完整结果；请重试",
+            "code": "model_output_truncated",
         },
     )
 

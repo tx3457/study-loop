@@ -53,6 +53,10 @@ from services.learning_path_store import (
     LearningPathRecord,
     learning_path_store,
 )
+from services.learner_preferences import (
+    filter_weak_points_with_controls,
+    is_weak_point_ignored,
+)
 from services.memory import (
     append_decision,
     commit_learning_memory,
@@ -61,7 +65,11 @@ from services.memory import (
 )
 from services.quiz_sessions import QuizSessionApiError
 from services.rag import generate_question
-from services.session import InvalidQuizResponseError, validate_provider_questions
+from services.session import (
+    InvalidQuizResponseError,
+    read_controlled_learning_state,
+    validate_provider_questions,
+)
 from services.vectorstore import ensure_document_available
 
 
@@ -632,6 +640,86 @@ async def _response(
     )
 
 
+def _sanitize_decision_for_controls(
+    decision: NextStepDecision,
+    *,
+    controls: dict[str, Any],
+    document_id: str,
+    paused: bool,
+) -> NextStepDecision:
+    sanitized = decision.model_copy(deep=True)
+    if paused:
+        sanitized.target_weak_points = []
+    else:
+        sanitized.target_weak_points = filter_weak_points_with_controls(
+            sanitized.target_weak_points,
+            controls,
+            document_id=document_id,
+        )
+    return sanitized
+
+
+def _filter_report_for_controls(
+    report: GradingReport | None,
+    *,
+    controls: dict[str, Any],
+    document_id: str,
+    paused: bool,
+) -> GradingReport | None:
+    if report is None or paused:
+        return None
+    filtered = report.model_copy(deep=True)
+    for grade in filtered.grades:
+        if grade.knowledge_gap and is_weak_point_ignored(
+            controls, document_id, grade.knowledge_gap
+        ):
+            grade.knowledge_gap = None
+    return filtered
+
+
+def _filter_history_for_controls(
+    history: list[AdaptiveTurn],
+    *,
+    controls: dict[str, Any],
+    document_id: str,
+    paused: bool,
+) -> list[AdaptiveTurn]:
+    if paused:
+        return []
+    filtered: list[AdaptiveTurn] = []
+    for item in history:
+        copy_item = item.model_copy(deep=True)
+        copy_item.knowledge_gaps = filter_weak_points_with_controls(
+            copy_item.knowledge_gaps,
+            controls,
+            document_id=document_id,
+        )
+        filtered.append(copy_item)
+    return filtered
+
+
+def _can_reuse_pending_decision(
+    pending: AdaptivePendingSubmit,
+    *,
+    control_state: dict[str, Any],
+    document_id: str,
+) -> bool:
+    if pending.next_decision is None:
+        return False
+    if control_state["paused"] or control_state["controls_unavailable"]:
+        return False
+    # A pending decision is bound to the controls that informed it.
+    if control_state["control_revision"] != pending.decision_control_revision:
+        return False
+    controls = control_state["controls"]
+    if any(
+        is_weak_point_ignored(controls, document_id, pt)
+        for pt in pending.next_decision.target_weak_points
+    ):
+        return False
+    return True
+
+
 async def _generate_quiz(
     *,
     session_id: str,
@@ -639,7 +727,22 @@ async def _generate_quiz(
     document_id: str,
     decision: NextStepDecision,
     turn: int,
+    controls: dict[str, Any] | None = None,
+    paused: bool = False,
 ) -> QuizSession:
+    target_weak_points = (
+        []
+        if paused
+        else (
+            filter_weak_points_with_controls(
+                decision.target_weak_points,
+                controls,
+                document_id=document_id,
+            )
+            if controls is not None
+            else list(decision.target_weak_points)
+        )
+    )
     generated = await generate_question(
         document_id,
         decision.topic,
@@ -647,7 +750,7 @@ async def _generate_quiz(
         decision.difficulty,
         decision.question_type,
         difficulty_score=decision.difficulty_score,
-        weak_points=decision.target_weak_points,
+        weak_points=target_weak_points,
         owner_id=user_id,
     )
     questions = getattr(generated, "questions", None)
@@ -667,16 +770,35 @@ async def _generate_quiz(
 async def _generate_lesson(
     aggregate: AdaptiveSessionAggregate,
     decision: NextStepDecision,
+    *,
+    controls: dict[str, Any] | None = None,
+    paused: bool = False,
 ) -> str:
-    weak_points = decision.target_weak_points
-    if not weak_points and aggregate.current_artifact.trajectory:
-        weak_points = aggregate.current_artifact.trajectory[-1].knowledge_gaps
+    if paused:
+        weak_points: list[str] = []
+        filtered_report: GradingReport | None = None
+    else:
+        weak_points = list(decision.target_weak_points)
+        if not weak_points and aggregate.current_artifact.trajectory:
+            weak_points = list(aggregate.current_artifact.trajectory[-1].knowledge_gaps)
+        if controls is not None:
+            weak_points = filter_weak_points_with_controls(
+                weak_points, controls, document_id=aggregate.document_id
+            )
+            filtered_report = _filter_report_for_controls(
+                aggregate.last_report,
+                controls=controls,
+                document_id=aggregate.document_id,
+                paused=False,
+            )
+        else:
+            filtered_report = aggregate.last_report
     return await generate_lesson(
         document_id=aggregate.document_id,
         topic=decision.topic,
-        weak_points=weak_points or [],
+        weak_points=weak_points,
         owner_id=aggregate.user_id,
-        last_report=aggregate.last_report,
+        last_report=filtered_report,
     )
 
 
@@ -684,14 +806,28 @@ async def _opening_state(
     req: AdaptiveStartRequest,
     session_id: str,
 ) -> AdaptiveSessionAggregate:
-    mastery = await get_mastery(req.user_id, req.document_id)
-    weak_points = await get_weak_points(req.user_id, req.document_id)
+    control_state = await read_controlled_learning_state(
+        req.user_id,
+        req.document_id,
+        get_mastery_fn=get_mastery,
+        get_weak_points_fn=get_weak_points,
+    )
+    controls = control_state["controls"]
+    paused = control_state["paused"]
+    mastery = control_state["mastery"]
+    weak_points = control_state["weak_points"]
     decision = await decide_next_step(
         goal=req.goal,
         mastery=mastery,
         weak_points=weak_points,
         history=[],
         last_report=None,
+    )
+    decision = _sanitize_decision_for_controls(
+        decision,
+        controls=controls,
+        document_id=req.document_id,
+        paused=paused,
     )
     history = [_turn_from_decision(1, decision)]
 
@@ -744,7 +880,7 @@ async def _opening_state(
         lesson = await generate_lesson(
             document_id=req.document_id,
             topic=decision.topic,
-            weak_points=decision.target_weak_points or weak_points,
+            weak_points=[] if paused else (decision.target_weak_points or weak_points),
             owner_id=req.user_id,
             last_report=None,
         )
@@ -770,6 +906,8 @@ async def _opening_state(
         document_id=req.document_id,
         decision=decision,
         turn=1,
+        controls=controls,
+        paused=paused,
     )
     artifact = _artifact(
         session_id=session_id,
@@ -996,29 +1134,55 @@ async def _write_checkpointed_memory(
         nonlocal decision_written
         if answered_decision is None:
             return
-        await append_decision(
-            aggregate.user_id,
-            {
-                "decision_id": (
-                    f"adaptive:{aggregate.adaptive_session_id}:turn:{pending.turn}:decision"
-                ),
-                "agent": "adaptive_loop",
-                "decision": answered_decision.action,
-                "rationale": answered_decision.reason,
-                "turn": pending.turn,
-                "session_id": report.session_id,
-                "score": report.score,
-            },
-        )
+        action_strategy_map = {
+            "remediate": "remediate_error",
+            "advance": "advance_difficulty",
+            "continue": "consolidate_practice",
+            "teach": "remediate_error",
+        }
+        decision_targets = [
+            pt.strip()
+            for pt in answered_decision.target_weak_points
+            if isinstance(pt, str) and pt.strip()
+        ]
+        decision_payload: dict[str, Any] = {
+            "decision_id": (
+                f"adaptive:{aggregate.adaptive_session_id}:turn:{pending.turn}:decision"
+            ),
+            "agent": "adaptive_loop",
+            "document_id": aggregate.document_id,
+            "decision": answered_decision.action,
+            "strategy": action_strategy_map.get(
+                answered_decision.action, "consolidate_practice"
+            ),
+            "topic": answered_decision.topic,
+            "difficulty": answered_decision.difficulty,
+            "difficulty_score": answered_decision.difficulty_score,
+            "question_type": answered_decision.question_type,
+            "target_weak_points": decision_targets,
+            "eligible_targets": decision_targets,
+            "rationale": answered_decision.reason,
+            "turn": pending.turn,
+            "session_id": report.session_id,
+            "score": report.score,
+        }
+        if len(decision_targets) == 1:
+            decision_payload["concept"] = decision_targets[0]
+        await append_decision(aggregate.user_id, decision_payload)
         decision_written = True
+
+    def mark_written() -> None:
+        quiz.profile_written = True
+        quiz.review_schedule_written = True
 
     await commit_learning_memory(
         aggregate.user_id,
         report,
         aggregate.document_id,
         questions=quiz.questions,
+        session_origin="standard",
         after_write=record_decision,
-        on_core_written=lambda: setattr(quiz, "profile_written", True),
+        on_core_written=mark_written,
     )
     # ``commit_learning_memory`` deliberately treats its audit callback as
     # fail-soft. Adaptive cannot checkpoint the shared memory marker until the
@@ -1035,14 +1199,35 @@ async def _checkpoint_mastery_and_decision(
     token: str,
     *,
     previous_was_teach: bool,
-) -> tuple[StoredAdaptiveSession, NextStepDecision]:
+) -> tuple[StoredAdaptiveSession, NextStepDecision, float | None, dict[str, Any]]:
     pending = aggregate.pending
     if pending is None:
         raise _corrupt()
-    if pending.next_decision is not None:
-        return record, pending.next_decision
 
-    mastery = await get_mastery(aggregate.user_id, aggregate.document_id)
+    # Recheck permission before reading private history or reusing saved work.
+    control_state = await read_controlled_learning_state(
+        aggregate.user_id,
+        aggregate.document_id,
+        controls_only=pending.next_decision is not None,
+        get_mastery_fn=get_mastery,
+        get_weak_points_fn=get_weak_points,
+    )
+    if pending.next_decision is not None:
+        if _can_reuse_pending_decision(
+            pending, control_state=control_state, document_id=aggregate.document_id
+        ):
+            return record, pending.next_decision, pending.mastery, control_state
+        if not control_state["paused"]:
+            control_state = await read_controlled_learning_state(
+                aggregate.user_id,
+                aggregate.document_id,
+                get_mastery_fn=get_mastery,
+                get_weak_points_fn=get_weak_points,
+            )
+    controls = control_state["controls"]
+    paused = control_state["paused"]
+    pending.next_decision = None
+    mastery = control_state["mastery"]
     pending.mastery = mastery
     if not previous_was_teach:
         report = aggregate.last_report
@@ -1056,28 +1241,53 @@ async def _checkpoint_mastery_and_decision(
         aggregate.current_artifact.trajectory = history
     record = await _checkpoint(record, token, aggregate)
 
-    weak_points = await get_weak_points(aggregate.user_id, aggregate.document_id)
+    weak_points = control_state["weak_points"]
+    filtered_history = _filter_history_for_controls(
+        aggregate.current_artifact.trajectory,
+        controls=controls,
+        document_id=aggregate.document_id,
+        paused=paused,
+    )
+    filtered_report = _filter_report_for_controls(
+        aggregate.last_report,
+        controls=controls,
+        document_id=aggregate.document_id,
+        paused=paused,
+    )
     decision = await decide_next_step(
         goal=aggregate.goal,
         mastery=mastery,
         weak_points=weak_points,
-        history=aggregate.current_artifact.trajectory,
-        last_report=aggregate.last_report,
+        history=filtered_history,
+        last_report=filtered_report,
         allow_teach=not previous_was_teach,
     )
-    pending.next_decision = decision
-    record = await _checkpoint(record, token, aggregate)
-    return record, decision
+    decision = _sanitize_decision_for_controls(
+        decision,
+        controls=controls,
+        document_id=aggregate.document_id,
+        paused=paused,
+    )
+    if mastery is not None and not paused:
+        pending.next_decision = decision
+        pending.decision_control_revision = control_state["control_revision"]
+        record = await _checkpoint(record, token, aggregate)
+    return record, decision, mastery, control_state
 
 
 async def _next_artifact(
     aggregate: AdaptiveSessionAggregate,
     decision: NextStepDecision,
+    *,
+    effective_mastery: float | None,
+    control_state: dict[str, Any],
 ) -> tuple[AdaptiveTurnArtifact, QuizSession | None, str]:
     pending = aggregate.pending
     if pending is None:
         raise _corrupt()
-    mastery = pending.mastery
+    controls = control_state["controls"]
+    paused = control_state["paused"]
+    mastery = effective_mastery
     history = [item.model_copy(deep=True) for item in aggregate.current_artifact.trajectory]
     report = aggregate.last_report
 
@@ -1126,7 +1336,12 @@ async def _next_artifact(
     next_turn = pending.turn + 1
     history.append(_turn_from_decision(next_turn, decision))
     if decision.action == "teach":
-        lesson = await _generate_lesson(aggregate, decision)
+        lesson = await _generate_lesson(
+            aggregate,
+            decision,
+            controls=controls,
+            paused=paused,
+        )
         artifact = _artifact(
             session_id=aggregate.adaptive_session_id,
             turn=next_turn,
@@ -1144,6 +1359,8 @@ async def _next_artifact(
         document_id=aggregate.document_id,
         decision=decision,
         turn=next_turn,
+        controls=controls,
+        paused=paused,
     )
     artifact = _artifact(
         session_id=aggregate.adaptive_session_id,
@@ -1186,13 +1403,20 @@ async def _execute_claimed_submit(
             report,
         )
 
-    record, decision = await _checkpoint_mastery_and_decision(
-        aggregate,
-        record,
-        token,
-        previous_was_teach=previous_was_teach,
+    record, decision, effective_mastery, control_state = (
+        await _checkpoint_mastery_and_decision(
+            aggregate,
+            record,
+            token,
+            previous_was_teach=previous_was_teach,
+        )
     )
-    artifact, current_quiz, status = await _next_artifact(aggregate, decision)
+    artifact, current_quiz, status = await _next_artifact(
+        aggregate,
+        decision,
+        effective_mastery=effective_mastery,
+        control_state=control_state,
+    )
 
     pending = aggregate.pending
     if pending is None:

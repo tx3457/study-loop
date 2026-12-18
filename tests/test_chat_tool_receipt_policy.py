@@ -272,14 +272,24 @@ class TestChatToolReceiptPolicy(unittest.IsolatedAsyncioTestCase):
                     % (user_id, document_id)
                 )
 
-            async def profile_handler(user_id):
+            async def profile_handler(user_id, document_id=None):
                 marker_seen.append((
                     "get_user_profile",
                     await store.has_effect_started(key),
                 ))
-                return '{"user_id":"%s"}' % user_id
+                return '{"user_id":"%s","mastery_scope":"%s"}' % (
+                    user_id,
+                    document_id or "all_topics",
+                )
 
             client = _mock_client([
+                _assistant_message(tool_calls=[
+                    _tool_call(
+                        "grade",
+                        "grade_answer",
+                        '{"question":"1+1","answer":"2","correct_answer":"2"}',
+                    ),
+                ]),
                 _assistant_message(tool_calls=[
                     _tool_call("idempotent", idempotent_tool.name, "{}"),
                     _tool_call("profile", "get_user_profile", '{"user_id":"u"}'),
@@ -353,6 +363,7 @@ class TestChatToolReceiptPolicy(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     first.tools_called,
                     [
+                        "grade_answer",
                         idempotent_tool.name,
                         "get_user_profile",
                         "update_learning_profile",
@@ -360,8 +371,8 @@ class TestChatToolReceiptPolicy(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(replay, first)
                 self.assertEqual(mismatch.exception.reason, "payload_mismatch")
-                self.assertEqual(client.chat.completions.create.await_count, 2)
-                self.assertEqual(definition_loader.call_count, 2)
+                self.assertEqual(client.chat.completions.create.await_count, 3)
+                self.assertEqual(definition_loader.call_count, 3)
                 self.assertEqual(injection_check.await_count, 1)
                 self.assertTrue(captured_allowlists)
                 self.assertTrue(all(
@@ -372,6 +383,7 @@ class TestChatToolReceiptPolicy(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     [record.tool_name for record in new_records],
                     [
+                        "grade_answer",
                         idempotent_tool.name,
                         "get_user_profile",
                         "update_learning_profile",
@@ -401,6 +413,11 @@ class TestChatToolReceiptPolicy(unittest.IsolatedAsyncioTestCase):
                 return '{"status":"updated"}'
 
             client = _mock_client([
+                _assistant_message(tool_calls=[_tool_call(
+                    "grade",
+                    "grade_answer",
+                    '{"question":"1+1","answer":"2","correct_answer":"2"}',
+                )]),
                 _assistant_message(tool_calls=[_tool_call(
                     "write",
                     "update_learning_profile",
@@ -448,11 +465,11 @@ class TestChatToolReceiptPolicy(unittest.IsolatedAsyncioTestCase):
 
                 self.assertEqual(len(effects), 1)
                 self.assertEqual(replay.response, "canonical response")
-                self.assertEqual(replay.tools_called, ["update_learning_profile"])
-                self.assertEqual(client.chat.completions.create.await_count, 2)
+                self.assertEqual(replay.tools_called, ["grade_answer", "update_learning_profile"])
+                self.assertEqual(client.chat.completions.create.await_count, 3)
                 new_records = tool_registry._audit_log[len(original_audit):]
-                self.assertEqual(len(new_records), 1)
-                self.assertEqual(new_records[0].status, "ok")
+                self.assertEqual(len(new_records), 2)
+                self.assertEqual(new_records[-1].status, "ok")
             finally:
                 tool_registry._audit_log[:] = original_audit
 
@@ -473,6 +490,11 @@ class TestChatToolReceiptPolicy(unittest.IsolatedAsyncioTestCase):
                 raise RuntimeError("provider acknowledgement lost after write")
 
             client = _mock_client([
+                _assistant_message(tool_calls=[_tool_call(
+                    "grade",
+                    "grade_answer",
+                    '{"question":"1+1","answer":"2","correct_answer":"2"}',
+                )]),
                 _assistant_message(tool_calls=[_tool_call(
                     "write",
                     "update_learning_profile",
@@ -507,11 +529,11 @@ class TestChatToolReceiptPolicy(unittest.IsolatedAsyncioTestCase):
 
                 self.assertEqual(retry.exception.reason, "ambiguous")
                 self.assertEqual(len(effects), 1)
-                self.assertEqual(client.chat.completions.create.await_count, 1)
+                self.assertEqual(client.chat.completions.create.await_count, 2)
                 self.assertTrue(await store.has_effect_started(key))
                 new_records = tool_registry._audit_log[len(original_audit):]
-                self.assertEqual(len(new_records), 1)
-                self.assertEqual(new_records[0].status, "ambiguous")
+                self.assertEqual(len(new_records), 2)
+                self.assertEqual(new_records[-1].status, "ambiguous")
             finally:
                 tool_registry._audit_log[:] = original_audit
 

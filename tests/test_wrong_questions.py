@@ -131,6 +131,8 @@ class TestWrongQuestionMemory(unittest.IsolatedAsyncioTestCase):
         import services.memory as memory
         from services.wrong_questions import get_wrong_questions
 
+        from models.session import QuestionProvenanceEntry, QuestionProvenanceSidecar
+
         source_error_id = f"{self.session_id}:0"
         await memory.write_episodic_memory(
             self.user_id,
@@ -141,11 +143,25 @@ class TestWrongQuestionMemory(unittest.IsolatedAsyncioTestCase):
         practice_question = self.question.model_copy(
             update={"source": f"wrong-question:{source_error_id}"}
         )
+        prov = QuestionProvenanceSidecar.build(
+            subject=self.user_id,
+            document_id=self.document_id,
+            origin="wrong_question",
+            entries=[
+                QuestionProvenanceEntry(
+                    question_index=0,
+                    kind="wrong_question",
+                    source_error_id=source_error_id,
+                )
+            ],
+        )
         await memory.write_episodic_memory(
             self.user_id,
             _correct_report("resolved-session"),
             self.document_id,
             questions=[practice_question],
+            session_origin="wrong_question",
+            question_provenance=prov,
         )
 
         bank = await get_wrong_questions(self.document_id, user_id=self.user_id)
@@ -163,6 +179,8 @@ class TestWrongQuestionMemory(unittest.IsolatedAsyncioTestCase):
         import services.memory as memory
         from services.wrong_questions import get_wrong_questions
 
+        from models.session import QuestionProvenanceEntry, QuestionProvenanceSidecar
+
         source_error_id = f"{self.session_id}:0"
         original_report = _wrong_report(self.session_id)
         await memory.write_episodic_memory(
@@ -174,11 +192,25 @@ class TestWrongQuestionMemory(unittest.IsolatedAsyncioTestCase):
         practice_question = self.question.model_copy(
             update={"source": f"wrong-question:{source_error_id}"}
         )
+        prov = QuestionProvenanceSidecar.build(
+            subject=self.user_id,
+            document_id=self.document_id,
+            origin="wrong_question",
+            entries=[
+                QuestionProvenanceEntry(
+                    question_index=0,
+                    kind="wrong_question",
+                    source_error_id=source_error_id,
+                )
+            ],
+        )
         await memory.write_episodic_memory(
             self.user_id,
             _correct_report("resolved-before-retry"),
             self.document_id,
             questions=[practice_question],
+            session_origin="wrong_question",
+            question_provenance=prov,
         )
 
         # A delayed memory retry from the original failed commit must be a
@@ -224,14 +256,30 @@ class TestWrongQuestionMemory(unittest.IsolatedAsyncioTestCase):
         bank = await get_wrong_questions(self.document_id, user_id=self.user_id)
         self.assertEqual(bank.entries[0].entry_id, legacy_key)
 
+        from models.session import QuestionProvenanceEntry, QuestionProvenanceSidecar
+
         practice_question = self.question.model_copy(
             update={"source": f"wrong-question:{legacy_key}"}
+        )
+        prov = QuestionProvenanceSidecar.build(
+            subject=self.user_id,
+            document_id=self.document_id,
+            origin="wrong_question",
+            entries=[
+                QuestionProvenanceEntry(
+                    question_index=0,
+                    kind="wrong_question",
+                    source_error_id=legacy_key,
+                )
+            ],
         )
         await memory.write_episodic_memory(
             self.user_id,
             _correct_report("legacy-resolved-session"),
             self.document_id,
             questions=[practice_question],
+            session_origin="wrong_question",
+            question_provenance=prov,
         )
 
         self.assertEqual(

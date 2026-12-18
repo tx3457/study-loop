@@ -207,8 +207,7 @@ class TestOneshotClosedLoop(unittest.IsolatedAsyncioTestCase):
              patch.object(gw.grader_agent, "ainvoke", AsyncMock(return_value={"grading_report": _REPORT})), \
              patch.object(gw.adapt_writer, "ainvoke", AsyncMock(return_value={})), \
              patch.object(gw, "get_mastery", AsyncMock(return_value=0.9)), \
-             patch.object(gw, "consolidate_session_extras", AsyncMock()), \
-             patch.object(gw, "update_after_session", AsyncMock()):
+             patch.object(gw, "consolidate_session_extras", AsyncMock()):
             result = await tg.tutor_graph.ainvoke(self._base_state("grade", session_id="s"))
 
         self.assertTrue(result.get("done"))

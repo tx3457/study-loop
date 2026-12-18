@@ -15,6 +15,12 @@ from langgraph.graph import END, START, StateGraph
 
 from agents.state import OrchestratorState
 from models.grader import GradingReport
+from services.learner_preferences import (
+    filter_weak_points_with_controls,
+    get_memory_controls_fail_closed,
+    is_document_personalization_paused,
+    resolve_effective_preferences,
+)
 from services.memory import (
     append_decision,
     commit_learning_memory,
@@ -35,43 +41,164 @@ async def _read_profile(state: OrchestratorState) -> dict:
     """精准读 mastery / weak_points / preferences；写一条 decision_log。
 
     优先级：
-      1. mastery（per-doc）有数据 → difficulty_score = mastery + 0.15（最近发展区）
-      2. preferences.preferred_difficulty 有声明 → 用偏好（_DIFFICULTY_MAP 映射）
-      3. 都没有 → state.difficulty fallback（前端传入或 'medium' 默认）
+      1. 本次显式指定难度（state.difficulty_explicit=True）
+      2. 用户显式声明偏好（文档级 > 全局级）
+      3. mastery（per-doc）有数据 → difficulty_score = mastery + 0.15（最近发展区）
+      4. preferences.preferred_difficulty 有历史记录 → 兼容读取（旧来源未知）
+      5. 当前文档 learning_signals.recommended_difficulty → 用表现推断的建议
+      6. 都没有 → state.difficulty fallback（前端传入或 'medium' 默认）
     """
     user_id = state["user_id"]
     document_id = state["document_id"]
+    fallback = state.get("difficulty", "medium")
+    difficulty_explicit = state.get("difficulty_explicit") is True
+
+    controls, controls_unavailable = await get_memory_controls_fail_closed(user_id)
+    if controls_unavailable or is_document_personalization_paused(controls, document_id):
+        explicit_difficulty = None
+        if not difficulty_explicit and not controls_unavailable:
+            try:
+                resolved_prefs = await resolve_effective_preferences(
+                    user_id, document_id=document_id
+                )
+                explicit_diff_item = (resolved_prefs.get("effective") or {}).get("difficulty") or {}
+                if explicit_diff_item.get("source") == "explicit":
+                    explicit_difficulty = explicit_diff_item.get("value")
+            except Exception:
+                explicit_difficulty = None
+        if not difficulty_explicit and explicit_difficulty in _DIFFICULTY_MAP:
+            difficulty_score = _DIFFICULTY_MAP[explicit_difficulty]
+        else:
+            difficulty_score = _DIFFICULTY_MAP.get(fallback, 0.5)
+        rationale = (
+            "memory controls unavailable; personalization disabled"
+            if controls_unavailable
+            else f"personalization paused for document {document_id!r}; using default difficulty"
+        )
+        try:
+            await append_decision(user_id, {
+                "agent": "adapt_reader",
+                "document_id": document_id,
+                "strategy": "personalization_paused",
+                "difficulty_score": difficulty_score,
+                "difficulty": (
+                    explicit_difficulty
+                    if not difficulty_explicit and explicit_difficulty in _DIFFICULTY_MAP
+                    else (fallback if fallback in _DIFFICULTY_MAP else None)
+                ),
+                "question_type": (
+                    state.get("type")
+                    if state.get("type") in {"choice", "true_false", "short_answer"}
+                    else None
+                ),
+                "weak_points_count": 0,
+                "target_weak_points": [],
+                "source": "personalization_paused",
+                "rationale": rationale,
+            })
+        except Exception:
+            pass
+        return {"difficulty_score": difficulty_score, "weak_points": []}
 
     # 精准 3 bank 读，不再拉一坨 profile
     # weak_points 按当前文档隔离，避免别领域薄弱点污染本文档出题
     mastery_val = await get_mastery(user_id, document_id)
-    weak_points = await get_weak_points(user_id, document_id)
+    weak_points = filter_weak_points_with_controls(
+        await get_weak_points(user_id, document_id),
+        controls,
+        document_id=document_id,
+    )
     prefs = await get_preferences(user_id)
+    explicit_difficulty = None
+    try:
+        resolved_prefs = await resolve_effective_preferences(user_id, document_id=document_id)
+        explicit_diff_item = (resolved_prefs.get("effective") or {}).get("difficulty") or {}
+        if explicit_diff_item.get("source") == "explicit":
+            explicit_difficulty = explicit_diff_item.get("value")
+    except Exception as exc:
+        logger.warning(
+            "[adapt_reader] learner preferences unavailable: error_type=%s",
+            type(exc).__name__,
+        )
+    signals = (prefs.get("learning_signals") or {}).get(document_id) or {}
+    inferred_difficulty = (
+        signals.get("recommended_difficulty")
+        if signals.get("kind") == "inferred"
+        else None
+    )
 
-    # 决策推理（可写入 decision_log）
-    if mastery_val is not None:
+    # 决策推理（可写入 decision_log）：本次显式选择 > 声明偏好（文档 > 全局） > 掌握度
+    if difficulty_explicit and fallback in _DIFFICULTY_MAP:
+        difficulty_score = _DIFFICULTY_MAP[fallback]
+        rationale = f"explicit request difficulty='{fallback}' → {difficulty_score}"
+        source = "explicit_request"
+    elif explicit_difficulty in _DIFFICULTY_MAP:
+        difficulty_score = _DIFFICULTY_MAP[explicit_difficulty]
+        rationale = f"explicit user preference difficulty='{explicit_difficulty}' → {difficulty_score}"
+        source = "explicit_preferences"
+    elif mastery_val is not None:
         difficulty_score = round(min(mastery_val + 0.15, 1.0), 2)
         rationale = f"mastery={mastery_val:.2f}, ZPD policy +0.15 → {difficulty_score:.2f}"
         source = "mastery"
     elif prefs.get("preferred_difficulty") in _DIFFICULTY_MAP:
         difficulty_score = _DIFFICULTY_MAP[prefs["preferred_difficulty"]]
-        rationale = f"no mastery, fallback to preferences.preferred_difficulty='{prefs['preferred_difficulty']}'"
+        rationale = (
+            "no mastery, legacy preference record (provenance unspecified): "
+            f"preferred_difficulty='{prefs['preferred_difficulty']}'"
+        )
         source = "preferences"
+    elif inferred_difficulty in _DIFFICULTY_MAP:
+        difficulty_score = _DIFFICULTY_MAP[inferred_difficulty]
+        rationale = (
+            "no mastery or saved difficulty record, fallback to "
+            f"learning_signals[{document_id!r}].recommended_difficulty="
+            f"'{inferred_difficulty}'"
+        )
+        source = "learning_signals"
     else:
-        fallback = state.get("difficulty", "medium")
         difficulty_score = _DIFFICULTY_MAP.get(fallback, 0.5)
         rationale = f"cold start, fallback to state.difficulty='{fallback}' → {difficulty_score}"
         source = "cold_start"
 
-    # 持久化决策（可供 critic / 评估系统审计）
-    await append_decision(user_id, {
+    # 持久化决策（可供 critic / 评估系统审计与只读策略回放使用；不假造目标命中）
+    if source == "cold_start":
+        decision_strategy = "cold_start_diagnose"
+    elif weak_points:
+        decision_strategy = "remediate_error"
+    elif mastery_val is not None and mastery_val >= 0.7:
+        decision_strategy = "advance_difficulty"
+    else:
+        decision_strategy = "consolidate_practice"
+
+    if difficulty_score <= 0.35:
+        difficulty_label = "easy"
+    elif difficulty_score >= 0.65:
+        difficulty_label = "hard"
+    else:
+        difficulty_label = "medium"
+
+    decision_targets = list(weak_points[:5])
+    decision_payload = {
         "agent": "adapt_reader",
         "document_id": document_id,
+        "strategy": decision_strategy,
         "difficulty_score": difficulty_score,
+        "difficulty": difficulty_label,
+        "question_type": (
+            state.get("type")
+            if state.get("type") in {"choice", "true_false", "short_answer"}
+            else None
+        ),
         "weak_points_count": len(weak_points),
+        "target_weak_points": decision_targets,
+        "eligible_targets": decision_targets,
         "source": source,
         "rationale": rationale,
-    })
+    }
+    if len(weak_points) == 1:
+        decision_payload["concept"] = weak_points[0]
+
+    await append_decision(user_id, decision_payload)
 
     return {"difficulty_score": difficulty_score, "weak_points": weak_points}
 
@@ -118,13 +245,18 @@ async def _write_profile(state: OrchestratorState) -> dict:
             ),
         })
 
+    def mark_written() -> None:
+        session.profile_written = True
+        session.review_schedule_written = True
+
     await commit_learning_memory(
         user_id,
         report,
         document_id,
         questions=session.questions,
+        session_origin="standard",
         after_write=record_decision,
-        on_core_written=lambda: setattr(session, "profile_written", True),
+        on_core_written=mark_written,
     )
     return {}
 

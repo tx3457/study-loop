@@ -14,12 +14,20 @@
 """
 import logging
 
+from services.learner_preferences import (
+    filter_weak_points_with_controls,
+    get_memory_controls_fail_closed,
+    is_document_personalization_paused,
+    paused_document_ids,
+    resolve_effective_preferences,
+)
 from services.memory import (
+    _maybe_migrate_legacy,
     get_mastery,
     get_preferences,
     get_prioritized_weak_points,
+    get_session_briefs,
     get_user_session_count,
-    get_user_sessions,
 )
 from services.srs import get_due_reviews
 
@@ -81,21 +89,60 @@ def _welcome_msg(session_count: int, last: dict, mastery, trend: str | None,
 
 
 async def build_returning_context(user_id: str, document_id: str) -> dict:
-    """聚合跨会话上下文。新用户（无 brief 且无 mastery）返回 {"is_returning": False}。"""
+    """聚合跨会话上下文。新用户、暂停个性化或控制不可读时返回 {"is_returning": False}。"""
+    from services.memory_summaries import (
+        get_or_rebuild_doc_summary,
+        get_or_rebuild_global_summary,
+    )
+
+    controls, controls_unavailable = await get_memory_controls_fail_closed(user_id)
+    if controls_unavailable or is_document_personalization_paused(controls, document_id):
+        return {"is_returning": False}
+
     try:
-        sessions = await get_user_sessions(user_id)
+        await _maybe_migrate_legacy(user_id)
     except Exception as e:
         logger.warning(
-            "[memory_context] get_user_sessions failed: error_type=%s",
+            "[memory_context] legacy migration failed: error_type=%s",
             type(e).__name__,
         )
-        sessions = []
-    # 过滤归档条目（type=="archive" 是聚合摘要，无单次 brief 语义）
-    briefs = [s for s in sessions if isinstance(s, dict) and s.get("type") != "archive"]
+
+    # Coalesce per-request reads using bounded rebuildable summaries (0 full scans on hit)
+    doc_summary = None
+    global_summary = None
     try:
-        session_count = await get_user_session_count(user_id)
-    except Exception:
-        session_count = len(briefs)
+        doc_summary = await get_or_rebuild_doc_summary(user_id, document_id)
+        global_summary = await get_or_rebuild_global_summary(user_id)
+    except Exception as e:
+        logger.warning(
+            "[memory_context] summary read failed; falling back to raw session reads error_type=%s",
+            type(e).__name__,
+        )
+
+    if doc_summary is not None and global_summary is not None:
+        briefs = list(doc_summary.get("recent_window") or [])
+        document_session_count = int(doc_summary.get("session_count", len(briefs)))
+        session_count = int(global_summary.get("total_sessions", document_session_count))
+    else:
+        try:
+            briefs = await get_session_briefs(user_id, document_id=document_id)
+        except Exception as e:
+            logger.warning(
+                "[memory_context] get_session_briefs failed: error_type=%s",
+                type(e).__name__,
+            )
+            briefs = []
+        try:
+            session_count = await get_user_session_count(user_id)
+        except Exception:
+            session_count = len(briefs)
+        try:
+            document_session_count = await get_user_session_count(
+                user_id,
+                document_id=document_id,
+            )
+        except Exception:
+            document_session_count = len(briefs)
 
     try:
         mastery = await get_mastery(user_id, document_id)
@@ -109,16 +156,21 @@ async def build_returning_context(user_id: str, document_id: str) -> dict:
         weak = await get_prioritized_weak_points(user_id, document_id)
     except Exception:
         weak = []
+    weak = filter_weak_points_with_controls(weak, controls, document_id=document_id)
     try:
         due_reviews = await get_due_reviews(user_id, document_id)
     except Exception:
         due_reviews = []
+    due_reviews = filter_weak_points_with_controls(
+        due_reviews, controls, document_id=document_id
+    )
 
     last = briefs[0] if briefs else {}
     trend = _mastery_trend(briefs)
     return {
         "is_returning": True,
         "session_count": session_count,
+        "document_session_count": document_session_count,
         "last_date": last.get("date"),
         "last_score": last.get("correct_rate"),
         "last_document_id": last.get("document_id"),
@@ -130,12 +182,21 @@ async def build_returning_context(user_id: str, document_id: str) -> dict:
     }
 
 
-async def build_profile_card(user_id: str) -> str:
-    """构建可读"学习者画像卡"。无数据返回空串，结果按容量上限截断。"""
+async def build_profile_card(user_id: str, document_id: str | None = None) -> str:
+    """构建可读"学习者画像卡"。无数据、暂停个性化或控制读取失败时返回空串。"""
+    controls, controls_unavailable = await get_memory_controls_fail_closed(user_id)
+    if controls_unavailable:
+        return ""
+    if document_id is not None and is_document_personalization_paused(controls, document_id):
+        return ""
+    paused_docs = paused_document_ids(controls)
+
     try:
+        await _maybe_migrate_legacy(user_id)
         prefs = await get_preferences(user_id)
-        mastery_all = await get_mastery(user_id, None) or {}
-        weak = await get_prioritized_weak_points(user_id, None)
+        mastery = await get_mastery(user_id, document_id)
+        weak = await get_prioritized_weak_points(user_id, document_id)
+        resolved = await resolve_effective_preferences(user_id, document_id=document_id)
     except Exception as e:
         logger.warning(
             "[memory_context] build_profile_card read failed: error_type=%s",
@@ -143,19 +204,62 @@ async def build_profile_card(user_id: str) -> str:
         )
         return ""
 
+    weak = filter_weak_points_with_controls(weak, controls, document_id=document_id)
     lines: list[str] = []
-    if prefs.get("preferred_difficulty"):
-        lines.append(f"- 偏好难度：{prefs['preferred_difficulty']}")
-    if prefs.get("preferred_type"):
-        lines.append(f"- 偏好题型：{prefs['preferred_type']}")
-    if prefs.get("needs_explanation"):
-        lines.append("- 学习风格：在反复出错的知识点上，倾向先讲清概念再练习")
 
-    docs = {k: v for k, v in mastery_all.items()
-            if k != "last_updated" and isinstance(v, (int, float))}
-    if docs:
-        top = sorted(docs.items(), key=lambda x: -x[1])[:3]
-        lines.append("- 掌握度：" + "，".join(f"{k}={v:.0%}" for k, v in top))
+    # Prompt-safe explicit preferences only (learning_goal is NEVER injected into prompts)
+    hints = resolved.get("prompt_safe_hints") or {}
+    eff = resolved.get("effective") or {}
+    explicit_parts: list[str] = []
+    if hints.get("language"):
+        explicit_parts.append(f"语言={hints['language']}")
+    if hints.get("example_language"):
+        explicit_parts.append(f"示例语言={hints['example_language']}")
+    if hints.get("explanation_style"):
+        explicit_parts.append(f"讲解方式={hints['explanation_style']}")
+    if eff.get("difficulty", {}).get("source") == "explicit":
+        explicit_parts.append(f"难度={eff['difficulty']['value']}")
+    if eff.get("question_type", {}).get("source") == "explicit":
+        explicit_parts.append(f"题型={eff['question_type']['value']}")
+    if explicit_parts:
+        lines.append("- 用户显式偏好：" + "，".join(explicit_parts))
+
+    if prefs.get("preferred_difficulty"):
+        lines.append(f"- 历史难度记录（来源未标注）：{prefs['preferred_difficulty']}")
+    if prefs.get("preferred_type"):
+        lines.append(f"- 历史题型记录（来源未标注）：{prefs['preferred_type']}")
+    if document_id is None and prefs.get("needs_explanation"):
+        lines.append("- 历史讲解建议（来源未标注）：先讲清概念再练习")
+
+    if document_id is not None:
+        signal = (prefs.get("learning_signals") or {}).get(document_id) or {}
+        if signal.get("kind") == "inferred":
+            if signal.get("recommended_difficulty"):
+                lines.append(
+                    "- 系统推断的建议难度："
+                    f"{signal['recommended_difficulty']}"
+                )
+            if signal.get("strongest_type"):
+                lines.append(f"- 系统推断的优势题型：{signal['strongest_type']}")
+            if signal.get("needs_explanation"):
+                lines.append("- 系统推断：近期反复出错，建议先讲清概念再练习")
+
+    if document_id is not None and isinstance(mastery, (int, float)):
+        lines.append(f"- 掌握度：{document_id}={mastery:.0%}")
+    elif isinstance(mastery, dict):
+        docs = {
+            key: value
+            for key, value in mastery.items()
+            if key != "last_updated"
+            and key not in paused_docs
+            and isinstance(value, (int, float))
+        }
+        if docs:
+            top = sorted(docs.items(), key=lambda item: -item[1])[:3]
+            lines.append(
+                "- 掌握度："
+                + "，".join(f"{key}={value:.0%}" for key, value in top)
+            )
     if weak:
         lines.append("- 近期薄弱点：" + "、".join(weak[:5]))
 

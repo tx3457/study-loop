@@ -3,28 +3,10 @@ Agent 流式端点
 
 POST /agent/stream：SSE 流式响应，实时推送多 Agent 执行进度。
 
-── 为什么需要流式响应 ──────────────────────────────────────────────────────────
-Multi-Agent 流水线耗时较长（检索 + 多轮 LLM），同步等待用户体验差。
-SSE 让前端在每个 Agent 节点完成后立即收到通知，实现"步骤可视化"效果。
-
-── SSE vs WebSocket ─────────────────────────────────────────────────────────
-SSE（Server-Sent Events）：单向推送，HTTP 长连接，适合服务端 → 客户端进度通知。
-WebSocket：双向通信，适合聊天等需要双向交互的场景。
-Agent 流水线是单向的，选 SSE 更简单，不需要额外依赖。
-
 ── SSE 消息格式（每条 `data: <json>\\n\\n`）──────────────────────────────────
   {"type": "node",  "node": "adapt_reader", "label": "读取用户画像"}  # 节点完成
   {"type": "done",  "result": {"quiz": {...}}}                        # 全部完成
   {"type": "error", "detail": "..."}                                  # 出错
-
-── 实现原理 ─────────────────────────────────────────────────────────────────
-使用 LangGraph `astream(stream_mode="updates")`：
-  每个节点执行完成后 yield {node_name: {state_updates}}
-  优于 `astream_events` 的原因：不依赖 LangChain LLM wrapper，更简单可靠。
-
-注：Token 级别流（打字机效果）需要将 LLM 替换为 LangChain ChatOpenAI wrapper，
-    这样 astream_events 能捕获 on_chat_model_stream 事件并 yield 每个 token。
-    当前项目使用原生 AsyncOpenAI，只支持节点级别进度推送。
 """
 import json
 import logging

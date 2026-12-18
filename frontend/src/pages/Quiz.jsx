@@ -50,6 +50,8 @@ const DEFAULT_QUIZ_CONFIG = {
   count: 5,
   difficulty: 'medium',
   type: 'choice',
+  difficulty_explicit: false,
+  type_explicit: false,
   user_id: 'default_user',
 }
 
@@ -531,11 +533,16 @@ export default function Quiz() {
     setSessionId(snapshot.session_id)
     setQuestions(snapshot.questions)
     setConfig(current => record.intent.kind === 'standard'
-      ? record.intent.request
+      ? {
+          ...DEFAULT_QUIZ_CONFIG,
+          ...record.intent.request,
+          difficulty_explicit: Boolean(record.intent.request.difficulty_explicit),
+          type_explicit: Boolean(record.intent.request.type_explicit),
+        }
       : {
           ...current,
           document_id: record.intent.request.document_id,
-          description: '错题重练',
+          description: record.intent.request.due_target_id ? '到期复习' : '错题重练',
           count: snapshot.total,
           user_id: record.intent.request.user_id,
         })
@@ -609,7 +616,10 @@ export default function Quiz() {
         : await startWrongQuestionPractice(
             record.intent.request.document_id,
             record.start_idempotency_key,
-            { signal },
+            {
+              signal,
+              dueTargetId: record.intent.request.due_target_id || null,
+            },
           )
       assertCurrent()
       const responseSession = recoverySessionFromResponse(response)
@@ -871,6 +881,8 @@ export default function Quiz() {
         ...config,
         document_id: config.document_id.trim(),
         description: config.description.trim() || '全文',
+        difficulty_explicit: Boolean(config.difficulty_explicit),
+        type_explicit: Boolean(config.type_explicit),
         user_id: config.user_id.trim(),
       }
       const intent = { kind: 'standard', request: startRequest }
@@ -1503,7 +1515,11 @@ export default function Quiz() {
                   className={`diff-btn ${config.difficulty === d.value ? 'active' : ''}`}
                   aria-pressed={config.difficulty === d.value}
                   style={{ '--diff-color': d.color }}
-                  onClick={() => setConfig(c => ({ ...c, difficulty: d.value }))}
+                  onClick={() => setConfig(c => ({
+                    ...c,
+                    difficulty: d.value,
+                    difficulty_explicit: true,
+                  }))}
                 >
                   {d.label}
                 </button>
@@ -1521,7 +1537,11 @@ export default function Quiz() {
                   key={t.value}
                   className={`type-btn ${config.type === t.value ? 'active' : ''}`}
                   aria-pressed={config.type === t.value}
-                  onClick={() => setConfig(c => ({ ...c, type: t.value }))}
+                  onClick={() => setConfig(c => ({
+                    ...c,
+                    type: t.value,
+                    type_explicit: true,
+                  }))}
                 >
                   {t.label}
                 </button>

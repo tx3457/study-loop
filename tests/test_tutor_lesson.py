@@ -149,8 +149,7 @@ class TestAllowTeachReset(unittest.IsolatedAsyncioTestCase):
         with patch.object(gw.grader_agent, "ainvoke", AsyncMock(return_value={"grading_report": _REPORT})), \
              patch.object(gw.adapt_writer, "ainvoke", AsyncMock(return_value={})), \
              patch.object(gw, "get_mastery", AsyncMock(return_value=0.6)), \
-             patch.object(gw, "consolidate_session_extras", AsyncMock(return_value=None)), \
-             patch.object(gw, "update_after_session", AsyncMock(return_value=None)):
+             patch.object(gw, "consolidate_session_extras", AsyncMock(return_value=None)):
             out = await gw.grader_worker(_state(allow_teach=False, session_id="s", quiz=None))
         self.assertTrue(
             out["allow_teach"],

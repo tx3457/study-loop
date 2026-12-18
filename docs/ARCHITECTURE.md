@@ -41,7 +41,7 @@ workflow rather than an unconstrained tool Agent.
 | `/agent/tutor/start` and `/agent/tutor/submit` | A supervisor node reasons over the full observation and dispatches the next worker with `Command(goto=...)`; workers flow back to it for the next decision | SQLite checkpointer + `thread_id`; `interrupt` per answer turn, at most 8 handoffs | Supervisor-based Multi-Agent with HITL |
 | `/agent/run`, `/agent/stream` and quiz/critic/reviser graphs | Node order and retry routes are encoded by the developer | Graph state and bounded revision counts | Predefined LangGraph workflow |
 | `/chat/stream` | No decision loop: a single model call streamed back to the caller | No server session; ends when the stream closes | Streaming chat completion |
-| `/chat/history` | No decision loop; earlier turns are replayed as context and the model summarises the older ones once they pass a threshold | In-process bounded LRU: lost on restart and not shared across replicas | Multi-turn chat completion |
+| `/chat/history` | No decision loop; earlier turns are persisted durably and paired with a rebuildable rolling summary checkpoint under structured budget | SQLite (`CHAT_HISTORY_DB_PATH`) or PostgreSQL (`DATABASE_URL`) with fenced turn leases, idempotency receipts, and CAS summary checkpoints | Durable multi-turn chat completion |
 | `/generate/quiz/native` | No decision loop: one structured generation outside the learning path | No server session; ends with the returned quiz | Structured generation |
 | `/practice/*` | No decision loop: cards are generated ahead of time from consecutive chunks; sessions are selected by a fixed rule (due reviews first, then unseen cards in document order) and answers are checked by index | Learner-memory Store: immutable card records plus one schedule/state record per user; SM-2 per card; no model call when taking or answering | Pre-generated cards with spaced repetition |
 | document retrieval and learner memory | No autonomous decision loop | Chroma/BM25 and Store-compatible memory | RAG / application memory |
@@ -90,9 +90,83 @@ eight-round budget on top of it.
   interrupt/resume.
 - `services/memory.py` stores learner profiles, mastery, weak points, preferences,
   and session events across conversations.
+  Quiz and Agent quiz generation select weak points within the current document
+  (plus unscoped legacy points). Returning context uses document-local history;
+  its `session_count` is the global lifetime count and `document_session_count`
+  counts document records whose original detail is still available.
+  New briefs are first retained immutably in `session_sources`; the bounded
+  `session_briefs` view can aggregate older records while retaining source IDs.
+  Raw briefs from earlier versions are preserved before their next archive pass.
+  Old aggregates whose source briefs were already deleted cannot recover those
+  details, so their per-document counts remain unknown.
+  Weak points retain first/last observation, frequency and source sessions;
+  report replay does not refresh them. Correct source-error practice removes a
+  point from active recall only when no other unresolved error for that document
+  and point remains. New wrong evidence reactivates it; an old resolution replay
+  cannot hide the newer evidence. Point matching uses trimmed text unless the
+  learner has confirmed a document-specific alias. Recall and review scheduling
+  group confirmed aliases while retaining the original observations for undo.
+  A retained report digest rejects conflicting reuse of a session identity before
+  deriving learning state. New mastery observations replay in source timestamp
+  order over the existing legacy baseline; question-type EMA is rebuilt from
+  ordered retained briefs. Late retries therefore preserve chronological EMA
+  semantics. Source-only crash windows are included in compatibility profile and
+  history reads even before the working brief projection is repaired.
+  The common learning-memory commit also derives optional document-local
+  `preferences.learning_signals`: recommended difficulty, strongest observed
+  question type and a reversible explanation recommendation, with source IDs
+  and a rule version. These are inferences, not declared preferences; they never
+  overwrite existing `preferred_*` records. Legacy records retain their original
+  values and are labeled as provenance unknown. Source history is used for the
+  recent evidence window; standalone legacy callers without source briefs can
+  still supply history, without acquiring invented source references. Replay
+  bookkeeping is separate from resolvable source references. A replay still
+  attempts to repair a missing cached profile card. Recommendation failures
+  do not discard core learning results, and the local snapshot remains the
+  completion barrier. Source retention and replay ledgers grow with learning
+  history; this design targets a personal learner rather than bounded-size
+  storage for unlimited events.
+  Hot read paths (`get_user_session_count`, `get_user_profile`, `build_returning_context`,
+  and `consolidate_session_extras`) consult bounded rebuildable global and per-document
+  summaries (`services/memory_summaries.py`). Migration has its own completion
+  marker. A write invalidates dependent summaries before it changes the sources.
+  Readers check the source generation and rebuild stale summaries. Local JSON
+  snapshots still serialize the full `InMemoryStore` on write.
+- `services/context_control.py` and `services/provider_config.py` provide bounded
+  profile projection (`profile_projection_v2`, ≤ 8192 UTF-8 bytes) and opt-in
+  context budget control (`CONTEXT_CONTROL_MODE=off|shadow|enforce`) with independent
+  model-view projection, seen-evidence citation gating, single strict overflow shrink
+  retry, and output truncation classification (`model_output_truncated`).
+- `services/chat_history.py` and `services/compression.py` separate committed raw
+  `/chat/history` turns from rebuildable rolling summary checkpoints (labeled as
+  untrusted `user` background context, never `system`).
+  For new conversations the store saves a prefix digest with each turn.
+  A verified checkpoint allows the next request to read just the uncovered
+  turns. Older conversations without these records can require full reads.
+- `services/learner_preferences.py` stores explicit declared preferences
+  (`declared_preferences` bank) and stop-using / ignore controls (`memory_controls`
+  bank) with revision CAS, idempotency receipts, deterministic draft parsing
+  (confirmation required), centralized fail-closed control enforcement, and raw
+  learning history retention (`learning_data_retained=true`).
+- `services/concept_identity.py` provides per-subject, per-document stable concept
+  identities with reversible merge/split and observation-ID deduplicated recomputation
+  (no automatic cross-document merge).
+- `services/learning_strategy.py` builds an observational replay from recorded
+  decisions and subsequent results. A recommendation hit requires a verified
+  question concept. Missing evidence is shown as unknown. Skipping a suggestion
+  on the Dashboard leaves its actual review schedule unchanged.
+- `GET /user/{user_id}/reviews/due` returns a `target_id` for each scheduled item.
+  Passing it as `due_target_id` in the JSON body of
+  `POST /wrong-questions/{document_id}/practice` requests a targeted retest.
+  The server verifies ownership, due status and memory controls, and selects
+  an original question, including a resolved one. A bodyless request still
+  uses the unresolved question bank. The target participates in start replay
+  identity. An item without a recoverable source cannot be graded as reviewed.
 - `services/memory_persist.py` is a local JSON snapshot fallback when PostgreSQL
-  is not configured. This fallback is intentionally single-worker; multi-worker
-  memory storage must configure PostgreSQL rather than share one snapshot file.
+  is not configured. Startup validates snapshots strictly in an isolated
+  `InMemoryStore` and fails closed without overwriting a corrupt file on shutdown.
+  This fallback is intentionally single-worker; multi-worker memory storage must
+  configure PostgreSQL rather than share one snapshot file.
   That removes only the learner-memory fallback constraint, not the application
   topology limits described below.
 - `services/quiz_sessions.py` persists stable Web Quiz and wrong-question

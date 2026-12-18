@@ -560,6 +560,7 @@ class TestStorageReadinessSyncBoundaries(unittest.TestCase):
 
         import routers.autonomous as autonomous_router
         import services.adaptive_sessions as adaptive_module
+        import services.chat_history as chat_history_module
         import services.idempotency as idempotency_module
         import services.learning_path_store as learning_path_module
         import services.memory_persist as memory_persist
@@ -573,6 +574,7 @@ class TestStorageReadinessSyncBoundaries(unittest.TestCase):
                 root / "quiz.sqlite3",
                 root / "adaptive.sqlite3",
                 root / "autonomous.sqlite3",
+                root / "chat.sqlite3",
             }
             with (
                 patch.object(
@@ -599,6 +601,11 @@ class TestStorageReadinessSyncBoundaries(unittest.TestCase):
                     autonomous_router.autonomous_sessions,
                     "_sqlite_path",
                     str(root / "autonomous.sqlite3"),
+                ),
+                patch.object(
+                    chat_history_module.chat_history_store,
+                    "_sqlite_path",
+                    str(root / "chat.sqlite3"),
                 ),
                 patch.object(
                     memory_persist,

@@ -266,7 +266,7 @@ class KnowledgeAgentContext:
         evidence_list = [
             self._model_projection(
                 evidence,
-                already_observed=evidence.evidence_id in self.state.evidence,
+                already_observed=evidence.evidence_id in self.state.observed_evidence_ids,
             )
             for evidence in evidence_batch
         ]
@@ -359,7 +359,7 @@ class KnowledgeAgentContext:
             "evidence": [
                 self._model_projection(
                     evidence,
-                    already_observed=evidence.evidence_id in self.state.evidence,
+                    already_observed=evidence.evidence_id in self.state.observed_evidence_ids,
                 )
             ],
             "injection_flagged": flagged,
@@ -370,14 +370,27 @@ class KnowledgeAgentContext:
         self.state.outbound_blocked = self.state.outbound_blocked or flagged
         return json.dumps(payload, ensure_ascii=False)
 
-    def resolve(self, citation_ids) -> CitationResolution:
+    def mark_observed(self, evidence_ids) -> None:
+        """Record evidence IDs that were visibly presented in an accepted model round."""
+        known = set(self.state.observed_evidence_ids)
+        for evidence_id in evidence_ids or []:
+            if (
+                isinstance(evidence_id, str)
+                and evidence_id in self.state.evidence
+                and evidence_id not in known
+            ):
+                self.state.observed_evidence_ids.append(evidence_id)
+                known.add(evidence_id)
+
+    def resolve(self, citation_ids, *, enforce_observed: bool = False) -> CitationResolution:
+        observed = set(self.state.observed_evidence_ids) if enforce_observed else None
         citations, invalid, seen = [], [], set()
         for evidence_id in citation_ids or []:
             if not isinstance(evidence_id, str) or evidence_id in seen:
                 continue
             seen.add(evidence_id)
             evidence = self.state.evidence.get(evidence_id)
-            if evidence is None:
+            if evidence is None or (observed is not None and evidence_id not in observed):
                 invalid.append(evidence_id)
             else:
                 citations.append(evidence.public_citation())

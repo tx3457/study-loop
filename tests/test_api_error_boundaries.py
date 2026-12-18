@@ -89,8 +89,12 @@ class TestApiErrorBoundaries(unittest.TestCase):
         autonomous_router.autonomous_sessions = self.original_session_store
         self.temp_dir.cleanup()
 
-    def _seed_session(self, conversation_id: str):
+    def _seed_session(self, conversation_id: str, *, document_id: str | None = None):
         session = _paused_autonomous_session(conversation_id)
+        if document_id is not None:
+            session.document_id = document_id
+            session.memory_mode = "document"
+            session.effective_document_id = document_id
         asyncio.run(self.session_store.save(
             conversation_id,
             autonomous_router._session_to_payload(session),
@@ -497,11 +501,18 @@ class TestApiErrorBoundaries(unittest.TestCase):
     def test_autonomous_continue_ambiguous_side_effect_returns_gone(self):
         origin = "http://127.0.0.1:5173"
         conversation_id = "ambiguous-side-effect"
-        self._seed_session(conversation_id)
+        self._seed_session(conversation_id, document_id="notes.md")
         tool = tool_registry.get("update_learning_profile")
         self.assertIsNotNone(tool)
         original_audit = list(tool_registry._audit_log)
 
+        grade_call = SimpleNamespace(
+            id="grade-1",
+            function=SimpleNamespace(
+                name="grade_answer",
+                arguments='{"question":"1+1","answer":"2","correct_answer":"2"}',
+            ),
+        )
         tool_call = SimpleNamespace(
             id="update-1",
             function=SimpleNamespace(
@@ -513,12 +524,20 @@ class TestApiErrorBoundaries(unittest.TestCase):
             ),
         )
         client = MagicMock()
-        client.chat.completions.create = AsyncMock(return_value=SimpleNamespace(
-            choices=[SimpleNamespace(message=SimpleNamespace(
-                content=None,
-                tool_calls=[tool_call],
-            ))]
-        ))
+        client.chat.completions.create = AsyncMock(side_effect=[
+            SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(
+                    content=None,
+                    tool_calls=[grade_call],
+                ))]
+            ),
+            SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(
+                    content=None,
+                    tool_calls=[tool_call],
+                ))]
+            ),
+        ])
         handler_calls = []
 
         async def ambiguous_handler(**kwargs):
@@ -533,6 +552,10 @@ class TestApiErrorBoundaries(unittest.TestCase):
                 autonomous_router,
                 "check_injection",
                 AsyncMock(return_value=(False, "")),
+            ), patch.object(
+                autonomous_router,
+                "ensure_document_available",
+                AsyncMock(),
             ):
                 response = self.client.post(
                     "/agent/autonomous/continue",
@@ -547,9 +570,9 @@ class TestApiErrorBoundaries(unittest.TestCase):
             )
             self.assertEqual(handler_calls, [("in_flight", True)])
             records = tool_registry._audit_log[len(original_audit):]
-            self.assertEqual(len(records), 1)
-            self.assertEqual(records[0].tool_name, "update_learning_profile")
-            self.assertEqual(records[0].status, "ambiguous")
+            self.assertEqual(len(records), 2)
+            self.assertEqual(records[-1].tool_name, "update_learning_profile")
+            self.assertEqual(records[-1].status, "ambiguous")
             self.assertIsNone(self._inspect_session(conversation_id))
             self.assertEqual(response.headers.get("access-control-allow-origin"), origin)
         finally:

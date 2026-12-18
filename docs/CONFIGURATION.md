@@ -326,6 +326,73 @@ The HTTP boundary returns stable provider errors:
 | Deadline exceeded | `provider_timeout` | 504 |
 | Other upstream failure | `provider_unavailable` | 503 |
 | Provider not configured | `provider_not_configured` | 503 |
+| Local context budget exceeded | `context_budget_exceeded` | 413 |
+| Context policy unconfigured in `enforce` mode | `context_policy_unconfigured` | 503 |
+| Provider context overflow after shrink retry | `provider_context_overflow` | 503 |
+| Model output reached token limit | `model_output_truncated` | 503 |
+| Plain-chat Idempotency-Key payload mismatch | `idempotency_conflict` | 409 |
+| Plain-chat duplicate in-flight key | `request_in_progress` | 409 |
+| Plain-chat concurrent request on same conversation | `conversation_busy` | 409 |
+
+## Durable plain-chat history (`/chat/history`)
+
+`/chat/history` stores committed raw turns, request receipts, and rebuildable rolling
+summary checkpoints separately from learner profiles and agent pause snapshots:
+
+- Local SQLite path: `CHAT_HISTORY_DB_PATH` (default `./.chat_history.sqlite3`); uses
+  PostgreSQL automatically when `DATABASE_URL` is configured.
+- Request validation limits: `ChatRequest.message` and `HistoryRequest.message` accept
+  1–16000 characters; `HistoryRequest.conversation_id` accepts 1–128 characters without
+  ASCII control characters. Character limits are input hygiene only, not token guarantees.
+- Optional `Idempotency-Key` header follows the shared 8–128 character contract (invalid
+  keys return `400/invalid_idempotency_key`). Completed replays return the exact stored
+  string response.
+- Rolling summaries use the `structured` route budget (capped at 1024 output tokens,
+  summary ≤ 800 chars, ≤ 5 key points each ≤ 160 chars), are presented as labeled `user`
+  background messages (never `system`), and are saved via independent CAS without ever
+  rolling back committed raw turns.
+
+## Learner memory recovery and chat ownership
+
+The local learner store waits up to `MEMORY_COMMIT_SHUTDOWN_DRAIN_TIMEOUT_SECONDS`
+(default 15 seconds) for active commits on shutdown. A timeout reports failure
+and preserves the previous snapshot. Recoverable unfinished learning and grading
+operations are recorded in `<MEMORY_SNAPSHOT_PATH>.pending.json`. Keep this
+file private alongside the snapshot. Startup replays pending operations and
+removes the recovery file after persistence succeeds. This mechanism covers
+orderly shutdown. Abrupt process termination can still lose unsaved work.
+
+For plain chat, `CHAT_HISTORY_LEASE_SECONDS` defaults to 120 seconds. Completion
+checks ownership and the expiration time after taking the conversation lock.
+An expired owner cannot commit, even if nobody has taken over. A completed
+request remains replayable with its original idempotency key.
+
+## Context budget control
+
+Context budget control is opt-in and defaults to `CONTEXT_CONTROL_MODE=off` so
+existing `.env` setups keep running without interruption. Supported modes:
+
+- `off`: legacy pass-through (no local budget rejection).
+- `shadow`: estimates request tokens, records shadow calibration metrics, and
+  never rejects or modifies outgoing requests.
+- `enforce`: enforces explicit context-window budgets before provider calls,
+  projects a bounded model view without mutating canonical history, performs at
+  most one stricter shrink retry on recognizable provider context-overflow
+  errors, and classifies output truncation (`finish_reason="length"` /
+  `LengthFinishReasonError`) as `model_output_truncated`.
+
+When `CONTEXT_CONTROL_MODE=enforce`, StudyLoop never guesses context window
+sizes from model names and refuses startup if active capabilities lack explicit
+positive capacities:
+
+- `LLM_CONTEXT_WINDOW_TOKENS` (and optional `LLM_MAX_OUTPUT_TOKENS`,
+  `LLM_OUTPUT_PARAMETER=auto|max_tokens|max_completion_tokens`,
+  `LLM_REASONING_POLICY=default|disabled|explicit`).
+- `STRUCTURED_CONTEXT_WINDOW_TOKENS` (inherited from `LLM_CONTEXT_WINDOW_TOKENS`
+  only when `STRUCTURED_*` shares the exact same `base_url` and `model` as
+  `LLM_*`).
+- `KNOWLEDGE_QA_CONTEXT_WINDOW_TOKENS` (required when `KNOWLEDGE_BASES_ENABLED=true`
+  and `CONTEXT_CONTROL_MODE=enforce`).
 
 Every response carries a generated or strictly validated `X-Request-ID` so the
 Web UI can correlate a safe public message with protected server logs. Raw

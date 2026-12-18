@@ -435,16 +435,33 @@ async def _persist_objective_memory(
             refreshed = await quiz_sessions.inspect(session_id)
             return refreshed or record
 
+        def mark_written() -> None:
+            session.profile_written = True
+            session.review_schedule_written = True
+
         if session.grading_report is not None:
             await commit_learning_memory(
                 session.user_id,
                 session.grading_report,
                 session.document_id,
                 questions=session.questions,
-                on_core_written=lambda: setattr(session, "profile_written", True),
+                session_origin=aggregate.origin,
+                question_provenance=aggregate.question_provenance,
+                on_core_written=mark_written,
             )
         else:
-            await write_objective_profile(session, session_id)
+            if (
+                aggregate.origin != "standard"
+                or aggregate.question_provenance is not None
+            ):
+                await write_objective_profile(
+                    session,
+                    session_id,
+                    session_origin=aggregate.origin,
+                    question_provenance=aggregate.question_provenance,
+                )
+            else:
+                await write_objective_profile(session, session_id)
         if not session.profile_written:
             raise RuntimeError("objective memory writer did not publish its marker")
         completed = await quiz_sessions.complete(session_id, claim.token, aggregate)
@@ -654,12 +671,18 @@ async def _grade_and_write_memory(
 
     grading = await grade_quiz_session(session, checkpoint=checkpoint)
     if not session.profile_written:
+        def mark_written() -> None:
+            session.profile_written = True
+            session.review_schedule_written = True
+
         await commit_learning_memory(
             session.user_id,
             grading,
             session.document_id,
             questions=session.questions,
-            on_core_written=lambda: setattr(session, "profile_written", True),
+            session_origin=aggregate.origin,
+            question_provenance=aggregate.question_provenance,
+            on_core_written=mark_written,
         )
         await checkpoint()
     await _ensure_stage_completion(session_id, token, aggregate)

@@ -1,14 +1,30 @@
+from collections.abc import Sequence
 import logging
 import uuid
-from collections import OrderedDict
 
 from fastapi import Depends, APIRouter, Header
 from fastapi.responses import StreamingResponse
 
 from models.chat import ChatRequest, HistoryRequest, ToolChatRequest, ToolChatResponse
 from services.auth import require_user_id
+from services.chat_history import (
+    PREFIX_CHAIN_DIGEST_PREFIX,
+    ChatSummaryCheckpoint,
+    ChatTurnRecord,
+    chat_history_store,
+    chat_request_digest,
+)
+from services.context_control import (
+    ContextBudgetExceeded,
+    ModelOutputTruncatedError,
+    estimate_request_tokens,
+    prepare_model_context,
+)
 from services.llm import _client as _client, chat_stream, chat_history
-from services.compression import compress_chat_history, COMPRESS_THRESHOLD
+from services.provider_config import resolve_context_policy
+import services.compression as compression_service
+from services.compression import COMPRESS_THRESHOLD, COMPRESSION_RULE_VERSION, KEEP_RECENT
+from services.vectorstore import DEFAULT_DOCUMENT_OWNER
 from services.tools import (
     DOCUMENT_NAVIGATION_TOOLS_ACTIVE,
     DOCUMENT_OUTLINE_TOOL_ACTIVE,
@@ -26,27 +42,149 @@ from services.idempotency import (
     request_idempotency,
 )
 from services.request_context import current_request_id, safe_sse_error
-from services.tool_scope import build_business_tool_scope_guard
-
-# 进程内对话历史：只在单 worker 拓扑下成立，进程重启即丢失，不跨副本共享。
-# 用有界 LRU 限制会话数——没有上限的话，每个新出现的 conversation_id 都会
-# 永久占住一份历史。淘汰模式与 services/vectorstore.py 的 _bm25_cache 一致。
-MAX_TRACKED_CONVERSATIONS = 200
-
-conversations: "OrderedDict[str, list]" = OrderedDict()
-
-
-def _touch_history(conversation_id: str) -> list:
-    """取出该会话的历史并标记为最近使用，超出上限时淘汰最久未用的会话。"""
-    history = conversations.pop(conversation_id, [])
-    conversations[conversation_id] = history
-    while len(conversations) > MAX_TRACKED_CONVERSATIONS:
-        conversations.popitem(last=False)
-    return history
-
+from services.tool_scope import RequestToolScope, build_business_tool_scope_guard
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+
+
+async def _load_committed_turn_range(
+    subject: str,
+    conversation_id: str,
+    *,
+    after_turn: int,
+    through_turn: int,
+) -> tuple[list[ChatTurnRecord], int]:
+    """Load only committed turns in ``(after_turn, through_turn]`` in bounded pages."""
+    turns: list[ChatTurnRecord] = []
+    cursor = max(0, int(after_turn))
+    target = max(0, int(through_turn))
+    raw_revision = 0
+    while cursor < target:
+        remaining = target - cursor
+        page = await chat_history_store.read_raw(
+            subject,
+            conversation_id,
+            after_turn=cursor,
+            limit=min(500, remaining),
+        )
+        raw_revision = page.raw_revision
+        if not page.turns:
+            break
+        for turn in page.turns:
+            if turn.turn_index > target:
+                return turns, raw_revision
+            turns.append(turn)
+        cursor = page.turns[-1].turn_index
+    return turns, raw_revision
+
+
+async def _maintain_summary_checkpoint(
+    *,
+    subject: str,
+    conversation_id: str,
+    expected_raw_revision: int,
+    expected_checkpoint_revision: int,
+    prior_checkpoint: ChatSummaryCheckpoint | None,
+    keep_recent_turns: int,
+    uncovered_turns: Sequence[ChatTurnRecord] | None = None,
+) -> bool:
+    """Run at most one bounded rolling summary and persist via CAS."""
+    if expected_raw_revision <= 0:
+        return False
+    target_end = expected_raw_revision - max(0, keep_recent_turns)
+    if target_end <= 0:
+        return False
+    prior_covered = (
+        prior_checkpoint.covered_through_turn
+        if prior_checkpoint is not None and not prior_checkpoint.is_legacy
+        else 0
+    )
+    if target_end <= prior_covered:
+        return False
+
+    can_roll_delta = (
+        prior_checkpoint is not None
+        and not prior_checkpoint.is_legacy
+        and prior_checkpoint.covered_through_turn > 0
+        and prior_checkpoint.raw_prefix_digest.startswith(PREFIX_CHAIN_DIGEST_PREFIX)
+    )
+    if can_roll_delta or prior_covered == 0:
+        needed_start = prior_covered + 1
+        expected_count = target_end - prior_covered
+        delta_turns: list[ChatTurnRecord] = []
+        if uncovered_turns is not None:
+            candidate = [
+                t
+                for t in uncovered_turns
+                if needed_start <= t.turn_index <= target_end
+            ]
+            if (
+                len(candidate) == expected_count
+                and candidate[0].turn_index == needed_start
+                and candidate[-1].turn_index == target_end
+            ):
+                delta_turns = candidate
+        if not delta_turns:
+            loaded, actual_raw_rev = await _load_committed_turn_range(
+                subject,
+                conversation_id,
+                after_turn=prior_covered,
+                through_turn=target_end,
+            )
+            if (
+                actual_raw_rev != expected_raw_revision
+                or len(loaded) != expected_count
+                or loaded[0].turn_index != needed_start
+                or loaded[-1].turn_index != target_end
+            ):
+                return False
+            delta_turns = loaded
+        prefix_candidates: Sequence[ChatTurnRecord] = delta_turns
+        effective_prior = prior_checkpoint if can_roll_delta else None
+    else:
+        # Legacy non-chain checkpoint requires reading 1..target_end once to verify the full prefix.
+        loaded, actual_raw_rev = await _load_committed_turn_range(
+            subject,
+            conversation_id,
+            after_turn=0,
+            through_turn=target_end,
+        )
+        if (
+            actual_raw_rev != expected_raw_revision
+            or len(loaded) != target_end
+            or loaded[0].turn_index != 1
+            or loaded[-1].turn_index != target_end
+        ):
+            return False
+        prefix_candidates = loaded
+        effective_prior = prior_checkpoint
+
+    result, covered_to, prefix_digest = await compression_service.summarize_chat_prefix(
+        prefix_candidates,
+        prior_checkpoint=effective_prior,
+    )
+    structured_policy = resolve_context_policy("structured")
+    checkpoint = ChatSummaryCheckpoint(
+        checkpoint_revision=expected_checkpoint_revision + 1,
+        raw_revision=expected_raw_revision,
+        covered_through_turn=covered_to,
+        raw_prefix_digest=prefix_digest,
+        summary=result.summary,
+        key_points=tuple(result.key_points),
+        rule_version=COMPRESSION_RULE_VERSION,
+        model_id=structured_policy.model,
+        is_legacy=False,
+    )
+    return await chat_history_store.put_summary_checkpoint(
+        subject=subject,
+        conversation_id=conversation_id,
+        expected_raw_revision=expected_raw_revision,
+        expected_checkpoint_revision=expected_checkpoint_revision,
+        covered_through_turn=covered_to,
+        raw_prefix_digest=prefix_digest,
+        checkpoint=checkpoint,
+    )
 
 
 @router.post("/chat/stream")
@@ -57,6 +195,15 @@ async def llm_service_stream(request:ChatRequest):
         try:
             async for event in stream:
                 yield event
+        except ModelOutputTruncatedError:
+            logger.warning(
+                "[chat/stream] output truncated request_id=%s",
+                current_request_id(),
+            )
+            yield safe_sse_error(
+                detail="模型输出达到长度上限，请精简问题后重试",
+                code="model_output_truncated",
+            )
         except Exception as exc:
             logger.error(
                 "[chat/stream] execution failed request_id=%s error_type=%s",
@@ -71,17 +218,125 @@ async def llm_service_stream(request:ChatRequest):
     return StreamingResponse(_safe_stream(), media_type="text/event-stream")
 
 @router.post("/chat/history")
-async def llm_service_history(request: HistoryRequest):
-    history = _touch_history(request.conversation_id)
-    history.append({"role": "user", "content": request.message})
-    response = await chat_history(history)
-    history.append({"role": "assistant", "content": response})
+async def llm_service_history(
+    request: HistoryRequest,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    subject: str = Depends(require_user_id),
+):
+    owner = subject if isinstance(subject, str) and subject else DEFAULT_DOCUMENT_OWNER
+    normalized_key = normalize_idempotency_key(idempotency_key)
+    request_key = normalized_key or f"nonce_{uuid.uuid4().hex}"
+    digest = chat_request_digest(owner, request.conversation_id, request.message)
 
-    # 超过阈值时自动压缩旧消息，保持 context 窗口可控
-    if len(history) > COMPRESS_THRESHOLD:
-        conversations[request.conversation_id] = await compress_chat_history(history)
+    decision = await chat_history_store.claim_turn(
+        owner, request.conversation_id, request_key, digest
+    )
+    if decision.replayed:
+        return decision.response or ""
 
-    return response
+    claim = decision.claim
+    if claim is None:
+        raise RuntimeError("chat history claim returned without ownership data")
+
+    committed = False
+    summary_calls_used = 0
+    try:
+        view = await chat_history_store.read_model_view(owner, request.conversation_id)
+        current_user_msg = {"role": "user", "content": request.message}
+        candidate_messages = list(view.messages) + [current_user_msg]
+        chat_policy = resolve_context_policy("chat")
+
+        if chat_policy.mode == "enforce":
+            hard_budget = chat_policy.input_hard_budget or 0
+            single_est = estimate_request_tokens([current_user_msg])
+            if single_est.total_tokens > hard_budget:
+                raise ContextBudgetExceeded(
+                    estimated_tokens=single_est.total_tokens,
+                    hard_budget=hard_budget,
+                    capability="chat",
+                )
+            full_est = estimate_request_tokens(candidate_messages)
+            if (
+                full_est.total_tokens > hard_budget
+                and view.raw_revision > 0
+                and view.covered_through_turn < view.raw_revision
+                and summary_calls_used == 0
+            ):
+                # Pre-model compression covers ONLY previously committed turns (never the uncommitted message).
+                summary_calls_used += 1
+                try:
+                    saved = await _maintain_summary_checkpoint(
+                        subject=owner,
+                        conversation_id=request.conversation_id,
+                        expected_raw_revision=view.raw_revision,
+                        expected_checkpoint_revision=view.checkpoint_revision,
+                        prior_checkpoint=view.checkpoint,
+                        keep_recent_turns=0,
+                        uncovered_turns=view.uncovered_turns,
+                    )
+                    if saved:
+                        view = await chat_history_store.read_model_view(
+                            owner, request.conversation_id
+                        )
+                        candidate_messages = list(view.messages) + [current_user_msg]
+                except Exception as exc:
+                    logger.warning(
+                        "[chat/history] pre-model summary failed; falling back to bounded projection error_type=%s",
+                        type(exc).__name__,
+                    )
+
+            prepared = prepare_model_context(
+                candidate_messages,
+                policy=chat_policy,
+                source_revision=f"{request.conversation_id}:r{view.raw_revision}",
+            )
+            if prepared.hard_budget_exceeded:
+                raise ContextBudgetExceeded(
+                    estimated_tokens=prepared.estimated_input_tokens,
+                    hard_budget=hard_budget,
+                    capability="chat",
+                )
+            candidate_messages = prepared.messages
+
+        response = await chat_history(candidate_messages, context_policy=chat_policy)
+        if response is None:
+            response = ""
+        new_raw_rev = await chat_history_store.complete_turn(
+            claim, request.message, response
+        )
+        committed = True
+
+        # Post-commit best-effort rolling summary maintenance: failures never roll back committed raw turns.
+        if summary_calls_used == 0:
+            uncovered_messages_count = (len(view.uncovered_turns) + 1) * 2
+            if uncovered_messages_count > COMPRESS_THRESHOLD:
+                keep_recent_turns = max(1, KEEP_RECENT // 2)
+                try:
+                    await _maintain_summary_checkpoint(
+                        subject=owner,
+                        conversation_id=request.conversation_id,
+                        expected_raw_revision=new_raw_rev,
+                        expected_checkpoint_revision=view.checkpoint_revision,
+                        prior_checkpoint=view.checkpoint,
+                        keep_recent_turns=keep_recent_turns,
+                        uncovered_turns=view.uncovered_turns,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "[chat/history] post-commit summary maintenance failed; raw turns preserved error_type=%s",
+                        type(exc).__name__,
+                    )
+        return response
+    except BaseException:
+        if not committed:
+            try:
+                await chat_history_store.fail_turn(claim)
+            except Exception as cleanup_exc:
+                logger.warning(
+                    "[chat/history] failed to release turn claim: error_type=%s",
+                    type(cleanup_exc).__name__,
+                )
+        raise
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -138,11 +393,6 @@ async def _execute_chat_with_tools(
     LLM 根据用户自然语言自主决定调用哪些工具，执行后生成最终回复。
     支持多轮 tool calling（最多 3 轮），覆盖需要多步推理的场景。
     未持有幂等收据时仅暴露只读工具；有效收据会启用全量工具。
-
-    示例：
-      用户: "帮我出 5 道关于 Transformer 的选择题"
-      LLM → tool_call: generate_quiz(document_id=..., topic="Transformer", count=5)
-      → 执行工具 → LLM 生成包含题目的自然语言回复
     """
     # ── 第 1+2 层：Prompt Injection 检测 ──
     is_injection, _ = await check_injection(req.message)
@@ -172,17 +422,24 @@ async def _execute_chat_with_tools(
     ]
 
     tools_called: list[str] = []
+    tool_scope = RequestToolScope.for_request(
+        subject=req.user_id,
+        document_id=req.document_id,
+        allow_unbound_document_selection=False,
+    )
     business_tool_guard = build_business_tool_scope_guard(
         user_id=req.user_id,
         document_id=req.document_id,
         allow_unbound_document_selection=False,
+        tool_scope=tool_scope,
     )
+    active_context_policy = resolve_context_policy("chat")
     if idempotency_lease is None:
         tool_definitions, business_tool_allowlist = get_read_only_tool_capabilities()
     else:
         tool_definitions = None
         business_tool_allowlist = None
-    for _ in range(MAX_TOOL_ROUNDS):
+    for round_idx in range(MAX_TOOL_ROUNDS):
         if idempotency_lease is not None:
             renewed = await request_idempotency.renew(idempotency_lease)
             if renewed is None:
@@ -205,6 +462,9 @@ async def _execute_chat_with_tools(
             ),
             idempotency_lease=idempotency_lease,
             business_tool_guard=business_tool_guard,
+            tool_scope=tool_scope,
+            context_policy=active_context_policy,
+            source_revision=f"{run_id}:r{round_idx}",
         )
 
         # 无 tool_calls → LLM 直接回复，执行第 4 层输出检查后返回

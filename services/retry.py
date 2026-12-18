@@ -9,17 +9,6 @@ with_retry(fn, ..., timeout=...)：指数退避重试，带 jitter，per-call as
   Client Error（客户端）: APIStatusError 4xx → 不重试，直接抛出
   asyncio.TimeoutError : per-call 超时 → 重试（用户配置 A）
   其他异常             : 不重试，直接抛出
-
-为什么要业务层 timeout（而不是只信 SDK timeout）：
-  - SDK timeout 只管单次 HTTP 请求，管不到 ChromaDB / BM25 / 本地计算
-  - SDK timeout 管不到 retry 之间的 backoff，无法控总预算
-  - SDK timeout 流式场景下只管 chunk 间隔，不管总时长
-  - 业务层 with_retry(timeout=) 用 asyncio.wait_for 包整个 coroutine，
-    超时后 cancel 整个调用链，资源不漏
-
-为什么 fn 必须是 callable 而不是 coroutine？
-  coroutine 只能 await 一次，重试需要每次创建新 coroutine。
-  正确写法：with_retry(lambda: some_async_func(args), timeout=30)
 """
 import asyncio
 import logging

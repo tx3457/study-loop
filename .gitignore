@@ -29,6 +29,11 @@ uploads/
 
 # ── 本机记忆快照（InMemoryStore 兜底，跨会话持久化；生产走 Postgres）──
 .memory_snapshot.json
+.memory_snapshot.json.pending.json
+.mempend_*.tmp
+.memsnap_*.tmp
+*.sqlite3-wal
+*.sqlite3-shm
 
 # ── 评测产物（保留脚本与汇总 json，忽略日志/增量）──
 .deepeval/

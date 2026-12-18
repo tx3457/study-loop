@@ -2,11 +2,19 @@ import logging
 import re
 import uuid
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 from models.grader import GradingReport, QuestionGrade
+from services.learner_preferences import (
+    filter_weak_points_with_controls,
+    get_memory_controls_fail_closed,
+    is_document_personalization_paused,
+    resolve_effective_preferences,
+)
 from services.memory import (
     commit_learning_memory,
-    get_user_profile,
+    get_mastery,
+    get_weak_points,
 )
 from models.quiz import Question
 from models.session import (
@@ -105,71 +113,217 @@ def question_views(session: QuizSession) -> list[QuestionView]:
     ]
 
 
-async def adaptive_generation_params(
-    user_id: str, document_id: str, difficulty: str
-) -> tuple[float, list[str]]:
-    """本次出题的难度与侧重点，由这位学习者的历史决定。
+async def read_controlled_learning_state(
+    user_id: str,
+    document_id: str,
+    *,
+    include_due_reviews: bool = False,
+    controls_only: bool = False,
+    get_mastery_fn: Callable[[str, str], Awaitable[float | None]] | None = None,
+    get_weak_points_fn: Callable[[str, str], Awaitable[list[str]]] | None = None,
+) -> dict[str, Any]:
+    """Read learner mastery and weak points with centralized memory-control enforcement.
 
-    答题页和 Agent 的 generate_quiz 工具共用这一份逻辑，两条路径才会以同样的
-    方式自适应。画像与复习调度都只是出题的侧重，任一不可用时照常出题，不让它们
-    成为出题的前提。
+    Fail-closed: when control storage cannot be read or personalization is paused for
+    ``document_id``, returns ``paused=True``, ``mastery=None``, and ``weak_points=[]``
+    without reading or modifying raw learning history.
     """
+    controls, controls_unavailable = await get_memory_controls_fail_closed(user_id)
+    paused = controls_unavailable or is_document_personalization_paused(
+        controls, document_id
+    )
     try:
-        profile = await get_user_profile(user_id)
+        control_revision: int | None = (
+            None if controls_unavailable else int(controls.get("revision", 0))
+        )
+    except (TypeError, ValueError):
+        control_revision = None
+        controls_unavailable = True
+        paused = True
+
+    if paused or controls_only:
+        return {
+            "controls": controls,
+            "controls_unavailable": controls_unavailable,
+            "paused": paused,
+            "control_revision": control_revision,
+            "mastery": None,
+            "weak_points": [],
+        }
+
+    mastery_reader = get_mastery_fn or get_mastery
+    weak_points_reader = get_weak_points_fn or get_weak_points
+    try:
+        mastery = await mastery_reader(user_id, document_id)
+        weak_points = await weak_points_reader(user_id, document_id)
     except Exception as exc:
         logger.warning(
             "learner profile unavailable for question targeting: error_type=%s",
             type(exc).__name__,
         )
-        profile = None
-    if profile and document_id in profile.get("topic_mastery", {}):
-        # 有该文档的历史成绩：难度 = 掌握度 + 0.15（略高于当前水平，触发学习区间）
-        mastery = profile["topic_mastery"][document_id]
-        difficulty_score = round(min(mastery + 0.15, 1.0), 2)
-        weak_points = list(profile.get("weak_points", []))
-    else:
-        # 新用户或新文档：将文字难度转换为连续值，无薄弱知识点
-        difficulty_score = _DIFFICULTY_SCORE.get(difficulty, 0.5)
+        mastery = None
         weak_points = []
+    weak_points = filter_weak_points_with_controls(
+        weak_points, controls, document_id=document_id
+    )
 
-    # 到期的复习点优先于历史薄弱点：遗忘曲线上的今天就是最该重练的时机。
-    # 调度本来只喂给模型上下文，日常出题并不知道它的存在，于是"该复习了"和
-    # "出的题"是两回事。这里把它们接上，复习就不必是一个单独的功能。
+    if include_due_reviews:
+        # 到期的复习点优先于历史薄弱点：遗忘曲线上的今天就是最该重练的时机。
+        try:
+            due = await get_due_reviews(user_id, document_id)
+        except Exception as exc:
+            logger.warning(
+                "review schedule unavailable for question targeting: error_type=%s",
+                type(exc).__name__,
+            )
+            due = []
+        due = filter_weak_points_with_controls(due, controls, document_id=document_id)
+        if due:
+            weak_points = list(dict.fromkeys([*due, *weak_points]))
+
+    return {
+        "controls": controls,
+        "controls_unavailable": False,
+        "paused": False,
+        "control_revision": control_revision,
+        "mastery": mastery,
+        "weak_points": weak_points,
+    }
+
+
+async def adaptive_generation_params(
+    user_id: str, document_id: str, difficulty: str
+) -> tuple[float, list[str]]:
+    """本次出题的难度与侧重点，由这位学习者的历史和记忆控制决定。
+
+    答题页和 Agent 的 generate_quiz 工具共用这一份逻辑，两条路径才会以同样的
+    方式自适应。画像与复习调度都只是出题的侧重，任一不可用时照常出题，不让它们
+    成为出题的前提；控制存储不可读或当前文档暂停个性化时禁用受控推荐，绝不退回全量画像。
+    """
+    state = await read_controlled_learning_state(
+        user_id, document_id, include_due_reviews=True
+    )
+    if state["paused"]:
+        return _DIFFICULTY_SCORE.get(difficulty, 0.5), []
+
+    mastery = state["mastery"]
+    if mastery is not None:
+        # 有该文档的历史成绩：难度 = 掌握度 + 0.15（略高于当前水平，触发学习区间）
+        difficulty_score = round(min(mastery + 0.15, 1.0), 2)
+    else:
+        # 新用户或新文档：将文字难度转换为连续值；仍可使用本文档已有薄弱点。
+        difficulty_score = _DIFFICULTY_SCORE.get(difficulty, 0.5)
+    return difficulty_score, list(state["weak_points"])
+
+
+async def resolve_quiz_generation_options(
+    user_id: str,
+    document_id: str,
+    *,
+    difficulty: str = "medium",
+    question_type: str = "choice",
+    difficulty_explicit: bool = False,
+    type_explicit: bool = False,
+    adaptive_params_fn: Callable[[str, str, str], Awaitable[tuple[float, list[str]]]] | None = None,
+) -> dict[str, Any]:
+    """Resolve effective quiz difficulty, numeric score, question type, weak points, and hints.
+
+    Priority for difficulty and difficulty_score:
+      1. This-request explicit selection (``difficulty_explicit=True``)
+      2. Declared explicit preference (document scope > global scope)
+      3. Adaptive mastery policy (``mastery + 0.15`` when not paused) / default fallback
+    """
+    effective_difficulty = difficulty
+    effective_type = question_type
+    difficulty_from_declared_pref = False
+    prompt_safe_hints: dict[str, str] = {}
     try:
-        due = await get_due_reviews(user_id, document_id)
+        resolved = await resolve_effective_preferences(
+            user_id, document_id=document_id
+        )
+        eff = resolved.get("effective") or {}
+        if (
+            not difficulty_explicit
+            and eff.get("difficulty", {}).get("source") == "explicit"
+            and eff["difficulty"].get("value") in _DIFFICULTY_SCORE
+        ):
+            effective_difficulty = str(eff["difficulty"]["value"])
+            difficulty_from_declared_pref = True
+        if (
+            not type_explicit
+            and eff.get("question_type", {}).get("source") == "explicit"
+            and eff["question_type"].get("value") in {"choice", "true_false", "short_answer"}
+        ):
+            effective_type = str(eff["question_type"]["value"])
+        prompt_safe_hints = dict(resolved.get("prompt_safe_hints") or {})
     except Exception as exc:
         logger.warning(
-            "review schedule unavailable for question targeting: error_type=%s",
+            "learner preferences unavailable during quiz resolution: error_type=%s",
             type(exc).__name__,
         )
-        due = []
-    if due:
-        weak_points = list(dict.fromkeys([*due, *weak_points]))
-    return difficulty_score, weak_points
+
+    params_fn = adaptive_params_fn or adaptive_generation_params
+    difficulty_score, weak_points = await params_fn(
+        user_id, document_id, effective_difficulty
+    )
+    if difficulty_explicit or difficulty_from_declared_pref:
+        difficulty_score = _DIFFICULTY_SCORE.get(effective_difficulty, 0.5)
+
+    return {
+        "difficulty": effective_difficulty,
+        "question_type": effective_type,
+        "difficulty_score": difficulty_score,
+        "weak_points": weak_points,
+        "prompt_safe_hints": prompt_safe_hints,
+    }
 
 
 async def prepare_session(req: SessionStartRequest) -> QuizSession:
     """Generate and validate a QuizSession without choosing a storage backend."""
     await _ensure_document_available(req.document_id, owner_id=req.user_id)
 
-    difficulty_score, weak_points = await adaptive_generation_params(
-        req.user_id, req.document_id, req.difficulty
+    difficulty_is_explicit = (
+        req.difficulty_explicit is True
+        or (req.difficulty_explicit is None and "difficulty" in req.model_fields_set)
     )
+    type_is_explicit = (
+        req.type_explicit is True
+        or (req.type_explicit is None and "type" in req.model_fields_set)
+    )
+
+    options = await resolve_quiz_generation_options(
+        req.user_id,
+        req.document_id,
+        difficulty=req.difficulty,
+        question_type=req.type,
+        difficulty_explicit=difficulty_is_explicit,
+        type_explicit=type_is_explicit,
+    )
+    effective_difficulty = str(options["difficulty"])
+    effective_type = str(options["question_type"])
+    difficulty_score = float(options["difficulty_score"])
+    weak_points = list(options["weak_points"])
+    prompt_safe_hints = dict(options["prompt_safe_hints"])
+
+    extra_gen_kwargs: dict[str, object] = {}
+    if prompt_safe_hints:
+        extra_gen_kwargs["preference_hints"] = prompt_safe_hints
 
     quiz_response = await generate_question(
         req.document_id,
         req.description,
         req.count,
-        req.difficulty,
-        req.type,
+        effective_difficulty,
+        effective_type,
         difficulty_score=difficulty_score,
         weak_points=weak_points,
         owner_id=req.user_id,
+        **extra_gen_kwargs,
     )
     questions = getattr(quiz_response, "questions", None)
     if not isinstance(questions, list):
         raise InvalidQuizResponseError("模型题目响应结构无效")
-    validate_provider_questions(questions, req.type)
+    validate_provider_questions(questions, effective_type)
 
     session_id = str(uuid.uuid4())
     session = QuizSession(
@@ -268,8 +422,14 @@ async def submit_answer(
     return response
 
 
-async def write_objective_profile(session: QuizSession, session_id: str) -> None:
-    """会话完成后把成绩写回画像（session_briefs / error_log / mastery EMA / weak_points）。
+async def write_objective_profile(
+    session: QuizSession,
+    session_id: str,
+    *,
+    session_origin: str = "standard",
+    question_provenance=None,
+) -> None:
+    """会话完成后把成绩写回画像（session_briefs / error_log / mastery EMA / weak_points / SRS）。
 
     与 adapt_writer 走同一套 commit_learning_memory，
     保证两条轨道（/session/* 与 /agent/stream grade）的记忆口径一致。
@@ -299,12 +459,19 @@ async def write_objective_profile(session: QuizSession, session_id: str) -> None
         score=round(correct_count / total, 2) if total else 0.0,
         grades=grades,
     )
+
+    def mark_written() -> None:
+        session.profile_written = True
+        session.review_schedule_written = True
+
     await commit_learning_memory(
         session.user_id,
         report,
         session.document_id,
         questions=session.questions,
-        on_core_written=lambda: setattr(session, "profile_written", True),
+        session_origin=session_origin,
+        question_provenance=question_provenance,
+        on_core_written=mark_written,
     )
 
 

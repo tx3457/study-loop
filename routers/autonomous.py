@@ -54,8 +54,16 @@ from services.autonomous_snapshot import (
     session_from_payload as _session_from_payload,
     session_to_payload as _session_to_payload,
 )
+from services.context_control import (
+    ContextControlError,
+    ContextPolicy,
+    ModelOutputTruncatedError,
+    accept_model_response,
+    prepare_model_context,
+)
 from services.injection import check_injection, check_output_leak
 from services.knowledge_agent import KnowledgeAgentContext, KNOWLEDGE_SYSTEM_PROMPT
+from services.learner_preferences import get_control_revision
 from services.idempotency import (
     IdempotencyConflictError,
     ReceiptLease,
@@ -65,6 +73,7 @@ from services.idempotency import (
     request_idempotency,
 )
 from services.llm import EmptyModelOutputError, _client as _client, llm_chat
+from services.provider_config import resolve_context_policy
 from services.react_controls import (
     CONTROL_TOOL_NAMES,
     build_control_tools,
@@ -83,7 +92,12 @@ from services.tools import (
 )
 from services.tool_registry import SideEffectAmbiguousError, tool_registry
 from services.tool_loop import TruncatedModelOutputError, run_tool_round
-from services.tool_scope import build_business_tool_scope_guard
+from services.tool_scope import (
+    RequestToolScope,
+    ToolResultProvenance,
+    build_business_tool_scope_guard,
+)
+from services.vectorstore import NotFoundError, ensure_document_available
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -837,16 +851,43 @@ async def _run_react_loop(
     ] | None = None,
     initial_conversation_id: str | None = None,
     knowledge_context: KnowledgeAgentContext | None = None,
+    tool_scope: RequestToolScope | None = None,
+    context_policy: ContextPolicy | None = None,
+    seen_evidence_ids: set[str] | None = None,
+    memory_control_version: int | None = None,
 ) -> AutonomousResponse:
     """从 starting_round 开始跑 ReAct 循环。命中 finalize / ask_user / max_rounds 时返回。"""
     truncated = False
     final_answer = ""
     finalize_reason: Optional[str] = None
+    active_context_policy = (
+        context_policy
+        if context_policy is not None
+        else (
+            resolve_context_policy("knowledge", knowledge_profile=knowledge_context.llm_profile)
+            if knowledge_context is not None
+            else resolve_context_policy("chat")
+        )
+    )
+    active_seen_evidence_ids: set[str] = (
+        set(seen_evidence_ids) if seen_evidence_ids is not None else set()
+    )
+    if knowledge_context is not None:
+        active_seen_evidence_ids.update(knowledge_context.state.observed_evidence_ids)
 
     async def finish(*args, **kwargs):
         if knowledge_context is not None:
             await knowledge_context.ensure_current(verify_web=True)
-        return _build_response(*args, **kwargs, knowledge_context=knowledge_context)
+        return _build_response(
+            *args,
+            **kwargs,
+            knowledge_context=knowledge_context,
+            observed_evidence_ids=(
+                active_seen_evidence_ids
+                if active_context_policy.mode == "enforce"
+                else None
+            ),
+        )
 
     active_registry = knowledge_context.registry if knowledge_context else tool_registry
     controls = _CONTROL_TOOLS
@@ -864,10 +905,24 @@ async def _run_react_loop(
         if on_before_tool_dispatch is not None:
             await on_before_tool_dispatch()
 
+    active_tool_scope = (
+        None
+        if knowledge_context is not None
+        else (
+            tool_scope
+            if tool_scope is not None
+            else RequestToolScope.for_request(
+                subject=user_id,
+                document_id=document_id,
+                allow_unbound_document_selection=True,
+            )
+        )
+    )
     guard_business_tool = build_business_tool_scope_guard(
         user_id=user_id,
         document_id=document_id,
         allow_unbound_document_selection=True,
+        tool_scope=active_tool_scope,
     )
 
     for round_idx in range(starting_round, MAX_AUTONOMOUS_ROUNDS):
@@ -942,6 +997,17 @@ async def _run_react_loop(
                 business_tool_guard=(
                     None if knowledge_context else guard_business_tool
                 ),
+                tool_scope=active_tool_scope,
+                document_verifier=(
+                    None if knowledge_context else ensure_document_available
+                ),
+                context_policy=active_context_policy,
+                seen_evidence_ids=(
+                    active_seen_evidence_ids
+                    if (active_context_policy.mode != "off" or knowledge_context is not None)
+                    else None
+                ),
+                source_revision=f"{run_id}:r{round_idx}",
                 **({"registry": active_registry} if knowledge_context else {}),
                 **(
                     {
@@ -956,11 +1022,15 @@ async def _run_react_loop(
                     if knowledge_context else {}
                 ),
             )
-        except TruncatedModelOutputError:
-            raise HTTPException(
-                status_code=503,
-                detail="模型输出达到长度上限，未执行不完整结果；请重试",
-            ) from None
+            if knowledge_context is not None and active_seen_evidence_ids:
+                knowledge_context.mark_observed(active_seen_evidence_ids)
+        except ModelOutputTruncatedError:
+            if knowledge_context is not None:
+                raise HTTPException(
+                    status_code=503,
+                    detail="模型输出达到长度上限，未执行不完整结果；请重试",
+                ) from None
+            raise
         except EmptyModelOutputError as exc:
             raise HTTPException(
                 status_code=503,
@@ -1132,6 +1202,51 @@ async def _run_react_loop(
                     knowledge_state=knowledge_context.state if knowledge_context else None,
                     untrusted_content=untrusted_content,
                     web_search_attempted=active_registry.has_gated_attempt(run_id),
+                    memory_mode=(
+                        active_tool_scope.memory_mode
+                        if active_tool_scope is not None
+                        else None
+                    ),
+                    effective_document_id=(
+                        active_tool_scope.effective_document_id
+                        if active_tool_scope is not None
+                        else None
+                    ),
+                    scope_version=(
+                        active_tool_scope.version
+                        if active_tool_scope is not None
+                        else 0
+                    ),
+                    logical_session_id=(
+                        active_tool_scope.logical_session_id
+                        if active_tool_scope is not None
+                        else None
+                    ),
+                    tool_result_provenance=(
+                        active_tool_scope.serialize_provenance()
+                        if active_tool_scope is not None
+                        else {}
+                    ),
+                    observed_evidence_ids=(
+                        sorted(active_seen_evidence_ids)
+                        if active_seen_evidence_ids
+                        else []
+                    ),
+                    context_policy_version=(
+                        active_context_policy.policy_version
+                        if active_context_policy.mode != "off"
+                        else None
+                    ),
+                    context_route_fingerprint=(
+                        active_context_policy.route_fingerprint
+                        if active_context_policy.mode != "off"
+                        else None
+                    ),
+                    memory_control_version=(
+                        memory_control_version
+                        if (knowledge_context is None and memory_control_version is not None and memory_control_version > 0)
+                        else None
+                    ),
                 )
                 response = AutonomousResponse(
                     plan=_public_plan(plan),
@@ -1230,6 +1345,24 @@ async def _run_react_loop(
     })
     if on_before_round is not None:
         await on_before_round()
+    finish_revision = f"{run_id}:finish"
+    finish_prepared_holder: list = []
+
+    def _build_finish_context(*, aggressive: bool = False, target_budget: int | None = None, response_format=None):
+        prepared = prepare_model_context(
+            messages,
+            response_format=response_format,
+            policy=active_context_policy,
+            source_revision=finish_revision,
+            aggressive=aggressive,
+            target_budget=target_budget,
+        )
+        if finish_prepared_holder:
+            finish_prepared_holder[0] = prepared
+        else:
+            finish_prepared_holder.append(prepared)
+        return prepared
+
     if knowledge_context is not None:
         retrieval_ready = _knowledge_retrieval_ready(steps)
         if not retrieval_ready:
@@ -1237,6 +1370,28 @@ async def _run_react_loop(
                 status_code=503,
                 detail="达到最大轮次前未成功完成证据检索，未发布回答；请重试",
             )
+        kb_finish_prepared = (
+            _build_finish_context(response_format=_KNOWLEDGE_JSON_RESPONSE_FORMAT)
+            if active_context_policy.mode != "off"
+            else None
+        )
+        kb_context_kwargs = (
+            {
+                "reject_truncated_output": True,
+                "context_policy": active_context_policy,
+                "prepared_context": kb_finish_prepared,
+                "context_rebuilder": (
+                    lambda target: _build_finish_context(
+                        aggressive=True,
+                        target_budget=target,
+                        response_format=_KNOWLEDGE_JSON_RESPONSE_FORMAT,
+                    )
+                ),
+                "source_revision": finish_revision,
+            }
+            if active_context_policy.mode != "off"
+            else {}
+        )
         try:
             finish_resp = await llm_chat(
                 messages,
@@ -1244,10 +1399,24 @@ async def _run_react_loop(
                 **knowledge_context.llm_profile.call_kwargs,
                 require_nonempty_response=True,
                 response_format=_KNOWLEDGE_JSON_RESPONSE_FORMAT,
+                **kb_context_kwargs,
             )
             if getattr(finish_resp.choices[0], "finish_reason", None) == "length":
                 raise TruncatedModelOutputError("model output reached its token limit")
-        except TruncatedModelOutputError:
+            final_kb_prepared = (
+                finish_prepared_holder[0] if finish_prepared_holder else kb_finish_prepared
+            )
+            if final_kb_prepared is not None:
+                await accept_model_response(
+                    final_kb_prepared,
+                    finish_resp,
+                    ownership_fence=on_before_tool_calls,
+                    seen_evidence_ids=active_seen_evidence_ids,
+                    reject_truncated=True,
+                )
+                if active_seen_evidence_ids:
+                    knowledge_context.mark_observed(active_seen_evidence_ids)
+        except ModelOutputTruncatedError:
             raise HTTPException(
                 status_code=503,
                 detail="模型输出达到长度上限，未发布不完整回答；请重试",
@@ -1271,12 +1440,43 @@ async def _run_react_loop(
             abstained=answer.abstained,
         )
 
+    std_finish_prepared = (
+        _build_finish_context()
+        if active_context_policy.mode != "off"
+        else None
+    )
+    std_context_kwargs = (
+        {
+            "context_policy": active_context_policy,
+            "prepared_context": std_finish_prepared,
+            "context_rebuilder": (
+                lambda target: _build_finish_context(aggressive=True, target_budget=target)
+            ),
+            "source_revision": finish_revision,
+        }
+        if active_context_policy.mode != "off"
+        else {}
+    )
     try:
         finish_resp = await llm_chat(
             messages,
             client=_client,
+            **std_context_kwargs,
         )
+        final_std_prepared = (
+            finish_prepared_holder[0] if finish_prepared_holder else std_finish_prepared
+        )
+        if final_std_prepared is not None and active_context_policy.mode == "enforce":
+            await accept_model_response(
+                final_std_prepared,
+                finish_resp,
+                ownership_fence=on_before_tool_calls,
+                seen_evidence_ids=active_seen_evidence_ids,
+                reject_truncated=True,
+            )
         final_answer = finish_resp.choices[0].message.content or "执行被截断"
+    except ContextControlError:
+        raise
     except Exception as e:
         logger.warning(
             "[autonomous] finish call failed: error_type=%s",
@@ -1302,6 +1502,7 @@ def _build_response(
     citation_ids: list[str] | None = None,
     abstained: bool = False,
     knowledge_context: KnowledgeAgentContext | None = None,
+    observed_evidence_ids: set[str] | None = None,
 ) -> AutonomousResponse:
     if not isinstance(final_answer, str):
         final_answer = "" if final_answer is None else str(final_answer)
@@ -1318,8 +1519,16 @@ def _build_response(
         abstained = True
 
     resolution = (
-        knowledge_context.resolve(citation_ids) if knowledge_context
-        else resolve_citations(citation_ids, evidence_registry)
+        knowledge_context.resolve(
+            citation_ids,
+            enforce_observed=(observed_evidence_ids is not None),
+        )
+        if knowledge_context
+        else resolve_citations(
+            citation_ids,
+            evidence_registry,
+            observed_ids=observed_evidence_ids,
+        )
     )
     if grounding_document_id is None and knowledge_context is None:
         # Unscoped tool observations are useful to the model, but public
@@ -1642,6 +1851,13 @@ async def _execute_autonomous(
                 return recovered
             raise
 
+    initial_control_version: int | None = None
+    if knowledge_context is None:
+        try:
+            initial_control_version = await get_control_revision(req.user_id)
+        except Exception:
+            initial_control_version = 0
+
     return await _run_react_loop(
         messages=messages, plan=plan, steps=[], tools_called=[],
         user_id=req.user_id, document_id=req.document_id,
@@ -1654,6 +1870,7 @@ async def _execute_autonomous(
         ),
         initial_conversation_id=_initial_conversation_id(receipt_lease),
         knowledge_context=knowledge_context,
+        memory_control_version=initial_control_version,
     )
 
 
@@ -2000,6 +2217,128 @@ async def continue_autonomous(
             status_code=410,
             detail="暂停会话安全状态无效，已终止；请重新开始",
         ) from exc
+    resume_tool_scope: RequestToolScope | None = None
+    if knowledge_context is None:
+        try:
+            if session.memory_mode is not None:
+                resume_scope_kwargs: dict[str, object] = {}
+                if session.logical_session_id is not None:
+                    resume_scope_kwargs["logical_session_id"] = session.logical_session_id
+                resume_tool_scope = RequestToolScope(
+                    subject=session.user_id,
+                    request_document_id=session.document_id,
+                    memory_mode=session.memory_mode,
+                    effective_document_id=session.effective_document_id,
+                    version=session.scope_version,
+                    allow_unbound_document_selection=True,
+                    tool_result_provenance={
+                        call_id: ToolResultProvenance.from_dict(call_id, entry)
+                        for call_id, entry in session.tool_result_provenance.items()
+                    },
+                    **resume_scope_kwargs,
+                )
+            else:
+                resume_tool_scope = RequestToolScope.for_request(
+                    subject=session.user_id,
+                    document_id=session.document_id,
+                    allow_unbound_document_selection=True,
+                )
+        except (TypeError, ValueError, KeyError) as exc:
+            await autonomous_sessions.consume(req.conversation_id, claim_token)
+            await _abort_receipt(receipt_lease)
+            tool_registry.clear_run_policy_state(run_id)
+            raise HTTPException(
+                status_code=410,
+                detail="暂停会话范围状态无效，已终止；请重新开始",
+            ) from exc
+
+        if (
+            resume_tool_scope.memory_mode == "document"
+            and resume_tool_scope.effective_document_id is not None
+        ):
+            try:
+                await ensure_document_available(
+                    resume_tool_scope.effective_document_id,
+                    owner_id=session.user_id,
+                )
+            except (NotFoundError, PermissionError, ValueError) as exc:
+                await autonomous_sessions.consume(req.conversation_id, claim_token)
+                await _abort_receipt(receipt_lease)
+                tool_registry.clear_run_policy_state(run_id)
+                raise HTTPException(
+                    status_code=410,
+                    detail="暂停会话关联的文档已不可用，已终止；请重新开始",
+                ) from exc
+            except BaseException:
+                await autonomous_sessions.release(req.conversation_id, claim_token)
+                await _abort_receipt(receipt_lease)
+                tool_registry.clear_run_policy_state(run_id)
+                raise
+
+    try:
+        resume_context_policy = (
+            resolve_context_policy("knowledge", knowledge_profile=knowledge_context.llm_profile)
+            if knowledge_context is not None
+            else resolve_context_policy("chat")
+        )
+    except ContextControlError:
+        await autonomous_sessions.release(req.conversation_id, claim_token)
+        await _abort_receipt(receipt_lease)
+        tool_registry.clear_run_policy_state(run_id)
+        raise
+
+    if resume_context_policy.mode == "enforce":
+        has_raw_evidence = bool(session.evidence_registry) or (
+            session.knowledge_state is not None and bool(session.knowledge_state.evidence)
+        )
+        policy_compatible = (
+            session.context_policy_version == resume_context_policy.policy_version
+            and session.context_route_fingerprint == resume_context_policy.route_fingerprint
+        )
+        if not policy_compatible or (has_raw_evidence and not session.context_policy_version):
+            await autonomous_sessions.consume(req.conversation_id, claim_token)
+            await _abort_receipt(receipt_lease)
+            tool_registry.clear_run_policy_state(run_id)
+            logger.warning(
+                "[autonomous] incompatible context policy on resume: cid_prefix=%s",
+                req.conversation_id[:13],
+            )
+            raise HTTPException(
+                status_code=410,
+                detail="暂停会话上下文预算策略已变更或不兼容，已安全终止；请重新开始",
+            )
+
+    resume_seen_evidence_ids: set[str] = set(session.observed_evidence_ids)
+    if knowledge_context is not None:
+        resume_seen_evidence_ids.update(knowledge_context.state.observed_evidence_ids)
+        knowledge_context.mark_observed(resume_seen_evidence_ids)
+
+    resume_control_version: int | None = None
+    if knowledge_context is None:
+        try:
+            resume_control_version = await get_control_revision(session.user_id)
+        except Exception:
+            await autonomous_sessions.release(req.conversation_id, claim_token)
+            await _abort_receipt(receipt_lease)
+            tool_registry.clear_run_policy_state(run_id)
+            raise HTTPException(
+                status_code=503,
+                detail="学习记忆控制状态暂时不可用，请稍后重试",
+            ) from None
+        expected_control_ver = (
+            session.memory_control_version
+            if session.memory_control_version is not None
+            else 0
+        )
+        if resume_control_version != expected_control_ver:
+            await autonomous_sessions.consume(req.conversation_id, claim_token)
+            await _abort_receipt(receipt_lease)
+            tool_registry.clear_run_policy_state(run_id)
+            raise HTTPException(
+                status_code=410,
+                detail="学习记忆控制设置已变更，旧暂停会话已安全终止；请重新开始",
+            )
+
     baseline = (
         len(resume_messages),
         len(resume_steps),
@@ -2026,6 +2365,10 @@ async def continue_autonomous(
             on_before_tool_dispatch=mark_progress_before_tool_calls,
             pause_session_saver=handoff_to_next_pause,
             knowledge_context=knowledge_context,
+            tool_scope=resume_tool_scope,
+            context_policy=resume_context_policy,
+            seen_evidence_ids=resume_seen_evidence_ids,
+            memory_control_version=resume_control_version,
         )
         if not outcome_committed:
             outcome_commit_attempted = True

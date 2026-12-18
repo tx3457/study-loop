@@ -804,7 +804,7 @@ class TestAutonomousLoop(unittest.IsolatedAsyncioTestCase):
             "user_id": "u", "document_id": "d",
             "grade_result": {"score": 1.0, "is_correct": True},
         })
-        update_mastery = AsyncMock(return_value=1.0)
+        commit_event = AsyncMock()
         with patch.object(au, "_client", _mock_client([
             _assistant_msg(tool_calls=[_tool_call(
                 "write", "update_learning_profile", write_args
@@ -813,14 +813,13 @@ class TestAutonomousLoop(unittest.IsolatedAsyncioTestCase):
                 "final", "finalize", '{"final_answer":"done"}'
             )]),
         ])), patch.object(au, "check_injection", AsyncMock(return_value=(False, ""))), \
-             patch.object(tool_module, "update_mastery", update_mastery), \
-             patch.object(tool_module, "append_weak_points", AsyncMock()), \
+             patch.object(tool_module, "commit_tool_grade_event", commit_event), \
              patch.object(tool_module, "persist_memory_snapshot", AsyncMock()):
             resumed = await au.continue_autonomous(ContinueRequest(
                 conversation_id=paused.conversation_id, user_reply="好的，更新吧",
             ))
 
-        update_mastery.assert_not_awaited()
+        commit_event.assert_not_awaited()
         write_steps = [s for s in resumed.steps if s.tool_name == "update_learning_profile"]
         self.assertEqual([s.blocked_reason for s in write_steps], ["untrusted_content_taint"])
 
@@ -990,7 +989,7 @@ class TestAutonomousLoop(unittest.IsolatedAsyncioTestCase):
         ):
             with self.assertRaises(SideEffectAmbiguousError):
                 await au.autonomous_agent(
-                    AutonomousRequest(query=SHORT_Q, user_id="u"),
+                    AutonomousRequest(query=SHORT_Q, user_id="u", document_id="d"),
                     subject="u",
                 )
 
@@ -1191,7 +1190,7 @@ class TestAutonomousLoop(unittest.IsolatedAsyncioTestCase):
                  au, "check_injection", AsyncMock(return_value=(False, ""))
              ), patch.object(update, "handler", new=handler):
             first = await au.autonomous_agent(
-                AutonomousRequest(query=SHORT_Q, user_id="u"),
+                AutonomousRequest(query=SHORT_Q, user_id="u", document_id="d"),
                 subject="u",
             )
 
@@ -1234,6 +1233,8 @@ class TestAutonomousLoop(unittest.IsolatedAsyncioTestCase):
         with patch.object(au, "_client", _mock_client(continue_responses)), \
              patch.object(
                  au, "check_injection", AsyncMock(return_value=(False, ""))
+             ), patch.object(
+                 au, "ensure_document_available", AsyncMock()
              ), patch.object(update, "handler", new=handler):
             final = await au.continue_autonomous(ContinueRequest(
                 conversation_id=first.conversation_id,
@@ -1634,7 +1635,8 @@ class TestAutonomousLoop(unittest.IsolatedAsyncioTestCase):
             '"citation_ids": ["d_chunk_3"]}',
         )])]
         with patch.object(au, "_client", _mock_client(continue_responses)), \
-             patch.object(au, "check_injection", AsyncMock(return_value=(False, ""))):
+             patch.object(au, "check_injection", AsyncMock(return_value=(False, ""))), \
+             patch.object(au, "ensure_document_available", AsyncMock()):
             out = await au.continue_autonomous(ContinueRequest(
                 conversation_id=first.conversation_id, user_reply="继续"
             ))
@@ -1796,7 +1798,7 @@ class TestAutonomousLoop(unittest.IsolatedAsyncioTestCase):
             au, "check_injection", AsyncMock(return_value=(False, ""))
         ), patch.object(update, "handler", new=update_handler):
             first = await au.autonomous_agent(
-                AutonomousRequest(query=SHORT_Q, user_id="u"),
+                AutonomousRequest(query=SHORT_Q, user_id="u", document_id="d"),
                 subject="u",
             )
 
@@ -1809,6 +1811,8 @@ class TestAutonomousLoop(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(
             au, "check_injection", AsyncMock(return_value=(False, ""))
+        ), patch.object(
+            au, "ensure_document_available", AsyncMock()
         ), patch.object(
             au,
             "run_tool_round",
@@ -1831,7 +1835,7 @@ class TestAutonomousLoop(unittest.IsolatedAsyncioTestCase):
         )])])
         with patch.object(au, "_client", retry_client), patch.object(
             au, "check_injection", AsyncMock(return_value=(False, ""))
-        ):
+        ), patch.object(au, "ensure_document_available", AsyncMock()):
             retried = await au.continue_autonomous(ContinueRequest(
                 conversation_id=cid,
                 user_reply="继续",

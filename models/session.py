@@ -1,10 +1,130 @@
+import hashlib
+import json
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 
 from models.grader import GradingReport, QuestionGrade
 from models.quiz import Question
 from models.report import LearningReport
+
+
+class QuestionProvenanceEntry(BaseModel):
+    """Server-verified per-question attribution for SRS review and wrong-question resolution."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    question_index: int = Field(ge=0)
+    kind: Literal["wrong_question", "concept_target"]
+    source_error_id: str | None = Field(default=None, min_length=1, max_length=256)
+    target_point: str | None = Field(default=None, min_length=1, max_length=512)
+
+    @model_validator(mode="after")
+    def validate_entry(self):
+        if self.kind == "wrong_question":
+            if not self.source_error_id or not self.source_error_id.strip():
+                raise ValueError("wrong_question provenance requires source_error_id")
+            if self.target_point is not None and not self.target_point.strip():
+                raise ValueError("target_point must not be blank when supplied")
+        elif self.kind == "concept_target":
+            if not self.target_point or not self.target_point.strip():
+                raise ValueError("concept_target provenance requires target_point")
+            if self.source_error_id is not None:
+                raise ValueError("concept_target provenance must not carry source_error_id")
+        return self
+
+
+def compute_question_provenance_sha256(
+    *,
+    version: int,
+    subject: str,
+    document_id: str,
+    origin: Literal["standard", "wrong_question"],
+    entries: list[QuestionProvenanceEntry],
+) -> str:
+    canonical = json.dumps(
+        {
+            "version": version,
+            "subject": subject,
+            "document_id": document_id,
+            "origin": origin,
+            "entries": [
+                entry.model_dump(mode="json")
+                for entry in sorted(entries, key=lambda item: item.question_index)
+            ],
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+class QuestionProvenanceSidecar(BaseModel):
+    """Optional versioned server-side provenance table stored alongside QuizSessionAggregate.
+
+    Kept outside ``Question`` so legacy ``questions_sha256`` digests remain stable.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: Literal[1] = 1
+    subject: str = Field(min_length=1, max_length=128)
+    document_id: str = Field(min_length=1, max_length=512)
+    origin: Literal["standard", "wrong_question"]
+    entries: list[QuestionProvenanceEntry] = Field(default_factory=list)
+    provenance_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @classmethod
+    def build(
+        cls,
+        *,
+        subject: str,
+        document_id: str,
+        origin: Literal["standard", "wrong_question"],
+        entries: list[QuestionProvenanceEntry],
+    ) -> "QuestionProvenanceSidecar":
+        ordered = sorted(entries, key=lambda item: item.question_index)
+        digest = compute_question_provenance_sha256(
+            version=1,
+            subject=subject,
+            document_id=document_id,
+            origin=origin,
+            entries=ordered,
+        )
+        return cls(
+            version=1,
+            subject=subject,
+            document_id=document_id,
+            origin=origin,
+            entries=ordered,
+            provenance_sha256=digest,
+        )
+
+    @model_validator(mode="after")
+    def validate_sidecar(self):
+        if not self.subject.strip() or not self.document_id.strip():
+            raise ValueError("provenance subject and document_id must not be blank")
+        seen_indices: set[int] = set()
+        for entry in self.entries:
+            if entry.question_index in seen_indices:
+                raise ValueError("duplicate question_index in question_provenance")
+            seen_indices.add(entry.question_index)
+            if self.origin == "standard" and entry.kind == "wrong_question":
+                raise ValueError("standard quiz provenance cannot claim wrong_question entries")
+            if self.origin == "wrong_question" and entry.kind != "wrong_question":
+                raise ValueError("wrong_question provenance only permits wrong_question entries")
+        expected = compute_question_provenance_sha256(
+            version=self.version,
+            subject=self.subject,
+            document_id=self.document_id,
+            origin=self.origin,
+            entries=self.entries,
+        )
+        if self.provenance_sha256 != expected:
+            raise ValueError("question_provenance digest mismatch")
+        return self
 
 
 class LearningPathQuizSource(BaseModel):
@@ -37,6 +157,8 @@ class SessionStartRequest(BaseModel):
     count: int = Field(default=5, ge=1, le=10)
     difficulty: Literal["easy", "medium", "hard"] = "medium"
     type: Literal["choice", "true_false", "short_answer"] = "choice"
+    difficulty_explicit: bool | None = None
+    type_explicit: bool | None = None
     user_id: str = Field(default="default_user", min_length=1, max_length=128)
     learning_path_source: LearningPathQuizSource | None = None
 
@@ -142,6 +264,14 @@ class QuizSessionAggregate(BaseModel):
     answer_request_hashes: dict[str, str] = Field(default_factory=dict)
     learning_path_source: LearningPathQuizSource | None = None
     learning_path_completion: LearningPathCompletion | None = None
+    question_provenance: QuestionProvenanceSidecar | None = None
+
+    @model_serializer(mode="wrap")
+    def omit_missing_provenance(self, handler):
+        data = handler(self)
+        if data.get("question_provenance") is None:
+            data.pop("question_provenance", None)
+        return data
 
     @model_validator(mode="after")
     def validate_state_machine(self):
@@ -204,6 +334,18 @@ class QuizSessionAggregate(BaseModel):
                     raise ValueError(
                         "learning path progress requires canonical grading and memory"
                     )
+
+        if self.question_provenance is not None:
+            prov = self.question_provenance
+            if (
+                prov.subject != session.user_id
+                or prov.document_id != session.document_id
+                or prov.origin != self.origin
+            ):
+                raise ValueError("question provenance does not match quiz session scope")
+            for entry in prov.entries:
+                if entry.question_index >= total:
+                    raise ValueError("question provenance index is out of range")
 
         for index, grade in session.question_grades.items():
             if index < 0 or index >= total:

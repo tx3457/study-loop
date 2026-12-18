@@ -174,7 +174,10 @@ class TestQuizProviderBoundary(unittest.IsolatedAsyncioTestCase):
                 create=True,
             ),
             patch.object(
-                session_service, "get_user_profile", AsyncMock(return_value=None)
+                session_service, "get_mastery", AsyncMock(return_value=None)
+            ),
+            patch.object(
+                session_service, "get_weak_points", AsyncMock(return_value=[])
             ),
             patch.object(
                 session_service,
@@ -206,7 +209,10 @@ class TestQuizProviderBoundary(unittest.IsolatedAsyncioTestCase):
                 create=True,
             ),
             patch.object(
-                session_service, "get_user_profile", AsyncMock(return_value=None)
+                session_service, "get_mastery", AsyncMock(return_value=None)
+            ),
+            patch.object(
+                session_service, "get_weak_points", AsyncMock(return_value=[])
             ),
             patch.object(
                 session_service,
@@ -241,7 +247,10 @@ class TestQuizProviderBoundary(unittest.IsolatedAsyncioTestCase):
                 AsyncMock(),
             ),
             patch.object(
-                session_service, "get_user_profile", AsyncMock(return_value=None)
+                session_service, "get_mastery", AsyncMock(return_value=None)
+            ),
+            patch.object(
+                session_service, "get_weak_points", AsyncMock(return_value=[])
             ),
             patch.object(
                 session_service,
@@ -506,7 +515,8 @@ class TestSessionHttpBoundaries(unittest.TestCase):
         }
 
     def test_start_missing_document_is_404_before_profile_or_provider(self):
-        profile = AsyncMock()
+        mastery = AsyncMock()
+        weak_points = AsyncMock()
         provider = AsyncMock()
         with (
             patch.object(
@@ -514,14 +524,16 @@ class TestSessionHttpBoundaries(unittest.TestCase):
                 "_ensure_document_available",
                 AsyncMock(side_effect=NotFoundError("missing")),
             ),
-            patch.object(session_service, "get_user_profile", profile),
+            patch.object(session_service, "get_mastery", mastery),
+            patch.object(session_service, "get_weak_points", weak_points),
             patch.object(session_service, "generate_question", provider),
         ):
             response = self.client.post("/session/start", json=self._start_payload())
 
         self.assertEqual(response.status_code, 404)
         self.assertEqual(response.json(), {"detail": "文档不存在"})
-        profile.assert_not_awaited()
+        mastery.assert_not_awaited()
+        weak_points.assert_not_awaited()
         provider.assert_not_awaited()
 
     def test_start_document_store_failure_is_503(self):

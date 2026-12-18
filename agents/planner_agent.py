@@ -7,10 +7,6 @@ PlannerAgent：LangGraph 多阶段子图 + reviewer↔reviser 循环
   - path_reviser → critique 形成循环子图(max 2 轮,与 quiz 流的 revision_count 上限对齐)
   - services/learning_path.py 的纯函数保持不动(routers/learning_path.py 等外部调用方向后兼容)
 
-为什么 path_reviser 而非 synthesize 重跑?
-  - synthesize 重跑 = 整段重写 LearningPath,会改坏 critique 已认可的阶段
-  - path_reviser 精修 = 只改 critique.issues 涉及的阶段,保留其它阶段
-
 env 开关:
   PATH_REVISER_ENABLED=true(默认)→ critique 不通过走 path_reviser
   false → critique 不通过走 synthesize 整段重写

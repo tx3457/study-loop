@@ -7,14 +7,8 @@ Tool Registry + Audit Trail
   - 元数据：每个 tool 单独声明 timeout / retry / permission / effect_mode
   - 审计：内存 LRU 记录每次 invoke 的输入/输出/耗时/状态，可按 run_id/user_id 查询
 
-设计选择：
-  1. 单例：ToolRegistry 全局唯一，避免 tool 重复注册和 audit 数据分裂
-  2. 内存 LRU audit：1000 条上限，零依赖。生产里换 PostgreSQL 只改这一个类
-     （Strategy Pattern + Open/Closed）
-  3. invoke 把 retry + timeout + audit 三件套打包：业务侧 dispatch_tool 一行
-     就能拿到全部能力，不用重复实现
-  4. 只有只读或幂等工具允许自动重试；未知/非幂等工具开始执行后结果不明时
-     fail closed，避免在同一进程内静默重放副作用
+只有只读或幂等工具允许自动重试；未知/非幂等工具开始执行后结果不明时
+fail closed，避免在同一进程内静默重放副作用
 """
 import asyncio
 import copy
@@ -35,6 +29,7 @@ from services.idempotency import (
     request_idempotency,
 )
 from services.retry import RetryExhausted, with_retry
+from services.tool_scope import TrustedToolGradeContext, trusted_tool_grade_context
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +98,9 @@ class ToolMetadata:
     # before the run carries taint, and once per run; such a call is not
     # retried as a whole.
     taint_gated_argument: Optional[str] = None
+    # Optional explicit tool contract version; included in security fingerprints
+    # only when non-empty so unversioned tools keep their legacy fingerprints.
+    contract_version: Optional[str] = None
 
     def security_contract_payload(self) -> dict:
         """Stable JSON payload for binding/fingerprinting enforced semantics."""
@@ -121,6 +119,8 @@ class ToolMetadata:
         # payload (and registry fingerprint) it had before the field existed.
         if self.taint_gated_argument is not None:
             payload["taint_gated_argument"] = self.taint_gated_argument
+        if self.contract_version:
+            payload["contract_version"] = self.contract_version
         return payload
 
 
@@ -252,6 +252,7 @@ class ToolRegistry:
         idempotency_lease: ReceiptLease | None = None,
         on_before_handler: Callable[[], Awaitable[None]] | None = None,
         allowed_gated_arguments: frozenset[str] = frozenset(),
+        execution_context: object | None = None,
     ) -> str:
         """调用工具：带 per-tool timeout、retry、audit。
 
@@ -478,6 +479,9 @@ class ToolRegistry:
         async def _wrapped():
             nonlocal attempts
             attempts += 1
+            if isinstance(execution_context, TrustedToolGradeContext):
+                with trusted_tool_grade_context(execution_context):
+                    return await tool.handler(**arguments)
             return await tool.handler(**arguments)
 
         try:
@@ -493,6 +497,10 @@ class ToolRegistry:
             else:
                 output_preview = str(result)[:1000]
             return result
+        except ToolPolicyViolation as exc:
+            status = "blocked"
+            error_message = exc.reason
+            raise
         except RetryExhausted as e:
             status = (
                 "ambiguous"

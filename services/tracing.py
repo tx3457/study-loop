@@ -1,24 +1,11 @@
 """
 双路 Tracing：LangSmith + Langfuse
 
-── 为什么双路 ──────────────────────────────────────────────────────────────
-LangSmith：LangChain 原生栈，可按需启用，UI 深度适配 LangGraph。
-Langfuse：开源可自托管，适合生产部署（合规 / 数据主权 / 自定义评估）。
-
 统一入口 `@traceable` 让业务代码零修改，两个后端**同时**启用：
   - LangSmith 配置存在    → 走 langsmith.traceable span
   - Langfuse 配置存在      → 走 langfuse.observe span
   - 两者都配置            → 同一函数被两个装饰器包裹，trace 分别上报两个后端
   - 两者都未配置 / 未安装 → 零开销 no-op，原函数直接返回
-
-── 自动 Tracing vs 自定义 Span ──────────────────────────────────────────────
-LangGraph 内置自动追踪：设置环境变量后，orchestrator.ainvoke() / .astream()
-自动生成完整的 Graph 执行追踪树（每个节点一个 span）。自定义 span 在关键
-service 函数上附加语义元数据（strategy / k / CE enabled）。
-
-Langfuse 针对 LangGraph 的自动追踪走 CallbackHandler（不是装饰器）：
-  router 层调用 graph.ainvoke(input, config={"callbacks": [get_langfuse_callback()]})
-  即可在 Langfuse UI 看到完整的 Graph 执行树。
 
 ── 配置（.env）─────────────────────────────────────────────────────────────
   # LangSmith（可选）
@@ -116,15 +103,6 @@ def traceable(
                    "retriever" | "chain" | "llm" | "tool" | "embedding"
                    （Langfuse 忽略此字段）
         metadata:  附加键值对，两者都会记录
-
-    Example:
-        @traceable(
-            name="hybrid_retrieval",
-            run_type="retriever",
-            metadata={"strategy": "bm25+vector+rrf", "k": 60},
-        )
-        async def hybrid_query_document(document_id: str, query: str):
-            ...
     """
     def decorator(fn: Callable) -> Callable:
         wrapped = fn
@@ -161,11 +139,6 @@ def get_langfuse_callback():
     """返回 Langfuse LangChain CallbackHandler 实例，供 graph.ainvoke 使用。
 
     未配置 / 未安装时返回 None，router 层需判空。
-
-    Example:
-        from services.tracing import get_langfuse_callback
-        callbacks = [cb for cb in [get_langfuse_callback()] if cb]
-        await graph.ainvoke(input, config={"callbacks": callbacks, ...})
     """
     if not _langfuse_enabled():
         return None
@@ -206,15 +179,6 @@ def build_trace_config(
         session_id:      会话标识，用于 Langfuse Sessions 面板聚合（多轮对话同一 session）
         tags:            附加标签，便于按 action / env 过滤 trace
         extra_metadata:  额外自定义 metadata（会与 langfuse_* 合并）
-
-    Example:
-        config = build_trace_config(
-            thread_id=req.document_id,
-            user_id=req.user_id,
-            session_id=req.session_id or req.document_id,
-            tags=[f"action:{req.action}"],
-        )
-        await graph.ainvoke(input, config=config)
     """
     metadata: dict = {}
     if user_id:
