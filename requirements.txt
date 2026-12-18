@@ -1,3 +1,6 @@
+# Install into a clean Python 3.11 environment using uv==0.13.10 so transitive
+# orjson is excluded and replaced by Trail of Bits meteorjson:
+#   uv pip install --excludes requirements-excludes.txt -r requirements.txt
 fastapi==0.133.1
 # Starlette 1.3.1 fixes the 2026 URL/form-parser advisories; FastAPI 0.133+
 # supports Starlette 1.x. Keep this security pin aligned with graph_service.
@@ -22,7 +25,7 @@ psycopg[binary]==3.2.9
 langgraph-checkpoint-postgres==3.1.3
 
 # Document parsing and OCR
-pypdf==6.21.2
+pypdf==6.21.4
 docx2txt==0.8
 pytesseract==0.3.13
 Pillow==13.0.0
@@ -38,3 +41,8 @@ langgraph-checkpoint-sqlite==3.1.2
 # checkpoint-sqlite 3.x no longer needs Connection.is_alive, so the 0.21 ceiling
 # that 2.x required is gone; 0.22 is verified against the interrupt/resume tests.
 aiosqlite==0.22.1
+
+# Temporary drop-in replacement for vulnerable transitive orjson (PYSEC-2026-4403..4406).
+# Requires installing with --excludes requirements-excludes.txt; see SECURITY.md.
+meteorjson[orjson]==3.13.0
+meteorjson-orjson==0.1.0

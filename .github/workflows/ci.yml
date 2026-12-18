@@ -62,7 +62,11 @@ jobs:
           python-version: "3.11"
           cache: pip
       - name: Install dependencies
-        run: pip install -r requirements.txt -r requirements-dev.txt
+        run: |
+          pip install uv==0.13.10
+          uv pip install --system --excludes requirements-excludes.txt -r requirements.txt -r requirements-dev.txt
+      - name: Verify JSON runtime compatibility
+        run: python scripts/verify_json_runtime.py
       - name: Lint Python code
         run: python -m ruff check .
       - name: Run deterministic tests with branch coverage
@@ -82,17 +86,24 @@ jobs:
         with:
           python-version: "3.11"
           cache: pip
-      - name: Install pip-audit
-        run: pip install pip-audit
+      - name: Install uv and pip-audit
+        run: pip install uv==0.13.10 pip-audit==2.10.1
+      - name: Install production dependencies in isolated venv
+        run: |
+          python -m venv --without-pip .audit-venv
+          uv pip install --python .audit-venv/bin/python --excludes requirements-excludes.txt -r requirements.txt
+      - name: Verify JSON runtime compatibility
+        run: .audit-venv/bin/python scripts/verify_json_runtime.py
       - name: Audit pinned dependencies
         # Reviewed server-only Chroma advisories are unreachable in the bundled
         # PersistentClient deployment. See SECURITY.md; all other findings fail.
-        run: >-
-          pip-audit -r requirements.txt --progress-spinner off
-          --ignore-vuln GHSA-36p7-vc44-83pf
-          --ignore-vuln GHSA-f4j7-r4q5-qw2c
-          --ignore-vuln GHSA-2wm9-hf6c-p5cr
-          --ignore-vuln GHSA-xph7-9rjv-w5fr
+        run: |
+          SITE_PACKAGES="$(.audit-venv/bin/python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
+          pip-audit --path "$SITE_PACKAGES" --strict --progress-spinner off \
+            --ignore-vuln GHSA-36p7-vc44-83pf \
+            --ignore-vuln GHSA-f4j7-r4q5-qw2c \
+            --ignore-vuln GHSA-2wm9-hf6c-p5cr \
+            --ignore-vuln GHSA-xph7-9rjv-w5fr
 
   knowledge-contract:
     name: LightRAG and knowledge-service contracts (fake model boundary)

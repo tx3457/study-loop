@@ -13,8 +13,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tesseract-ocr-chi-sim \
     && rm -rf /var/lib/apt/lists/*
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir --retries 5 --timeout 120 -r requirements.txt
+COPY requirements.txt requirements-excludes.txt ./
+RUN pip install --no-cache-dir --retries 5 --timeout 120 uv==0.13.10 \
+    && uv pip install --system --no-cache --excludes requirements-excludes.txt -r requirements.txt
 
 # Optional web-search runtime is isolated: its MCP server version must not
 # upgrade the application's MCP client, Starlette, or FastAPI dependencies.
@@ -36,6 +37,8 @@ RUN mkdir -p /app/chroma_db /app/.checkpoints \
     && chown -R studyloop:studyloop /app
 
 USER studyloop
+
+RUN python scripts/verify_json_runtime.py
 
 EXPOSE 8001
 

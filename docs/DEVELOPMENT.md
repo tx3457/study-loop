@@ -43,12 +43,18 @@ require deleting the existing local index volume.
 
 ## Local development
 
-Create the backend environment and start FastAPI:
+Use a fresh Python 3.11 virtual environment. If `.venv` already exists, choose a
+different directory for both commands below. Installing over an existing environment
+can leave a vulnerable `orjson` distribution on disk. All installs must use the
+exclusion file, including the optional reranker. A plain `pip install -r requirements.txt`
+will pull in the original package through transitive dependencies.
 
 ```bash
 python3.11 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt -r requirements-dev.txt
+pip install uv==0.13.10
+uv pip install --excludes requirements-excludes.txt -r requirements.txt -r requirements-dev.txt
+python scripts/verify_json_runtime.py
 cp .env.example .env
 # Configure the model providers in .env.
 python -m uvicorn main:app --reload --port 8001 --workers 1 --no-access-log
@@ -65,17 +71,24 @@ npm run dev
 The development frontend runs at <http://localhost:5173> and proxies API
 requests to the backend.
 
-For optional local Cross-Encoder reranking, install the larger runtime and set
-`RERANKER_ENABLED=true`:
+For optional local Cross-Encoder reranking, activate the clean environment above
+and set `RERANKER_ENABLED=true` after installing the additional packages.
 
 ```bash
-pip install -r requirements-reranker.txt -r requirements-dev.txt
+pip install uv==0.13.10
+uv pip install --excludes requirements-excludes.txt -r requirements-reranker.txt -r requirements-dev.txt
+python scripts/verify_json_runtime.py
 ```
 
 The default install and Docker image intentionally omit this large model
 runtime.
 
 ## Validation
+
+The three existing upstream requirements for `orjson` can produce missing-package
+reports in `pip check` or `uv pip check`. Run `python scripts/verify_json_runtime.py`
+in a fresh process to verify the replacement and check [the security policy](../SECURITY.md)
+before changing these requirements. Investigate all other dependency errors.
 
 Backend static checks and deterministic tests:
 
