@@ -1,10 +1,6 @@
 """
 自适应文档切分
 
-为什么不直接用 RecursiveCharacterTextSplitter：
-  - Recursive 用通用分隔符，对中文段落结构感知差；对 PDF 多列布局会在中文标点处错切。
-  - AdaptiveChunker = 段落优先 → 句子兜底 → 标点兜底 → 硬切兜底，按文件类型自动选策略。
-
 策略层级（每一级都先看是否触发，不触发就降级）：
   L1 段落：按 \\n\\n 切；段落总长 ≤ chunk_size 就保完整段落
   L2 句子：单段超 chunk_size 时，按 。！？；及英文句末标点切句

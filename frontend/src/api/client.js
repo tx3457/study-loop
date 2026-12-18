@@ -431,21 +431,23 @@ export async function getDueReviews(userId = 'default_user') {
 /** 读取当前生效的学习偏好、来源标签与版本号。 */
 export async function getMemoryPreferences(
   userId = 'default_user',
-  { documentId = null } = {},
+  { documentId = null, signal } = {},
 ) {
   const query = documentId
     ? `?${new URLSearchParams({ document_id: documentId })}`
     : ''
-  return request(`/user/${encodeURIComponent(userId)}/memory/preferences${query}`)
+  return request(`/user/${encodeURIComponent(userId)}/memory/preferences${query}`, { signal })
 }
 
 /** 从用户主动粘贴的一句话生成未保存的偏好草稿（绝不自动落盘）。 */
 export async function parseMemoryPreferenceDraft(
   sentence,
   userId = 'default_user',
+  { signal } = {},
 ) {
   return request(`/user/${encodeURIComponent(userId)}/memory/preferences/draft`, {
     method: 'POST',
+    signal,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ sentence }),
   })
@@ -484,12 +486,12 @@ export async function updateMemoryPreferences(
 /** 查看当前文档（或全局）的有界学习记忆说明与控制状态。 */
 export async function getMemoryOverview(
   userId = 'default_user',
-  { documentId = null } = {},
+  { documentId = null, signal } = {},
 ) {
   const query = documentId
     ? `?${new URLSearchParams({ document_id: documentId })}`
     : ''
-  return request(`/user/${encodeURIComponent(userId)}/memory${query}`)
+  return request(`/user/${encodeURIComponent(userId)}/memory${query}`, { signal })
 }
 
 /** 更新记忆控制（暂停/恢复个性化、忽略/恢复弱点、清除主动偏好），保留原始历史。 */
@@ -524,23 +526,63 @@ export async function updateMemoryControls(
   })
 }
 
+/** 只读观察版下一步学习计划（最多 3 项，不影响当前自动出题）。 */
+export async function getNextStepPlan(
+  userId = 'default_user',
+  { documentId = null, signal } = {},
+) {
+  const query = documentId
+    ? `?${new URLSearchParams({ document_id: documentId })}`
+    : ''
+  return request(`/user/${encodeURIComponent(userId)}/memory/next-plan${query}`, { signal })
+}
+
+/** 跳过下一步学习计划中的某一项，跳过后不自动复活。 */
+export async function skipNextStepPlanItem(
+  { item_id, document_id = null },
+  userId = 'default_user',
+) {
+  return request(`/user/${encodeURIComponent(userId)}/memory/next-plan/skip`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ item_id, document_id }),
+  })
+}
+
+/** 只读观察版策略回放统计与轨迹（基于用户自己的真实决策与作答）。 */
+export async function getStrategyReplay(
+  userId = 'default_user',
+  { documentId = null, limit = 20, signal } = {},
+) {
+  const params = new URLSearchParams()
+  if (documentId) params.set('document_id', documentId)
+  if (limit) params.set('limit', String(limit))
+  const query = params.toString() ? `?${params}` : ''
+  return request(`/user/${encodeURIComponent(userId)}/memory/strategy-replay${query}`, { signal })
+}
+
 /** 错题本。身份由后端从 Authorization 头解析，这里不再自报 user_id。 */
 export async function getWrongQuestions(documentId) {
   return request(`/wrong-questions/${encodeURIComponent(documentId)}`)
 }
 
-/** 用当前文档的持久错题创建一轮重练会话 */
+/** 用当前文档的持久错题创建一轮重练会话（可选指定到期复习目标） */
 export async function startWrongQuestionPractice(
   documentId,
   idempotencyKey,
-  { signal } = {},
+  { signal, dueTargetId = null } = {},
 ) {
+  const headers = {
+    ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
+    ...(dueTargetId ? { 'Content-Type': 'application/json' } : {}),
+  }
   return request(
     `/wrong-questions/${encodeURIComponent(documentId)}/practice`,
     {
       method: 'POST',
       signal,
-      headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {},
+      headers,
+      ...(dueTargetId ? { body: JSON.stringify({ due_target_id: dueTargetId }) } : {}),
     },
   )
 }

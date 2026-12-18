@@ -655,24 +655,45 @@ async def _generate_quiz(
     user_id: str,
     topic: str = "",
     count: int = 3,
-    difficulty: str = "medium",
-    type: str = "choice",
+    difficulty: str | None = None,
+    type: str | None = None,
+    *,
+    difficulty_explicit: bool | None = None,
+    type_explicit: bool | None = None,
 ) -> str:
+    from services.session import resolve_quiz_generation_options
+
     effective_topic = str(topic or "").strip() or "文档综合内容"
-    # Same adaptation as the Quiz page: an Agent that sets a quiz should also
-    # aim it at this learner's weak and due-for-review points.
-    difficulty_score, weak_points = await adaptive_generation_params(
-        user_id, document_id, difficulty
+    diff_is_explicit = (
+        difficulty_explicit if difficulty_explicit is not None else (difficulty is not None)
     )
+    type_is_explicit = (
+        type_explicit if type_explicit is not None else (type is not None)
+    )
+    # Same adaptation & preference resolution as the Quiz page:
+    # explicit request > declared preference (doc > global) > mastery.
+    options = await resolve_quiz_generation_options(
+        user_id,
+        document_id,
+        difficulty=difficulty if difficulty is not None else "medium",
+        question_type=type if type is not None else "choice",
+        difficulty_explicit=diff_is_explicit,
+        type_explicit=type_is_explicit,
+        adaptive_params_fn=adaptive_generation_params,
+    )
+    extra_gen_kwargs: dict[str, Any] = {}
+    if options["prompt_safe_hints"]:
+        extra_gen_kwargs["preference_hints"] = options["prompt_safe_hints"]
     quiz = await generate_question(
         document_id=document_id,
         description=effective_topic,
         count=count,
-        difficulty=difficulty,
-        type=type,
-        difficulty_score=difficulty_score,
-        weak_points=weak_points,
+        difficulty=options["difficulty"],
+        type=options["question_type"],
+        difficulty_score=options["difficulty_score"],
+        weak_points=options["weak_points"],
         owner_id=user_id,
+        **extra_gen_kwargs,
     )
     return quiz.model_dump_json(ensure_ascii=False)
 
@@ -702,10 +723,9 @@ async def _get_user_profile(
             document_id=document_id,
             scoped_weak_points=[],
             user_id=user_id,
+            explicit_preferences=prompt_hints or None,
+            personalization_paused=True,
         )
-        suppressed["personalization_paused"] = True
-        if prompt_hints:
-            suppressed["explicit_preferences"] = prompt_hints
         return serialize_tool_json(suppressed)
 
     profile = await get_user_profile(user_id)
@@ -716,8 +736,8 @@ async def _get_user_profile(
                 document_id=document_id,
                 scoped_weak_points=[],
                 user_id=user_id,
+                explicit_preferences=prompt_hints,
             )
-            empty_proj["explicit_preferences"] = prompt_hints
             return serialize_tool_json(empty_proj)
         return serialize_tool_json(None)
     if not isinstance(profile, dict):
@@ -761,9 +781,8 @@ async def _get_user_profile(
         document_id=document_id,
         scoped_weak_points=scoped_entries,
         user_id=user_id,
+        explicit_preferences=prompt_hints or None,
     )
-    if prompt_hints:
-        projected["explicit_preferences"] = prompt_hints
     return serialize_tool_json(projected)
 
 

@@ -1,20 +1,13 @@
 """
-间隔重复复习调度（SM-2）——把跨会话记忆从"记得你"闭成"主动安排你复习该复习的"。
-
-SM-2（SuperMemo-2，Anki 同源算法）：每个知识点维护 (复习次数 n, 难度因子 ef,
-间隔 interval 天, 下次到期 due)。复习质量 quality<3（又错）→ 重置近期反复出现；
->=3（答对）→ 间隔按 ef 指数拉长、逐渐淡出。开场时 supervisor 优先安排"到期"知识点
-复习——这正是遗忘曲线下的最优复习时机，是 Anki / 多邻国级学习产品的核心。
-
 与现有记忆的衔接：复习项必须来自已核实的作答证据（答错或服务端证明考查了目标点）；
 存储用 memory Store 的 review_schedule bank（key='current'），全程纯规则、零 LLM。
-
-差异化：知码是"代码沙盒判题"，本项目这条是"学习者侧的遗忘曲线复习调度"，互不重叠。
 """
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
+import re
 from datetime import date, timedelta
 from typing import Any, Literal
 
@@ -35,6 +28,20 @@ _QUALITY_WRONG = 2
 
 REVIEW_RULE_VERSION = 1
 _SCHEDULE_KEY_VERSION = 2
+DUE_TARGET_ID_PATTERN = r"^due_[0-9a-f]{32}$"
+_DUE_TARGET_ID_RE = re.compile(DUE_TARGET_ID_PATTERN)
+
+
+def due_target_id(schedule_key: str) -> str:
+    """Stable server-issued identifier for one review_schedule entry."""
+    digest = hashlib.sha256(schedule_key.encode("utf-8")).hexdigest()[:32]
+    return f"due_{digest}"
+
+
+def _today() -> date:
+    from services import memory as memory_service
+
+    return _parse_iso_date(memory_service._now_iso())
 
 
 def sm2_update(state: dict, quality: int) -> dict:
@@ -477,6 +484,109 @@ def _apply(items: dict, document_id: str | None, point: str, quality: int, today
     }
 
 
+def _effective_schedule_items(
+    review_state: dict[str, Any] | None,
+    concept_state: dict[str, Any] | None,
+) -> list[tuple[str, dict[str, Any]]]:
+    """Return effective schedule entries, replaying SM-2 across confirmed same-document aliases.
+
+    Raw ``items``, ``_baselines``, and ``_observations`` are never mutated so removing or
+    splitting an alias immediately restores the exact independent schedules.
+    """
+    state = review_state if isinstance(review_state, dict) else {}
+    items = state.get("items") or {}
+    if not isinstance(items, dict) or not items:
+        return []
+    if not isinstance(concept_state, dict) or not concept_state.get("alias_index"):
+        return [
+            (str(k), it)
+            for k, it in items.items()
+            if isinstance(it, dict)
+        ]
+
+    from services.concept_identity import resolve_confirmed_point
+
+    obs_by_key = state.get("_observations") if isinstance(state.get("_observations"), dict) else {}
+    baselines = state.get("_baselines") if isinstance(state.get("_baselines"), dict) else {}
+
+    passthrough: list[tuple[str, dict[str, Any]]] = []
+    mapped_groups: dict[tuple[str, str], tuple[str, list[str]]] = {}
+    for raw_key, it in items.items():
+        if not isinstance(it, dict):
+            continue
+        key_str = str(raw_key)
+        point = (it.get("point") or "").strip()
+        item_doc = it.get("document_id")
+        if not point or not item_doc or it.get("source_error_id") is not None:
+            passthrough.append((key_str, it))
+            continue
+        cid, canonical = resolve_confirmed_point(
+            concept_state, document_id=str(item_doc), point=point
+        )
+        if cid is None:
+            passthrough.append((key_str, it))
+            continue
+        group_key = (str(item_doc), cid)
+        if group_key not in mapped_groups:
+            mapped_groups[group_key] = (canonical, [key_str])
+        else:
+            mapped_groups[group_key][1].append(key_str)
+
+    aggregated: list[tuple[str, dict[str, Any]]] = []
+    for (item_doc, _cid), (canonical, member_keys) in mapped_groups.items():
+        effective_key = encode_schedule_key(item_doc, canonical, kind="concept")
+        by_session: dict[str, dict[str, Any]] = {}
+        fallback_items: list[dict[str, Any]] = []
+        for raw_key in member_keys:
+            raw_obs_map = obs_by_key.get(raw_key)
+            if isinstance(raw_obs_map, dict) and raw_obs_map:
+                if isinstance(baselines.get(raw_key), dict):
+                    fallback_items.append(copy.deepcopy(baselines[raw_key]))
+                for sid, obs in raw_obs_map.items():
+                    if not isinstance(obs, dict):
+                        continue
+                    obs_copy = copy.deepcopy(obs)
+                    obs_copy["point"] = canonical
+                    obs_copy["schedule_key"] = effective_key
+                    existing = by_session.get(sid)
+                    if existing is None:
+                        by_session[sid] = obs_copy
+                    else:
+                        passed = bool(existing.get("passed")) and bool(obs_copy.get("passed"))
+                        existing["passed"] = passed
+                        existing["quality"] = (
+                            min(int(existing.get("quality", 4)), int(obs_copy.get("quality", 4)))
+                            if passed
+                            else _QUALITY_WRONG
+                        )
+                        existing["min_question_index"] = min(
+                            int(existing.get("min_question_index", 0) or 0),
+                            int(obs_copy.get("min_question_index", 0) or 0),
+                        )
+                        if str(obs_copy.get("observed_at") or "") < str(existing.get("observed_at") or ""):
+                            existing["observed_at"] = obs_copy["observed_at"]
+            elif isinstance(items.get(raw_key), dict):
+                fallback_items.append(copy.deepcopy(items[raw_key]))
+
+        baseline: dict[str, Any] | None = None
+        if fallback_items:
+            fallback_items.sort(
+                key=lambda x: (int(x.get("n", 0)), str(x.get("due") or ""), int(x.get("interval", 0)))
+            )
+            baseline = fallback_items[0]
+            baseline["point"] = canonical
+
+        if by_session:
+            merged_item = recompute_schedule_item(baseline, list(by_session.values()))
+        elif baseline is not None:
+            merged_item = baseline
+        else:
+            continue
+        aggregated.append((effective_key, merged_item))
+
+    return passthrough + aggregated
+
+
 async def get_due_reviews(user_id: str, document_id: str | None = None,
                           today: date | None = None, limit: int = 5) -> list[str]:
     """返回到期（due <= today）该复习的知识点，按到期日升序（最该复习的在前）。"""
@@ -492,10 +602,11 @@ async def get_due_reviews(user_id: str, document_id: str | None = None,
     if document_id is not None and is_document_personalization_paused(controls, document_id):
         return []
 
-    today = today or date.today()
-    items = (await read_bank_state(user_id, _REVIEW_BANK) or {}).get("items", {})
+    today = today or _today()
+    review_state = await read_bank_state(user_id, _REVIEW_BANK) or {}
+    concept_state = controls.get("_concept_state")
     due = []
-    for it in items.values():
+    for _, it in _effective_schedule_items(review_state, concept_state):
         if not isinstance(it, dict):
             continue
         item_doc = it.get("document_id")
@@ -504,7 +615,7 @@ async def get_due_reviews(user_id: str, document_id: str | None = None,
         if item_doc is not None and is_document_personalization_paused(controls, item_doc):
             continue
         point = it.get("point")
-        if not point or is_weak_point_ignored(controls, item_doc, str(point)):
+        if not point or is_weak_point_ignored(controls, item_doc, str(point), concept_state=concept_state):
             continue
         if it.get("due", "") and it.get("due", "") <= today.isoformat():
             due.append(it)
@@ -533,11 +644,12 @@ async def get_due_review_items(user_id: str, document_id: str | None = None,
     if document_id is not None and is_document_personalization_paused(controls, document_id):
         return []
 
-    today = today or date.today()
-    items = (await read_bank_state(user_id, _REVIEW_BANK) or {}).get("items", {})
+    today = today or _today()
+    review_state = await read_bank_state(user_id, _REVIEW_BANK) or {}
+    concept_state = controls.get("_concept_state")
     horizon = today.isoformat()
     due: list[dict] = []
-    for it in items.values():
+    for schedule_key, it in _effective_schedule_items(review_state, concept_state):
         if not isinstance(it, dict):
             continue
         point = it.get("point")
@@ -548,7 +660,7 @@ async def get_due_review_items(user_id: str, document_id: str | None = None,
             continue
         if item_doc is not None and is_document_personalization_paused(controls, item_doc):
             continue
-        if is_weak_point_ignored(controls, item_doc, str(point)):
+        if is_weak_point_ignored(controls, item_doc, str(point), concept_state=concept_state):
             continue
         due_on = it.get("due") or ""
         if not due_on or due_on > horizon:
@@ -559,6 +671,7 @@ async def get_due_review_items(user_id: str, document_id: str | None = None,
             # A corrupt date must not hide the rest of the queue.
             overdue_days = 0
         row = {
+            "target_id": due_target_id(str(schedule_key)),
             "point": point,
             "document_id": it.get("document_id"),
             "due": due_on,
@@ -575,6 +688,63 @@ async def get_due_review_items(user_id: str, document_id: str | None = None,
     # Most overdue first; point & optional source_error_id break ties deterministically.
     due.sort(key=lambda row: (row["due"], row["point"], row.get("source_error_id") or ""))
     return due[:max(1, min(limit, 100))]
+
+
+async def resolve_due_review_target(
+    user_id: str,
+    document_id: str,
+    target_id: str,
+    *,
+    today: date | None = None,
+) -> dict[str, Any] | None:
+    """Verify that target_id refers to an unpaused, unignored, currently-due item
+    owned by ``user_id`` in ``document_id``.
+    """
+    if not isinstance(target_id, str) or not _DUE_TARGET_ID_RE.match(target_id):
+        return None
+
+    from services.learner_preferences import (
+        get_memory_controls_fail_closed,
+        is_document_personalization_paused,
+        is_weak_point_ignored,
+    )
+
+    controls, controls_unavailable = await get_memory_controls_fail_closed(user_id)
+    if controls_unavailable:
+        return None
+    if is_document_personalization_paused(controls, document_id):
+        return None
+
+    effective_today = today or _today()
+    horizon = effective_today.isoformat()
+    review_state = await read_bank_state(user_id, _REVIEW_BANK) or {}
+    concept_state = controls.get("_concept_state")
+    for schedule_key, it in _effective_schedule_items(review_state, concept_state):
+        if not isinstance(it, dict):
+            continue
+        if due_target_id(str(schedule_key)) != target_id:
+            continue
+        if it.get("document_id") != document_id:
+            return None
+        point = (it.get("point") or "").strip()
+        if not point:
+            return None
+        if is_weak_point_ignored(controls, document_id, point, concept_state=concept_state):
+            return None
+        due_on = it.get("due") or ""
+        if not due_on or due_on > horizon:
+            return None
+        return {
+            "target_id": target_id,
+            "schedule_key": str(schedule_key),
+            "document_id": document_id,
+            "point": point,
+            "source_error_id": it.get("source_error_id"),
+            "due": due_on,
+            "interval": it.get("interval", 0),
+            "streak": it.get("n", 0),
+        }
+    return None
 
 
 async def update_after_session(user_id: str, document_id: str | None,

@@ -16,6 +16,7 @@ from models.session import QuizSession
 import routers.session as session_router
 import routers.wrong_questions as wrong_questions_router
 from services.quiz_sessions import QuizSessionStore
+from services.wrong_questions import build_repractice_provenance
 
 
 def _practice_session() -> QuizSession:
@@ -58,7 +59,9 @@ class TestDurableWrongQuestionPracticeHttp(unittest.TestCase):
         self.tempdir.cleanup()
 
     def test_practice_start_replay_and_reload_use_one_durable_session(self) -> None:
-        prepare = AsyncMock(return_value=_practice_session())
+        session = _practice_session()
+        provenance = build_repractice_provenance(session)
+        prepare = AsyncMock(return_value=(session, provenance))
         headers = {"Idempotency-Key": "wrong-practice-start-key"}
         # user_id 不再是查询参数——身份由服务端解析，调用方改不了它。
         # 「同键不同载荷必须冲突」这条契约仍然要验，改用调用方真能改的字段。
@@ -66,7 +69,7 @@ class TestDurableWrongQuestionPracticeHttp(unittest.TestCase):
 
         with patch.object(
             wrong_questions_router,
-            "prepare_repractice_session",
+            "prepare_repractice_with_provenance",
             prepare,
         ):
             first = self.client.post(path, headers=headers)
@@ -86,6 +89,7 @@ class TestDurableWrongQuestionPracticeHttp(unittest.TestCase):
         session_id = first.json()["session_id"]
         stored = asyncio.run(self.quiz_store.inspect(session_id))
         self.assertEqual(stored.aggregate.origin, "wrong_question")
+        self.assertEqual(stored.aggregate.question_provenance, provenance)
 
         reopened = QuizSessionStore(sqlite_path=str(self.database_path))
         with (

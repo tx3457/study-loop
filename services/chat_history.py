@@ -35,6 +35,7 @@ logger = logging.getLogger(__name__)
 
 _CONVERSATIONS_TABLE = "studyloop_chat_conversations"
 _TURNS_TABLE = "studyloop_chat_turns"
+_TURN_ANCHORS_TABLE = "studyloop_chat_turn_anchors"
 _RECEIPTS_TABLE = "studyloop_chat_turn_receipts"
 _CHECKPOINTS_TABLE = "studyloop_chat_summary_checkpoints"
 
@@ -173,6 +174,45 @@ def compute_raw_prefix_digest(turns: Sequence[ChatTurnRecord]) -> str:
         allow_nan=False,
     )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+PREFIX_CHAIN_DIGEST_PREFIX = "chain_v1:"
+_EMPTY_CHAIN_DIGEST = hashlib.sha256(b"studyloop.chat.prefix_chain.v1:empty").hexdigest()
+
+
+def compute_turn_digest(turn: ChatTurnRecord) -> str:
+    """Deterministic SHA-256 digest over one immutable committed turn."""
+    canonical = json.dumps(
+        {
+            "turn_index": turn.turn_index,
+            "user": turn.user_message,
+            "assistant": turn.assistant_message,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def advance_prefix_chain_digest(
+    base_digest: str | None,
+    turns: Sequence[ChatTurnRecord],
+) -> str:
+    """Incrementally extend a ``chain_v1:`` prefix digest over contiguous delta turns."""
+    if base_digest is None:
+        current = _EMPTY_CHAIN_DIGEST
+    elif base_digest.startswith(PREFIX_CHAIN_DIGEST_PREFIX):
+        current = base_digest[len(PREFIX_CHAIN_DIGEST_PREFIX):]
+    else:
+        raise ValueError("base_digest must be None or a chain_v1 digest")
+    for turn in turns:
+        turn_digest = compute_turn_digest(turn)
+        current = hashlib.sha256(
+            f"{current}:{turn.turn_index}:{turn_digest}".encode("utf-8")
+        ).hexdigest()
+    return f"{PREFIX_CHAIN_DIGEST_PREFIX}{current}"
 
 
 def validate_checkpoint_bounds(summary: str, key_points: Sequence[str]) -> tuple[str, tuple[str, ...]]:
@@ -346,6 +386,17 @@ class ChatHistoryStore:
                 )
                 """,
                 f"""
+                CREATE TABLE IF NOT EXISTS {_TURN_ANCHORS_TABLE} (
+                    subject TEXT NOT NULL,
+                    conversation_id TEXT NOT NULL,
+                    turn_index INTEGER NOT NULL,
+                    turn_digest TEXT NOT NULL,
+                    chain_digest TEXT NOT NULL,
+                    legacy_prefix_digest TEXT,
+                    PRIMARY KEY (subject, conversation_id, turn_index)
+                )
+                """,
+                f"""
                 CREATE TABLE IF NOT EXISTS {_RECEIPTS_TABLE} (
                     subject TEXT NOT NULL,
                     conversation_id TEXT NOT NULL,
@@ -487,11 +538,11 @@ class ChatHistoryStore:
         request_digest: str,
         owner_token: str,
     ) -> ChatClaimDecision:
-        now = float(self._clock())
-        expires_at = now + self._lease_seconds
         p = self._p()
         with self._transaction(write=True) as conn:
-            row = self._ensure_header_locked(conn, subject, conversation_id, now)
+            row = self._ensure_header_locked(conn, subject, conversation_id, 0.0)
+            now = float(self._clock())
+            expires_at = now + self._lease_seconds
             raw_rev, _cp_rev, pending_key, pending_token, pending_expires_at = row
 
             receipt_row = conn.execute(
@@ -681,17 +732,82 @@ class ChatHistoryStore:
                 self._track_background_worker(asyncio.create_task(_late_cleanup()))
             raise cancelled
 
+    def _renew_turn_sync(self, claim: ChatTurnClaim) -> ChatTurnClaim:
+        p = self._p()
+        with self._transaction(write=True) as conn:
+            row = self._ensure_header_locked(conn, claim.subject, claim.conversation_id, 0.0)
+            now = float(self._clock())
+            raw_rev, _cp_rev, pending_key, pending_token, pending_expires_at = row
+            if (
+                pending_token != claim.owner_token
+                or pending_key != claim.request_key
+                or int(raw_rev) != claim.base_raw_revision
+            ):
+                raise ChatHistoryConflictError(
+                    "conversation_busy",
+                    "当前请求租约已失效，无法续租，请重新发送",
+                )
+            if pending_expires_at is None or float(pending_expires_at) <= now:
+                raise ChatHistoryConflictError(
+                    "lease_expired",
+                    "当前请求租约已过期，无法续租，请重新发送",
+                )
+            new_expires_at = now + self._lease_seconds
+            conn.execute(
+                f"""
+                UPDATE {_CONVERSATIONS_TABLE}
+                SET pending_expires_at = {p}, updated_at = {p}
+                WHERE subject = {p} AND conversation_id = {p}
+                  AND pending_token = {p} AND pending_request_key = {p}
+                """,
+                (
+                    new_expires_at,
+                    now,
+                    claim.subject,
+                    claim.conversation_id,
+                    claim.owner_token,
+                    claim.request_key,
+                ),
+            )
+            conn.execute(
+                f"""
+                UPDATE {_RECEIPTS_TABLE}
+                SET updated_at = {p}
+                WHERE subject = {p} AND conversation_id = {p}
+                  AND request_key = {p} AND status = 'pending' AND owner_token = {p}
+                """,
+                (
+                    now,
+                    claim.subject,
+                    claim.conversation_id,
+                    claim.request_key,
+                    claim.owner_token,
+                ),
+            )
+            return ChatTurnClaim(
+                subject=claim.subject,
+                conversation_id=claim.conversation_id,
+                request_key=claim.request_key,
+                request_digest=claim.request_digest,
+                owner_token=claim.owner_token,
+                base_raw_revision=claim.base_raw_revision,
+                expires_at=new_expires_at,
+            )
+
+    async def renew_turn(self, claim: ChatTurnClaim) -> ChatTurnClaim:
+        return await self._run_thread(self._renew_turn_sync, claim)
+
     def _complete_turn_sync(
         self,
         claim: ChatTurnClaim,
         user_message: str,
         assistant_message: str,
     ) -> int:
-        now = float(self._clock())
         p = self._p()
         with self._transaction(write=True) as conn:
-            row = self._ensure_header_locked(conn, claim.subject, claim.conversation_id, now)
-            raw_rev, _cp_rev, pending_key, pending_token, _pending_expires_at = row
+            row = self._ensure_header_locked(conn, claim.subject, claim.conversation_id, 0.0)
+            now = float(self._clock())
+            raw_rev, _cp_rev, pending_key, pending_token, pending_expires_at = row
             if (
                 pending_token != claim.owner_token
                 or pending_key != claim.request_key
@@ -700,6 +816,11 @@ class ChatHistoryStore:
                 raise ChatHistoryConflictError(
                     "conversation_busy",
                     "当前请求租约已失效，无法提交结果，请重新发送",
+                )
+            if pending_expires_at is None or float(pending_expires_at) <= now:
+                raise ChatHistoryConflictError(
+                    "lease_expired",
+                    "当前请求租约已过期，无法提交结果，请重新发送",
                 )
             new_turn_index = int(raw_rev) + 1
             conn.execute(
@@ -719,6 +840,47 @@ class ChatHistoryStore:
                     now,
                 ),
             )
+            new_turn = ChatTurnRecord(
+                turn_index=new_turn_index,
+                user_message=user_message,
+                assistant_message=assistant_message,
+                request_key=claim.request_key,
+                created_at=now,
+            )
+            prev_chain_digest: str | None = None
+            if new_turn_index == 1:
+                prev_chain_digest = _EMPTY_CHAIN_DIGEST
+            else:
+                prev_anchor = conn.execute(
+                    f"""
+                    SELECT chain_digest
+                    FROM {_TURN_ANCHORS_TABLE}
+                    WHERE subject = {p} AND conversation_id = {p} AND turn_index = {p}
+                    """,
+                    (claim.subject, claim.conversation_id, new_turn_index - 1),
+                ).fetchone()
+                if prev_anchor is not None:
+                    prev_chain_digest = str(prev_anchor[0])
+            if prev_chain_digest is not None:
+                turn_digest = compute_turn_digest(new_turn)
+                chain_digest = hashlib.sha256(
+                    f"{prev_chain_digest}:{new_turn_index}:{turn_digest}".encode("utf-8")
+                ).hexdigest()
+                conn.execute(
+                    f"""
+                    INSERT INTO {_TURN_ANCHORS_TABLE}
+                        (subject, conversation_id, turn_index, turn_digest,
+                         chain_digest, legacy_prefix_digest)
+                    VALUES ({p}, {p}, {p}, {p}, {p}, NULL)
+                    """,
+                    (
+                        claim.subject,
+                        claim.conversation_id,
+                        new_turn_index,
+                        turn_digest,
+                        chain_digest,
+                    ),
+                )
             conn.execute(
                 f"""
                 UPDATE {_RECEIPTS_TABLE}
@@ -768,7 +930,6 @@ class ChatHistoryStore:
         request_key: str,
         owner_token: str,
     ) -> bool:
-        now = float(self._clock())
         p = self._p()
         with self._transaction(write=True) as conn:
             row = conn.execute(
@@ -784,6 +945,7 @@ class ChatHistoryStore:
             pending_key, pending_token = row
             if pending_token != owner_token or pending_key != request_key:
                 return False
+            now = float(self._clock())
             conn.execute(
                 f"""
                 DELETE FROM {_RECEIPTS_TABLE}
@@ -883,6 +1045,45 @@ class ChatHistoryStore:
             limit,
         )
 
+    def _read_turns_after(
+        self,
+        conn,
+        subject: str,
+        conversation_id: str,
+        after_turn: int,
+    ) -> tuple[ChatTurnRecord, ...]:
+        p = self._p()
+        if after_turn > 0:
+            turn_rows = conn.execute(
+                f"""
+                SELECT turn_index, user_message, assistant_message, request_key, created_at
+                FROM {_TURNS_TABLE}
+                WHERE subject = {p} AND conversation_id = {p} AND turn_index > {p}
+                ORDER BY turn_index ASC
+                """,
+                (subject, conversation_id, after_turn),
+            ).fetchall()
+        else:
+            turn_rows = conn.execute(
+                f"""
+                SELECT turn_index, user_message, assistant_message, request_key, created_at
+                FROM {_TURNS_TABLE}
+                WHERE subject = {p} AND conversation_id = {p}
+                ORDER BY turn_index ASC
+                """,
+                (subject, conversation_id),
+            ).fetchall()
+        return tuple(
+            ChatTurnRecord(
+                turn_index=int(r[0]),
+                user_message=str(r[1]),
+                assistant_message=str(r[2]),
+                request_key=str(r[3]),
+                created_at=float(r[4]),
+            )
+            for r in turn_rows
+        )
+
     def _read_model_view_sync(self, subject: str, conversation_id: str) -> ChatModelView:
         p = self._p()
         with self._transaction(write=False) as conn:
@@ -909,26 +1110,6 @@ class ChatHistoryStore:
             raw_rev = int(hdr[0])
             cp_rev = int(hdr[1])
 
-            turn_rows = conn.execute(
-                f"""
-                SELECT turn_index, user_message, assistant_message, request_key, created_at
-                FROM {_TURNS_TABLE}
-                WHERE subject = {p} AND conversation_id = {p}
-                ORDER BY turn_index ASC
-                """,
-                (subject, conversation_id),
-            ).fetchall()
-            all_turns = tuple(
-                ChatTurnRecord(
-                    turn_index=int(r[0]),
-                    user_message=str(r[1]),
-                    assistant_message=str(r[2]),
-                    request_key=str(r[3]),
-                    created_at=float(r[4]),
-                )
-                for r in turn_rows
-            )
-
             cp_row = conn.execute(
                 f"""
                 SELECT checkpoint_revision, raw_revision, covered_through_turn,
@@ -942,6 +1123,9 @@ class ChatHistoryStore:
 
             valid_checkpoint: ChatSummaryCheckpoint | None = None
             corrupt_ignored = False
+            uncovered: tuple[ChatTurnRecord, ...] | None = None
+            all_turns_cache: tuple[ChatTurnRecord, ...] | None = None
+
             if cp_row is not None:
                 try:
                     c_rev = int(cp_row[0])
@@ -957,16 +1141,79 @@ class ChatHistoryStore:
                         raw_summary, raw_points
                     )
                     if is_legacy and covered_to == 0:
-                        prefix_turns = ()
-                    elif covered_to <= 0 or covered_to > len(all_turns):
-                        raise ValueError("checkpoint covered_through_turn out of range")
+                        uncovered = self._read_turns_after(conn, subject, conversation_id, 0)
                     else:
-                        prefix_turns = tuple(t for t in all_turns if t.turn_index <= covered_to)
-                        if len(prefix_turns) != covered_to:
-                            raise ValueError("non-contiguous raw prefix")
-                    expected_digest = compute_raw_prefix_digest(prefix_turns)
-                    if not is_legacy and stored_digest != expected_digest:
-                        raise ValueError("raw_prefix_digest mismatch")
+                        if covered_to <= 0 or covered_to > raw_rev:
+                            raise ValueError("checkpoint covered_through_turn out of range")
+                        anchor_row = conn.execute(
+                            f"""
+                            SELECT chain_digest, legacy_prefix_digest
+                            FROM {_TURN_ANCHORS_TABLE}
+                            WHERE subject = {p} AND conversation_id = {p} AND turn_index = {p}
+                            """,
+                            (subject, conversation_id, covered_to),
+                        ).fetchone()
+                        anchor_verified = False
+                        anchor_mismatch = False
+                        if anchor_row is not None:
+                            anchor_chain = f"{PREFIX_CHAIN_DIGEST_PREFIX}{anchor_row[0]}"
+                            anchor_legacy = (
+                                str(anchor_row[1]) if anchor_row[1] is not None else None
+                            )
+                            if is_legacy:
+                                anchor_verified = True
+                            elif stored_digest.startswith(PREFIX_CHAIN_DIGEST_PREFIX):
+                                if stored_digest == anchor_chain:
+                                    anchor_verified = True
+                                else:
+                                    anchor_mismatch = True
+                            elif anchor_legacy is not None:
+                                if stored_digest == anchor_legacy:
+                                    anchor_verified = True
+                                else:
+                                    anchor_mismatch = True
+                        if anchor_mismatch:
+                            raise ValueError("raw_prefix_digest mismatch")
+                        if anchor_verified:
+                            tail_turns = self._read_turns_after(
+                                conn, subject, conversation_id, covered_to
+                            )
+                            expected_tail = raw_rev - covered_to
+                            tail_contiguous = len(tail_turns) == expected_tail and (
+                                not tail_turns
+                                or (
+                                    tail_turns[0].turn_index == covered_to + 1
+                                    and tail_turns[-1].turn_index == raw_rev
+                                )
+                            )
+                            if tail_contiguous:
+                                uncovered = tail_turns
+                        if uncovered is None:
+                            # Fallback for legacy databases without anchors or unindexed legacy digests.
+                            all_turns_cache = self._read_turns_after(
+                                conn, subject, conversation_id, 0
+                            )
+                            if covered_to > len(all_turns_cache):
+                                raise ValueError("checkpoint covered_through_turn out of range")
+                            prefix_turns = tuple(
+                                t for t in all_turns_cache if t.turn_index <= covered_to
+                            )
+                            if (
+                                len(prefix_turns) != covered_to
+                                or prefix_turns[-1].turn_index != covered_to
+                            ):
+                                raise ValueError("non-contiguous raw prefix")
+                            if not is_legacy:
+                                expected_digest = (
+                                    advance_prefix_chain_digest(None, prefix_turns)
+                                    if stored_digest.startswith(PREFIX_CHAIN_DIGEST_PREFIX)
+                                    else compute_raw_prefix_digest(prefix_turns)
+                                )
+                                if stored_digest != expected_digest:
+                                    raise ValueError("raw_prefix_digest mismatch")
+                            uncovered = tuple(
+                                t for t in all_turns_cache if t.turn_index > covered_to
+                            )
                     valid_checkpoint = ChatSummaryCheckpoint(
                         checkpoint_revision=c_rev,
                         raw_revision=c_raw_rev,
@@ -985,11 +1232,17 @@ class ChatHistoryStore:
                     )
                     corrupt_ignored = True
                     valid_checkpoint = None
+                    uncovered = None
 
             covered_through = (
                 valid_checkpoint.covered_through_turn if valid_checkpoint is not None else 0
             )
-            uncovered = tuple(t for t in all_turns if t.turn_index > covered_through)
+            if uncovered is None:
+                uncovered = (
+                    all_turns_cache
+                    if all_turns_cache is not None
+                    else self._read_turns_after(conn, subject, conversation_id, 0)
+                )
             messages: list[dict[str, str]] = []
             if valid_checkpoint is not None:
                 messages.append(
@@ -1060,30 +1313,91 @@ class ChatHistoryStore:
                 return False
             if covered_through_turn <= 0 or covered_through_turn > actual_raw_rev:
                 return False
-            prefix_rows = conn.execute(
+            anchor_row = conn.execute(
                 f"""
-                SELECT turn_index, user_message, assistant_message, request_key, created_at
-                FROM {_TURNS_TABLE}
-                WHERE subject = {p} AND conversation_id = {p} AND turn_index <= {p}
-                ORDER BY turn_index ASC
+                SELECT chain_digest, legacy_prefix_digest
+                FROM {_TURN_ANCHORS_TABLE}
+                WHERE subject = {p} AND conversation_id = {p} AND turn_index = {p}
                 """,
                 (subject, conversation_id, covered_through_turn),
-            ).fetchall()
-            prefix_turns = tuple(
-                ChatTurnRecord(
-                    turn_index=int(r[0]),
-                    user_message=str(r[1]),
-                    assistant_message=str(r[2]),
-                    request_key=str(r[3]),
-                    created_at=float(r[4]),
+            ).fetchone()
+
+            actual_digest: str
+            if raw_prefix_digest.startswith(PREFIX_CHAIN_DIGEST_PREFIX):
+                if anchor_row is not None:
+                    expected_chain = f"{PREFIX_CHAIN_DIGEST_PREFIX}{anchor_row[0]}"
+                    if expected_chain != raw_prefix_digest:
+                        return False
+                    actual_digest = expected_chain
+                else:
+                    prefix_rows = conn.execute(
+                        f"""
+                        SELECT turn_index, user_message, assistant_message, request_key, created_at
+                        FROM {_TURNS_TABLE}
+                        WHERE subject = {p} AND conversation_id = {p} AND turn_index <= {p}
+                        ORDER BY turn_index ASC
+                        """,
+                        (subject, conversation_id, covered_through_turn),
+                    ).fetchall()
+                    prefix_turns = tuple(
+                        ChatTurnRecord(
+                            turn_index=int(r[0]),
+                            user_message=str(r[1]),
+                            assistant_message=str(r[2]),
+                            request_key=str(r[3]),
+                            created_at=float(r[4]),
+                        )
+                        for r in prefix_rows
+                    )
+                    if (
+                        len(prefix_turns) != covered_through_turn
+                        or prefix_turns[-1].turn_index != covered_through_turn
+                    ):
+                        return False
+                    actual_digest = advance_prefix_chain_digest(None, prefix_turns)
+                    if actual_digest != raw_prefix_digest:
+                        return False
+            elif anchor_row is not None and anchor_row[1] is not None:
+                if str(anchor_row[1]) != raw_prefix_digest:
+                    return False
+                actual_digest = str(anchor_row[1])
+            else:
+                prefix_rows = conn.execute(
+                    f"""
+                    SELECT turn_index, user_message, assistant_message, request_key, created_at
+                    FROM {_TURNS_TABLE}
+                    WHERE subject = {p} AND conversation_id = {p} AND turn_index <= {p}
+                    ORDER BY turn_index ASC
+                    """,
+                    (subject, conversation_id, covered_through_turn),
+                ).fetchall()
+                prefix_turns = tuple(
+                    ChatTurnRecord(
+                        turn_index=int(r[0]),
+                        user_message=str(r[1]),
+                        assistant_message=str(r[2]),
+                        request_key=str(r[3]),
+                        created_at=float(r[4]),
+                    )
+                    for r in prefix_rows
                 )
-                for r in prefix_rows
-            )
-            if len(prefix_turns) != covered_through_turn:
-                return False
-            actual_digest = compute_raw_prefix_digest(prefix_turns)
-            if actual_digest != raw_prefix_digest:
-                return False
+                if (
+                    len(prefix_turns) != covered_through_turn
+                    or prefix_turns[-1].turn_index != covered_through_turn
+                ):
+                    return False
+                actual_digest = compute_raw_prefix_digest(prefix_turns)
+                if actual_digest != raw_prefix_digest:
+                    return False
+                if anchor_row is not None:
+                    conn.execute(
+                        f"""
+                        UPDATE {_TURN_ANCHORS_TABLE}
+                        SET legacy_prefix_digest = {p}
+                        WHERE subject = {p} AND conversation_id = {p} AND turn_index = {p}
+                        """,
+                        (actual_digest, subject, conversation_id, covered_through_turn),
+                    )
 
             new_cp_rev = actual_cp_rev + 1
             points_json = json.dumps(list(points_clean), ensure_ascii=False)

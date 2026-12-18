@@ -2,23 +2,6 @@
 LangGraph Durable Checkpointer
 
 直接封装 LangGraph 原生 AsyncSqliteSaver。
-
-为什么需要 checkpointer?
-  没有它:LangGraph 是无状态执行,进程挂掉 / 服务重启后,
-          多轮交互(Tutor↔Critic 反思循环)的 state 全部丢失,用户必须从头开始。
-  有了它:每个节点执行后自动 INSERT 一行 (thread_id, checkpoint_id, parent_id, blob),
-          崩溃恢复时用同 thread_id 调 ainvoke,自动从最近 checkpoint 续跑。
-
-使用模式(异步上下文,确保 sqlite 连接正确释放):
-    from services.checkpoint import open_sqlite_checkpointer
-    from agents.orchestrator import compile_with_checkpointer
-
-    async with open_sqlite_checkpointer("./.checkpoints/orch.db") as cp:
-        orch = compile_with_checkpointer(cp)
-        config = {"configurable": {"thread_id": "user_abc_session_1"}}
-        result = await orch.ainvoke({"action": "quiz", ...}, config=config)
-        # 进程崩溃后,用同 thread_id 再次 ainvoke → 自动恢复
-
 """
 import logging
 import os

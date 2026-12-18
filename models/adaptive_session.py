@@ -291,6 +291,7 @@ class AdaptivePendingSubmit(_StrictModel):
         max_length=MAX_ADAPTIVE_ANSWERS,
     )
     next_decision: NextStepDecision | None = None
+    decision_control_revision: int = Field(default=0, ge=0)
     mastery: float | None = Field(default=None, ge=0.0, le=1.0)
 
     @field_validator("answers")

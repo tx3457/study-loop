@@ -10,12 +10,6 @@ Reviser Agent：reviewer↔reviser 循环子图
                                 ↓
                               critic_adapter
 
-为什么 reviser 比"整轮重跑"更好?
-  1. 速度:不再重新检索,只调一次 LLM 改题
-  2. 稳定性:保留 critic 已认可的题目,避免好题被改坏
-  3. 成本:省一次 embedding + BM25 + RRF 全套
-  4. reflected_message 负责 prompt 层反思，reviser 负责图拓扑层精修
-
 设计选择:
   - reviser 不读 chunks 自己改;它信任 critic 给的 suggestions,只针对低分维度精修
   - 输出契约与 quiz_agent.generate 一致(QuizResponse.model_dump()),

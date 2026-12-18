@@ -1,14 +1,6 @@
 """
 Critic Agent：独立 subgraph，Tutor↔Critic 反思循环的核心
 
-── 与现有 quiz_agent.py:77-98 review 节点的差异 ─────────────────────────────
-| 维度        | 当前 review                    | critic_agent                   |
-|-------------|--------------------------------|---------------------------------|
-| 输出        | ReviewResult(passed: bool)     | CritiqueReport(3D + suggestions)|
-| 与 tutor 关系| 节点内部循环                    | 独立 subgraph 与 quiz_agent 串接|
-| 能力        | 仅 LLM 单次判定                | 可调 dispatch_tool 二次检索证据  |
-| 输出消费方  | _should_regenerate 单一分支    | OrchestratorState.critique_history（可累积）|
-
 ── Subgraph 流程 ────────────────────────────────────────────────────────────
   analyze → (optional) reinforce_evidence → produce_report → END
             ↑                                ↓

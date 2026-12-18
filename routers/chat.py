@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 import logging
 import uuid
 
@@ -7,7 +8,9 @@ from fastapi.responses import StreamingResponse
 from models.chat import ChatRequest, HistoryRequest, ToolChatRequest, ToolChatResponse
 from services.auth import require_user_id
 from services.chat_history import (
+    PREFIX_CHAIN_DIGEST_PREFIX,
     ChatSummaryCheckpoint,
+    ChatTurnRecord,
     chat_history_store,
     chat_request_digest,
 )
@@ -45,20 +48,35 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 
 
-async def _load_all_committed_turns(subject: str, conversation_id: str) -> list:
-    turns: list = []
-    after_turn = 0
-    while True:
+async def _load_committed_turn_range(
+    subject: str,
+    conversation_id: str,
+    *,
+    after_turn: int,
+    through_turn: int,
+) -> tuple[list[ChatTurnRecord], int]:
+    """Load only committed turns in ``(after_turn, through_turn]`` in bounded pages."""
+    turns: list[ChatTurnRecord] = []
+    cursor = max(0, int(after_turn))
+    target = max(0, int(through_turn))
+    raw_revision = 0
+    while cursor < target:
+        remaining = target - cursor
         page = await chat_history_store.read_raw(
-            subject, conversation_id, after_turn=after_turn, limit=500
+            subject,
+            conversation_id,
+            after_turn=cursor,
+            limit=min(500, remaining),
         )
+        raw_revision = page.raw_revision
         if not page.turns:
             break
-        turns.extend(page.turns)
-        after_turn = page.turns[-1].turn_index
-        if len(turns) >= page.total_turns:
-            break
-    return turns
+        for turn in page.turns:
+            if turn.turn_index > target:
+                return turns, raw_revision
+            turns.append(turn)
+        cursor = page.turns[-1].turn_index
+    return turns, raw_revision
 
 
 async def _maintain_summary_checkpoint(
@@ -69,12 +87,12 @@ async def _maintain_summary_checkpoint(
     expected_checkpoint_revision: int,
     prior_checkpoint: ChatSummaryCheckpoint | None,
     keep_recent_turns: int,
+    uncovered_turns: Sequence[ChatTurnRecord] | None = None,
 ) -> bool:
     """Run at most one bounded rolling summary and persist via CAS."""
-    all_turns = await _load_all_committed_turns(subject, conversation_id)
-    if len(all_turns) != expected_raw_revision or not all_turns:
+    if expected_raw_revision <= 0:
         return False
-    target_end = len(all_turns) - max(0, keep_recent_turns)
+    target_end = expected_raw_revision - max(0, keep_recent_turns)
     if target_end <= 0:
         return False
     prior_covered = (
@@ -84,10 +102,67 @@ async def _maintain_summary_checkpoint(
     )
     if target_end <= prior_covered:
         return False
-    prefix_candidates = all_turns[:target_end]
+
+    can_roll_delta = (
+        prior_checkpoint is not None
+        and not prior_checkpoint.is_legacy
+        and prior_checkpoint.covered_through_turn > 0
+        and prior_checkpoint.raw_prefix_digest.startswith(PREFIX_CHAIN_DIGEST_PREFIX)
+    )
+    if can_roll_delta or prior_covered == 0:
+        needed_start = prior_covered + 1
+        expected_count = target_end - prior_covered
+        delta_turns: list[ChatTurnRecord] = []
+        if uncovered_turns is not None:
+            candidate = [
+                t
+                for t in uncovered_turns
+                if needed_start <= t.turn_index <= target_end
+            ]
+            if (
+                len(candidate) == expected_count
+                and candidate[0].turn_index == needed_start
+                and candidate[-1].turn_index == target_end
+            ):
+                delta_turns = candidate
+        if not delta_turns:
+            loaded, actual_raw_rev = await _load_committed_turn_range(
+                subject,
+                conversation_id,
+                after_turn=prior_covered,
+                through_turn=target_end,
+            )
+            if (
+                actual_raw_rev != expected_raw_revision
+                or len(loaded) != expected_count
+                or loaded[0].turn_index != needed_start
+                or loaded[-1].turn_index != target_end
+            ):
+                return False
+            delta_turns = loaded
+        prefix_candidates: Sequence[ChatTurnRecord] = delta_turns
+        effective_prior = prior_checkpoint if can_roll_delta else None
+    else:
+        # Legacy non-chain checkpoint requires reading 1..target_end once to verify the full prefix.
+        loaded, actual_raw_rev = await _load_committed_turn_range(
+            subject,
+            conversation_id,
+            after_turn=0,
+            through_turn=target_end,
+        )
+        if (
+            actual_raw_rev != expected_raw_revision
+            or len(loaded) != target_end
+            or loaded[0].turn_index != 1
+            or loaded[-1].turn_index != target_end
+        ):
+            return False
+        prefix_candidates = loaded
+        effective_prior = prior_checkpoint
+
     result, covered_to, prefix_digest = await compression_service.summarize_chat_prefix(
         prefix_candidates,
-        prior_checkpoint=prior_checkpoint,
+        prior_checkpoint=effective_prior,
     )
     structured_policy = resolve_context_policy("structured")
     checkpoint = ChatSummaryCheckpoint(
@@ -197,6 +272,7 @@ async def llm_service_history(
                         expected_checkpoint_revision=view.checkpoint_revision,
                         prior_checkpoint=view.checkpoint,
                         keep_recent_turns=0,
+                        uncovered_turns=view.uncovered_turns,
                     )
                     if saved:
                         view = await chat_history_store.read_model_view(
@@ -243,6 +319,7 @@ async def llm_service_history(
                         expected_checkpoint_revision=view.checkpoint_revision,
                         prior_checkpoint=view.checkpoint,
                         keep_recent_turns=keep_recent_turns,
+                        uncovered_turns=view.uncovered_turns,
                     )
                 except Exception as exc:
                     logger.warning(
@@ -316,11 +393,6 @@ async def _execute_chat_with_tools(
     LLM 根据用户自然语言自主决定调用哪些工具，执行后生成最终回复。
     支持多轮 tool calling（最多 3 轮），覆盖需要多步推理的场景。
     未持有幂等收据时仅暴露只读工具；有效收据会启用全量工具。
-
-    示例：
-      用户: "帮我出 5 道关于 Transformer 的选择题"
-      LLM → tool_call: generate_quiz(document_id=..., topic="Transformer", count=5)
-      → 执行工具 → LLM 生成包含题目的自然语言回复
     """
     # ── 第 1+2 层：Prompt Injection 检测 ──
     is_injection, _ = await check_injection(req.message)

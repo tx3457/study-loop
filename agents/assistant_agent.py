@@ -6,11 +6,6 @@ Assistant Worker：将 autonomous.py 的 ReAct 自由问答能力接入 supervis
   - assistant_agent.py：作为 tutor_graph 的 assistant 节点，HITL 改用 LangGraph interrupt
     （checkpointer 持久化中断点，崩溃可恢复），由 supervisor 在 mode="assist" 时调度。
 
-复用而非重写：
-  - run_tool_round（services.tool_loop）：单轮 LLM→tool_calls→dispatch→回灌（白名单/重试/audit）
-  - get_tool_definitions / allowed_tool_names（services.tools）：业务工具单一数据源
-  - _build_state_summary 思想（防健忘）：每轮注入 [Current state] 摘要
-
 ReAct 协议（与 autonomous 一致）：
   - finalize(final_answer, reason)：LLM 主动声明结束并给最终答案 → 写 final_answer 回 state
   - ask_user(question)：LLM 缺关键信息 → interrupt 暂停，resume 注入 user_reply 续跑

@@ -29,6 +29,7 @@ from services.learner_preferences import (
     LearnerMemoryConflictError,
     LearnerMemoryValidationError,
 )
+from services.memory import MemoryCommitShuttingDownError
 from services.memory_persist import load_snapshot, persist_snapshot
 from services.idempotency import (
     IdempotencyConflictError,
@@ -65,20 +66,43 @@ from services.origin_guard import (
 logger = logging.getLogger(__name__)
 
 
+async def _start_memory_commits():
+    """Open a fresh learner-memory commit lifecycle before accepting requests."""
+    from services.memory import start_memory_commits
+
+    start_memory_commits()
+
+
 async def _load_memory_snapshot():
     """本机记忆快照兜底：InMemoryStore 重启后从 JSON 完整恢复（生产 DATABASE_URL→PostgresStore 时 no-op）。
 
     损坏或不可读的本地快照必须拒绝启动并传播到 lifespan，防止空内存 Store 在退出时覆盖原文件。
     """
+    from services.memory import recover_pending_memory_commits
+
     n = load_snapshot()
     if n:
         logger.info("[startup] 跨会话记忆：从本机快照恢复 %s 条", n)
+    recovered = await recover_pending_memory_commits()
+    if recovered:
+        logger.info("[startup] 跨会话记忆：恢复关机未完成提交 %s 条", recovered)
 
 
 async def _save_memory_snapshot():
-    """正常退出前刷新本机记忆快照；PostgreSQL 后端自动 no-op。"""
+    """停机屏障：先停止接纳新提交、等待已开始的提交完成，再刷新本机最终快照。
+
+    超时无法确认完成时保留上次可靠快照、记录可恢复 pending 信息并显式报错，
+    绝不把后台半成品覆盖为最终快照。PostgreSQL 后端本地快照自动 no-op。
+    """
+    from services.memory import MemoryShutdownTimeoutError, shutdown_memory_commits
+
     try:
-        await persist_snapshot()
+        await shutdown_memory_commits(persist_fn=persist_snapshot)
+    except MemoryShutdownTimeoutError:
+        logger.error(
+            "[shutdown] learner-memory commit drain timed out; last reliable snapshot preserved"
+        )
+        raise
     except Exception as exc:
         logger.warning(
             "[shutdown] persist_snapshot failed; continuing error_type=%s",
@@ -167,6 +191,7 @@ async def lifespan(_app: FastAPI):
         # 页面放到本机以外却没设令牌，同样拒绝启动。
         require_token_for_remote_origins(_TRUSTED_ORIGINS, token_enabled=auth_enabled())
         await _start_vectorstore_io()
+        await _start_memory_commits()
         await _load_memory_snapshot()
         memory_snapshot_loaded = True
         await _connect_mcp_live_servers()
@@ -338,6 +363,24 @@ async def learner_memory_conflict_handler(
     if exc.current_revision is not None:
         content["current_revision"] = exc.current_revision
     return JSONResponse(status_code=409, content=content)
+
+
+@app.exception_handler(MemoryCommitShuttingDownError)
+async def memory_commit_shutting_down_handler(
+    request: Request, exc: MemoryCommitShuttingDownError
+):
+    logger.warning(
+        "learner-memory commit rejected during shutdown request_id=%s",
+        current_request_id(),
+    )
+    return JSONResponse(
+        status_code=503,
+        content={
+            "error": "服务正在关闭",
+            "detail": "服务正在保存学习记录并关闭，请稍后重试",
+            "code": "service_shutting_down",
+        },
+    )
 
 
 @app.exception_handler(ChatHistoryConflictError)

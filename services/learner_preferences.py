@@ -14,11 +14,14 @@ Design invariants:
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import json
 import logging
 import re
+import threading
+import weakref
 from datetime import datetime, timezone
 from typing import Any, Literal
 
@@ -32,6 +35,10 @@ MEMORY_CONTROLS_BANK = "memory_controls"
 
 _MAX_RECEIPTS = 64
 _LEARNING_GOAL_MAX_CHARS = 160
+_USER_MUTATION_LOCKS_GUARD = threading.Lock()
+_USER_MUTATION_LOCKS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, weakref.WeakValueDictionary[str, asyncio.Lock]
+] = weakref.WeakKeyDictionary()
 
 PREFERENCE_ENUMS: dict[str, frozenset[str]] = {
     "language": frozenset({"zh", "en", "bilingual"}),
@@ -195,14 +202,41 @@ def _payload_digest(payload: dict[str, Any]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _user_mutation_lock(user_id: str) -> asyncio.Lock:
+    """Return a loop-local per-user lock serializing preference/control mutations and repairs."""
+    loop = asyncio.get_running_loop()
+    with _USER_MUTATION_LOCKS_GUARD:
+        for known_loop in list(_USER_MUTATION_LOCKS):
+            if known_loop is not loop and known_loop.is_closed():
+                del _USER_MUTATION_LOCKS[known_loop]
+        by_user = _USER_MUTATION_LOCKS.get(loop)
+        if by_user is None:
+            by_user = weakref.WeakValueDictionary()
+            _USER_MUTATION_LOCKS[loop] = by_user
+        lock = by_user.get(user_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            by_user[user_id] = lock
+        return lock
+
+
 def _prune_receipts(receipts: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
     if len(receipts) <= _MAX_RECEIPTS:
         return receipts
-    ordered = sorted(
-        receipts.items(),
-        key=lambda item: str((item[1] or {}).get("updated_at") or ""),
-    )
-    return dict(ordered[-_MAX_RECEIPTS:])
+    pending = [
+        (key, value)
+        for key, value in receipts.items()
+        if isinstance(value, dict) and value.get("status") == "pending"
+    ]
+    completed = [
+        (key, value)
+        for key, value in receipts.items()
+        if not (isinstance(value, dict) and value.get("status") == "pending")
+    ]
+    completed.sort(key=lambda item: str((item[1] or {}).get("updated_at") or ""))
+    keep_completed = max(0, _MAX_RECEIPTS - len(pending))
+    kept_completed = completed[-keep_completed:] if keep_completed else []
+    return dict(kept_completed + pending)
 
 
 def _validate_preference_value(key: str, value: Any) -> str:
@@ -387,13 +421,28 @@ async def get_memory_controls_fail_closed(user_id: str) -> tuple[dict[str, Any],
     (never falling back to uncontrolled profile reads).
     """
     try:
-        return await get_memory_controls(user_id), False
+        controls = await get_memory_controls(user_id)
     except Exception as exc:
         logger.warning(
             "[learner_preferences] memory_controls read failed; disabling controlled recommendations error_type=%s",
             type(exc).__name__,
         )
         return _empty_controls_state(), True
+    try:
+        from services.concept_identity import get_concept_identity_state
+
+        concept_state = await get_concept_identity_state(user_id)
+        if isinstance(concept_state, dict) and concept_state.get("alias_index"):
+            controls = {**controls, "_concept_state": concept_state}
+    except Exception as exc:
+        logger.warning(
+            "[learner_preferences] concept_identity read failed error_type=%s",
+            type(exc).__name__,
+        )
+        if controls.get("ignored_weak_points"):
+            # Without the alias map an ignored point might resurface under another name.
+            return controls, True
+    return controls, False
 
 
 async def get_control_revision(user_id: str) -> int:
@@ -432,6 +481,8 @@ def is_weak_point_ignored(
     controls: dict[str, Any],
     document_id: str | None,
     point: str,
+    *,
+    concept_state: dict[str, Any] | None = None,
 ) -> bool:
     ignored = controls.get("ignored_weak_points")
     if not isinstance(ignored, dict) or not point:
@@ -439,10 +490,24 @@ def is_weak_point_ignored(
     clean_pt = point.strip()
     if not clean_pt:
         return False
-    if document_id is not None:
-        if _ignored_point_key(document_id, clean_pt) in ignored:
+    effective_concepts = (
+        concept_state if concept_state is not None else controls.get("_concept_state")
+    )
+    candidates = {clean_pt}
+    if document_id is not None and isinstance(effective_concepts, dict):
+        from services.concept_identity import equivalent_point_names
+
+        candidates |= equivalent_point_names(
+            effective_concepts,
+            document_id=document_id,
+            point=clean_pt,
+        )
+    for candidate in candidates:
+        if document_id is not None and _ignored_point_key(document_id, candidate) in ignored:
             return True
-    return _ignored_point_key(None, clean_pt) in ignored
+        if _ignored_point_key(None, candidate) in ignored:
+            return True
+    return False
 
 
 def filter_weak_points_with_controls(
@@ -450,6 +515,7 @@ def filter_weak_points_with_controls(
     controls: dict[str, Any],
     *,
     document_id: str | None,
+    concept_state: dict[str, Any] | None = None,
 ) -> list[str]:
     if document_id is not None and is_document_personalization_paused(controls, document_id):
         return []
@@ -457,7 +523,9 @@ def filter_weak_points_with_controls(
         pt for pt in points
         if isinstance(pt, str)
         and pt.strip()
-        and not is_weak_point_ignored(controls, document_id, pt)
+        and not is_weak_point_ignored(
+            controls, document_id, pt, concept_state=concept_state
+        )
     ]
 
 
@@ -484,36 +552,17 @@ def _extract_active_scope_entries(
     return active
 
 
-async def resolve_effective_preferences(
-    user_id: str,
+def _build_effective_preferences_view(
+    declared_state: dict[str, Any],
     *,
-    document_id: str | None = None,
+    controls: dict[str, Any],
+    controls_unavailable: bool,
+    legacy_prefs: dict[str, Any],
+    document_id: str | None,
+    now: datetime,
 ) -> dict[str, Any]:
-    """Shared preference & control resolver used by Quiz, Adapt, Profile Card, Agent tools, and UI."""
-    now = _utc_now()
-    controls, controls_unavailable = await get_memory_controls_fail_closed(user_id)
+    """Pure computation of effective preferences from already-read bank states."""
     paused = controls_unavailable or is_document_personalization_paused(controls, document_id)
-
-    try:
-        declared_state = await get_declared_preferences_state(user_id)
-    except Exception as exc:
-        logger.warning(
-            "[learner_preferences] declared_preferences read failed: error_type=%s",
-            type(exc).__name__,
-        )
-        declared_state = _empty_declared_state()
-
-    legacy_prefs: dict[str, Any] = {}
-    if not paused:
-        try:
-            legacy_prefs = await memory.get_preferences(user_id)
-        except Exception as exc:
-            logger.warning(
-                "[learner_preferences] legacy preferences read failed: error_type=%s",
-                type(exc).__name__,
-            )
-            legacy_prefs = {}
-
     global_explicit = _extract_active_scope_entries(
         declared_state, scope="global", document_id=None, now=now
     )
@@ -665,6 +714,135 @@ async def resolve_effective_preferences(
     }
 
 
+async def resolve_effective_preferences(
+    user_id: str,
+    *,
+    document_id: str | None = None,
+) -> dict[str, Any]:
+    """Shared preference & control resolver used by Quiz, Adapt, Profile Card, Agent tools, and UI."""
+    now = _utc_now()
+    controls, controls_unavailable = await get_memory_controls_fail_closed(user_id)
+    paused = controls_unavailable or is_document_personalization_paused(controls, document_id)
+
+    try:
+        declared_state = await get_declared_preferences_state(user_id)
+    except Exception as exc:
+        logger.warning(
+            "[learner_preferences] declared_preferences read failed: error_type=%s",
+            type(exc).__name__,
+        )
+        declared_state = _empty_declared_state()
+
+    legacy_prefs: dict[str, Any] = {}
+    if not paused:
+        try:
+            legacy_prefs = await memory.get_preferences(user_id)
+        except Exception as exc:
+            logger.warning(
+                "[learner_preferences] legacy preferences read failed: error_type=%s",
+                type(exc).__name__,
+            )
+            legacy_prefs = {}
+
+    return _build_effective_preferences_view(
+        declared_state,
+        controls=controls,
+        controls_unavailable=controls_unavailable,
+        legacy_prefs=legacy_prefs,
+        document_id=document_id,
+        now=now,
+    )
+
+
+async def _set_receipt_status(
+    user_id: str,
+    bank: str,
+    *,
+    idempotency_key: str,
+    status: Literal["pending", "complete"],
+    target_revision: int | None = None,
+) -> None:
+    def _update(current: dict | None) -> tuple[dict, None]:
+        if not isinstance(current, dict):
+            return current or {}, None
+        state = copy.deepcopy(current)
+        receipts = dict(state.get("_receipts") or {})
+        rec = receipts.get(idempotency_key)
+        if not isinstance(rec, dict):
+            return state, None
+        if target_revision is not None and rec.get("target_revision") not in (
+            None,
+            target_revision,
+        ):
+            return state, None
+        updated_rec = copy.deepcopy(rec)
+        updated_rec["status"] = status
+        receipts[idempotency_key] = updated_rec
+        state["_receipts"] = receipts
+        return state, None
+
+    await memory.mutate_bank_state(user_id, bank, _update)
+
+
+async def _finalize_bank_receipt_durability(
+    user_id: str,
+    bank: str,
+    *,
+    idempotency_key: str | None,
+    target_revision: int,
+) -> None:
+    """Confirm backend durability and persist receipt status='complete' without false success.
+
+    - PostgreSQL mode: store writes are already durable in PG; confirm via
+      ``ensure_durable_memory_persistence()`` (snapshot no-op succeeds) before
+      marking the receipt ``complete``.
+    - Local InMemoryStore mode: stage ``status='complete'`` so a single atomic
+      snapshot persists the completed receipt on disk. If snapshot persistence
+      fails or is cancelled, revert the receipt back to ``status='pending'``
+      inside the per-user critical section before raising.
+    """
+    if memory.DATABASE_URL:
+        await memory.ensure_durable_memory_persistence()
+        if idempotency_key:
+            await _set_receipt_status(
+                user_id,
+                bank,
+                idempotency_key=idempotency_key,
+                status="complete",
+                target_revision=target_revision,
+            )
+        return
+
+    if idempotency_key:
+        await _set_receipt_status(
+            user_id,
+            bank,
+            idempotency_key=idempotency_key,
+            status="complete",
+            target_revision=target_revision,
+        )
+    try:
+        await memory.ensure_durable_memory_persistence()
+    except BaseException:
+        if idempotency_key:
+            try:
+                await _set_receipt_status(
+                    user_id,
+                    bank,
+                    idempotency_key=idempotency_key,
+                    status="pending",
+                    target_revision=target_revision,
+                )
+            except Exception as revert_exc:
+                logger.error(
+                    "[learner_preferences] failed to revert receipt status to pending: "
+                    "bank=%s error_type=%s",
+                    bank,
+                    type(revert_exc).__name__,
+                )
+        raise
+
+
 async def update_declared_preferences(
     user_id: str,
     *,
@@ -713,84 +891,134 @@ async def update_declared_preferences(
         }
     )
     scope_key = _scope_storage_key(clean_scope, clean_doc)
-    now_iso = _utc_now_iso()
-    replayed_holder: list[dict[str, Any]] = []
 
-    def _mutate(current: dict | None) -> tuple[dict, dict[str, Any]]:
-        state = copy.deepcopy(current) if isinstance(current, dict) else _empty_declared_state()
-        receipts = dict(state.get("_receipts") or {})
-        current_rev = int(state.get("revision", 0))
+    async with memory.track_memory_commit(), _user_mutation_lock(user_id):
+        now = _utc_now()
+        now_iso = now.isoformat()
+        controls, controls_unavailable = await get_memory_controls_fail_closed(user_id)
+        paused = controls_unavailable or is_document_personalization_paused(controls, clean_doc)
+        legacy_prefs: dict[str, Any] = {}
+        if not paused:
+            try:
+                legacy_prefs = await memory.get_preferences(user_id)
+            except Exception as exc:
+                logger.warning(
+                    "[learner_preferences] legacy preferences read failed: error_type=%s",
+                    type(exc).__name__,
+                )
+                legacy_prefs = {}
 
-        if idempotency_key and idempotency_key in receipts:
-            rec = receipts[idempotency_key]
-            if rec.get("digest") != digest:
+        def _mutate(current: dict | None) -> tuple[dict, dict[str, Any]]:
+            state = copy.deepcopy(current) if isinstance(current, dict) else _empty_declared_state()
+            receipts = dict(state.get("_receipts") or {})
+            current_rev = int(state.get("revision", 0))
+
+            if idempotency_key and idempotency_key in receipts:
+                rec = copy.deepcopy(receipts[idempotency_key])
+                if rec.get("digest") != digest:
+                    raise LearnerMemoryConflictError(
+                        "idempotency_conflict",
+                        "该 Idempotency-Key 已用于不同的偏好修改请求，请生成新 key",
+                        current_revision=current_rev,
+                    )
+                status = rec.get("status", "complete")
+                if status == "complete":
+                    return state, {
+                        "action": "complete",
+                        "response": copy.deepcopy(rec["response"]),
+                    }
+                return state, {
+                    "action": "pending",
+                    "response": copy.deepcopy(rec["response"]),
+                    "target_revision": int(rec.get("target_revision", current_rev)),
+                }
+
+            if expected_revision != current_rev:
                 raise LearnerMemoryConflictError(
-                    "idempotency_conflict",
-                    "该 Idempotency-Key 已用于不同的偏好修改请求，请生成新 key",
+                    "revision_conflict",
+                    "偏好版本已变化，请刷新最新偏好后重试",
                     current_revision=current_rev,
                 )
-            replayed_holder.append(copy.deepcopy(rec["response"]))
-            return state, copy.deepcopy(rec["response"])
 
-        if expected_revision != current_rev:
-            raise LearnerMemoryConflictError(
-                "revision_conflict",
-                "偏好版本已变化，请刷新最新偏好后重试",
-                current_revision=current_rev,
+            new_rev = current_rev + 1
+            scopes = dict(state.get("scopes") or {})
+            scope_entries = dict(scopes.get(scope_key) or {})
+
+            for k in validated_unset:
+                scope_entries.pop(k, None)
+            for k, v in validated_set.items():
+                scope_entries[k] = {
+                    "scope": clean_scope,
+                    "document_id": clean_doc,
+                    "key": k,
+                    "value": v,
+                    "source": "explicit",
+                    "revision": new_rev,
+                    "updated_at": now_iso,
+                    "expires_at": clean_expires,
+                }
+
+            if scope_entries:
+                scopes[scope_key] = scope_entries
+            else:
+                scopes.pop(scope_key, None)
+
+            state["revision"] = new_rev
+            state["scopes"] = scopes
+            state["updated_at"] = now_iso
+
+            resolved_view = _build_effective_preferences_view(
+                state,
+                controls=controls,
+                controls_unavailable=controls_unavailable,
+                legacy_prefs=legacy_prefs,
+                document_id=clean_doc,
+                now=now,
             )
-
-        new_rev = current_rev + 1
-        scopes = dict(state.get("scopes") or {})
-        scope_entries = dict(scopes.get(scope_key) or {})
-
-        for k in validated_unset:
-            scope_entries.pop(k, None)
-        for k, v in validated_set.items():
-            scope_entries[k] = {
+            full_resp = {
+                "revision": new_rev,
                 "scope": clean_scope,
                 "document_id": clean_doc,
-                "key": k,
-                "value": v,
-                "source": "explicit",
-                "revision": new_rev,
                 "updated_at": now_iso,
-                "expires_at": clean_expires,
+                "active_scope_keys": sorted(scope_entries.keys()),
+                "effective": resolved_view["effective"],
+                "personalization_paused": resolved_view["personalization_paused"],
+            }
+            if idempotency_key:
+                receipts[idempotency_key] = {
+                    "status": "pending",
+                    "digest": digest,
+                    "target_revision": new_rev,
+                    "response": copy.deepcopy(full_resp),
+                    "updated_at": now_iso,
+                }
+                state["_receipts"] = _prune_receipts(receipts)
+            return state, {
+                "action": "applied",
+                "response": full_resp,
+                "target_revision": new_rev,
             }
 
-        if scope_entries:
-            scopes[scope_key] = scope_entries
-        else:
-            scopes.pop(scope_key, None)
+        outcome = await memory.mutate_bank_state(user_id, DECLARED_PREFERENCES_BANK, _mutate)
+        response = outcome["response"]
+        if outcome["action"] == "complete":
+            if "effective" not in response or "personalization_paused" not in response:
+                # Backward compatibility for pre-R1 legacy receipts without cached effective view.
+                resolved = await resolve_effective_preferences(user_id, document_id=clean_doc)
+                return {
+                    **response,
+                    "effective": resolved["effective"],
+                    "personalization_paused": resolved["personalization_paused"],
+                }
+            return response
 
-        state["revision"] = new_rev
-        state["scopes"] = scopes
-        state["updated_at"] = now_iso
-
-        summary_resp = {
-            "revision": new_rev,
-            "scope": clean_scope,
-            "document_id": clean_doc,
-            "updated_at": now_iso,
-            "active_scope_keys": sorted(scope_entries.keys()),
-        }
-        if idempotency_key:
-            receipts[idempotency_key] = {
-                "digest": digest,
-                "response": summary_resp,
-                "updated_at": now_iso,
-            }
-            state["_receipts"] = _prune_receipts(receipts)
-        return state, summary_resp
-
-    result = await memory.mutate_bank_state(user_id, DECLARED_PREFERENCES_BANK, _mutate)
-    if not replayed_holder:
-        await memory.ensure_durable_memory_persistence()
-    resolved = await resolve_effective_preferences(user_id, document_id=clean_doc)
-    return {
-        **result,
-        "effective": resolved["effective"],
-        "personalization_paused": resolved["personalization_paused"],
-    }
+        await _finalize_bank_receipt_durability(
+            user_id,
+            DECLARED_PREFERENCES_BANK,
+            idempotency_key=idempotency_key,
+            target_revision=outcome["target_revision"],
+        )
+        return response
 
 
 async def update_memory_controls(
@@ -862,105 +1090,224 @@ async def update_memory_controls(
             "clear_document_id": clean_clear_doc,
         }
     )
-    now_iso = _utc_now_iso()
-    replayed_holder: list[dict[str, Any]] = []
+    async with memory.track_memory_commit() as commit_token, _user_mutation_lock(user_id):
+        now_iso = _utc_now_iso()
+        captured_declared_revision: int | None = None
+        if clear_explicit_preferences_scope is not None:
+            declared_snapshot = await get_declared_preferences_state(user_id)
+            captured_declared_revision = int(declared_snapshot.get("revision", 0))
 
-    def _mutate_controls(current: dict | None) -> tuple[dict, dict[str, Any]]:
-        state = copy.deepcopy(current) if isinstance(current, dict) else _empty_controls_state()
-        receipts = dict(state.get("_receipts") or {})
-        current_rev = int(state.get("revision", 0))
+        restore_keys = set()
+        if clean_restore:
+            from services.concept_identity import equivalent_point_names, get_concept_identity_state
 
-        if idempotency_key and idempotency_key in receipts:
-            rec = receipts[idempotency_key]
-            if rec.get("digest") != digest:
+            concept_state = await get_concept_identity_state(user_id)
+            for item in clean_restore:
+                names = equivalent_point_names(
+                    concept_state, document_id=item["document_id"], point=str(item["point"])
+                )
+                restore_keys.update(_ignored_point_key(item["document_id"], name) for name in names)
+
+        def _mutate_controls(current: dict | None) -> tuple[dict, dict[str, Any]]:
+            state = copy.deepcopy(current) if isinstance(current, dict) else _empty_controls_state()
+            receipts = dict(state.get("_receipts") or {})
+            current_rev = int(state.get("revision", 0))
+
+            if idempotency_key and idempotency_key in receipts:
+                rec = copy.deepcopy(receipts[idempotency_key])
+                if rec.get("digest") != digest:
+                    raise LearnerMemoryConflictError(
+                        "idempotency_conflict",
+                        "该 Idempotency-Key 已用于不同的控制修改请求，请生成新 key",
+                        current_revision=current_rev,
+                    )
+                status = rec.get("status", "complete")
+                if status == "complete":
+                    return state, {
+                        "action": "complete",
+                        "response": copy.deepcopy(rec["response"]),
+                    }
+                return state, {
+                    "action": "pending",
+                    "response": copy.deepcopy(rec["response"]),
+                    "target_revision": int(rec.get("target_revision", current_rev)),
+                    "clear_task": copy.deepcopy(rec.get("clear_task")),
+                }
+
+            if expected_revision != current_rev:
                 raise LearnerMemoryConflictError(
-                    "idempotency_conflict",
-                    "该 Idempotency-Key 已用于不同的控制修改请求，请生成新 key",
+                    "revision_conflict",
+                    "记忆控制版本已变化，请刷新后重试",
                     current_revision=current_rev,
                 )
-            replayed_holder.append(copy.deepcopy(rec["response"]))
-            return state, copy.deepcopy(rec["response"])
 
-        if expected_revision != current_rev:
-            raise LearnerMemoryConflictError(
-                "revision_conflict",
-                "记忆控制版本已变化，请刷新后重试",
-                current_revision=current_rev,
+            new_rev = current_rev + 1
+            paused_docs = dict(state.get("paused_documents") or {})
+            ignored_pts = dict(state.get("ignored_weak_points") or {})
+
+            if clean_pause:
+                paused_docs[clean_pause] = {
+                    "paused": True,
+                    "updated_at": now_iso,
+                    "reason": "user_paused",
+                }
+            if clean_resume:
+                paused_docs.pop(clean_resume, None)
+
+            # An explicit ignore in the same request takes priority over an alias restore.
+            for key in restore_keys:
+                ignored_pts.pop(key, None)
+            for item in clean_ignore:
+                k = _ignored_point_key(item["document_id"], str(item["point"]))
+                ignored_pts[k] = {
+                    "document_id": item["document_id"],
+                    "point": item["point"],
+                    "ignored_at": now_iso,
+                    "source": "user_action",
+                    "reason": "user_ignored",
+                }
+
+            state["revision"] = new_rev
+            state["paused_documents"] = paused_docs
+            state["ignored_weak_points"] = ignored_pts
+            state["updated_at"] = now_iso
+
+            resp = {
+                "revision": new_rev,
+                "control_revision": new_rev,
+                "paused_documents": sorted(paused_docs.keys()),
+                "ignored_weak_points": sorted(
+                    ignored_pts.values(),
+                    key=lambda x: (str(x.get("document_id") or ""), str(x.get("point") or "")),
+                ),
+                "learning_data_retained": True,
+                "updated_at": now_iso,
+            }
+            clear_task = (
+                {
+                    "scope": clear_explicit_preferences_scope,
+                    "document_id": clean_clear_doc,
+                    "target_declared_revision": int(captured_declared_revision or 0),
+                    "completed": False,
+                    "clear_token": idempotency_key or f"ctrl:{new_rev}:{now_iso}",
+                }
+                if clear_explicit_preferences_scope is not None
+                else None
             )
-
-        new_rev = current_rev + 1
-        paused_docs = dict(state.get("paused_documents") or {})
-        ignored_pts = dict(state.get("ignored_weak_points") or {})
-
-        if clean_pause:
-            paused_docs[clean_pause] = {
-                "paused": True,
-                "updated_at": now_iso,
-                "reason": "user_paused",
-            }
-        if clean_resume:
-            paused_docs.pop(clean_resume, None)
-
-        for item in clean_ignore:
-            k = _ignored_point_key(item["document_id"], str(item["point"]))
-            ignored_pts[k] = {
-                "document_id": item["document_id"],
-                "point": item["point"],
-                "ignored_at": now_iso,
-                "source": "user_action",
-                "reason": "user_ignored",
-            }
-        for item in clean_restore:
-            k = _ignored_point_key(item["document_id"], str(item["point"]))
-            ignored_pts.pop(k, None)
-
-        state["revision"] = new_rev
-        state["paused_documents"] = paused_docs
-        state["ignored_weak_points"] = ignored_pts
-        state["updated_at"] = now_iso
-
-        resp = {
-            "revision": new_rev,
-            "control_revision": new_rev,
-            "paused_documents": sorted(paused_docs.keys()),
-            "ignored_weak_points": sorted(
-                ignored_pts.values(),
-                key=lambda x: (str(x.get("document_id") or ""), str(x.get("point") or "")),
-            ),
-            "learning_data_retained": True,
-            "updated_at": now_iso,
-        }
-        if idempotency_key:
-            receipts[idempotency_key] = {
-                "digest": digest,
+            if idempotency_key:
+                receipts[idempotency_key] = {
+                    "status": "pending",
+                    "digest": digest,
+                    "target_revision": new_rev,
+                    "response": copy.deepcopy(resp),
+                    "clear_task": copy.deepcopy(clear_task),
+                    "updated_at": now_iso,
+                }
+                state["_receipts"] = _prune_receipts(receipts)
+            return state, {
+                "action": "applied",
                 "response": resp,
-                "updated_at": now_iso,
+                "target_revision": new_rev,
+                "clear_task": clear_task,
             }
-            state["_receipts"] = _prune_receipts(receipts)
-        return state, resp
 
-    result = await memory.mutate_bank_state(user_id, MEMORY_CONTROLS_BANK, _mutate_controls)
+        outcome = await memory.mutate_bank_state(user_id, MEMORY_CONTROLS_BANK, _mutate_controls)
+        response = outcome["response"]
+        if outcome["action"] == "complete":
+            return response
 
-    if not replayed_holder and clear_explicit_preferences_scope is not None:
-        def _clear_declared(current: dict | None) -> tuple[dict, None]:
-            dstate = copy.deepcopy(current) if isinstance(current, dict) else _empty_declared_state()
-            scopes = dict(dstate.get("scopes") or {})
-            if clear_explicit_preferences_scope == "all":
-                scopes.clear()
-            elif clear_explicit_preferences_scope == "global":
-                scopes.pop(_scope_storage_key("global", None), None)
-            elif clear_explicit_preferences_scope == "document" and clean_clear_doc:
-                scopes.pop(_scope_storage_key("document", clean_clear_doc), None)
-            dstate["scopes"] = scopes
-            dstate["revision"] = int(dstate.get("revision", 0)) + 1
-            dstate["updated_at"] = now_iso
-            return dstate, None
+        clear_task = outcome.get("clear_task")
+        if isinstance(clear_task, dict) and not clear_task.get("completed"):
+            clear_scope = clear_task["scope"]
+            clear_doc = clear_task.get("document_id")
+            target_pref_rev = int(clear_task.get("target_declared_revision") or 0)
+            clear_token = str(clear_task.get("clear_token") or idempotency_key or "")
 
-        await memory.mutate_bank_state(user_id, DECLARED_PREFERENCES_BANK, _clear_declared)
+            def _clear_declared(current: dict | None) -> tuple[dict, bool]:
+                dstate = copy.deepcopy(current) if isinstance(current, dict) else _empty_declared_state()
+                applied_clears = dict(dstate.get("_applied_clears") or {})
+                if clear_token and clear_token in applied_clears:
+                    return dstate, False
 
-    if not replayed_holder:
-        await memory.ensure_durable_memory_persistence()
-    return result
+                scopes = dict(dstate.get("scopes") or {})
+                if clear_scope == "all":
+                    target_scope_keys = list(scopes.keys())
+                elif clear_scope == "global":
+                    gk = _scope_storage_key("global", None)
+                    target_scope_keys = [gk] if gk in scopes else []
+                elif clear_scope == "document" and clear_doc:
+                    dk = _scope_storage_key("document", clear_doc)
+                    target_scope_keys = [dk] if dk in scopes else []
+                else:
+                    target_scope_keys = []
+
+                removed_any = False
+                for sk in target_scope_keys:
+                    raw_entries = scopes.get(sk)
+                    if not isinstance(raw_entries, dict):
+                        continue
+                    kept_entries: dict[str, Any] = {}
+                    for pref_key, entry in raw_entries.items():
+                        entry_rev = (
+                            int(entry.get("revision") or 0)
+                            if isinstance(entry, dict)
+                            else 0
+                        )
+                        if entry_rev <= target_pref_rev:
+                            removed_any = True
+                        else:
+                            kept_entries[pref_key] = entry
+                    if kept_entries:
+                        scopes[sk] = kept_entries
+                    else:
+                        scopes.pop(sk, None)
+
+                dstate["scopes"] = scopes
+                if removed_any:
+                    dstate["revision"] = int(dstate.get("revision", 0)) + 1
+                    dstate["updated_at"] = now_iso
+                if clear_token:
+                    applied_clears[clear_token] = {
+                        "scope": clear_scope,
+                        "document_id": clear_doc,
+                        "target_declared_revision": target_pref_rev,
+                        "removed_any": removed_any,
+                        "updated_at": now_iso,
+                    }
+                    dstate["_applied_clears"] = _prune_receipts(applied_clears)
+                return dstate, removed_any
+
+            memory._mark_memory_commit_mutating(commit_token, True)
+            try:
+                await memory.mutate_bank_state(user_id, DECLARED_PREFERENCES_BANK, _clear_declared)
+                if idempotency_key:
+                    def _mark_clear_done(current: dict | None) -> tuple[dict, None]:
+                        if not isinstance(current, dict):
+                            return current or {}, None
+                        state = copy.deepcopy(current)
+                        receipts = dict(state.get("_receipts") or {})
+                        rec = receipts.get(idempotency_key)
+                        if not isinstance(rec, dict):
+                            return state, None
+                        updated_rec = copy.deepcopy(rec)
+                        task = dict(updated_rec.get("clear_task") or {})
+                        task["completed"] = True
+                        updated_rec["clear_task"] = task
+                        receipts[idempotency_key] = updated_rec
+                        state["_receipts"] = receipts
+                        return state, None
+
+                    await memory.mutate_bank_state(user_id, MEMORY_CONTROLS_BANK, _mark_clear_done)
+            finally:
+                memory._mark_memory_commit_mutating(commit_token, False)
+
+        await _finalize_bank_receipt_durability(
+            user_id,
+            MEMORY_CONTROLS_BANK,
+            idempotency_key=idempotency_key,
+            target_revision=outcome["target_revision"],
+        )
+        return response
 
 
 async def build_memory_overview(

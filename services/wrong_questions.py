@@ -1,6 +1,7 @@
 import hashlib
 import logging
 import uuid
+from datetime import date
 
 from pydantic import ValidationError
 
@@ -12,7 +13,10 @@ from models.session import (
     QuizSession,
 )
 from models.wrong_questions import WrongEntry, WrongQuestionBank
+from services import memory as memory_service
+from services.concept_identity import get_concept_identity_state, resolve_confirmed_point
 from services.memory import _WRONG_QUESTION_SOURCE_PREFIX, list_errors
+from services.srs import is_low_confidence_stem_fallback, resolve_due_review_target
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +56,72 @@ def _to_wrong_entry(item: dict, document_id: str) -> WrongEntry:
     )
 
 
+def _valid_wrong_entry(item: dict, document_id: str) -> WrongEntry | None:
+    try:
+        entry = _to_wrong_entry(item, document_id)
+    except ValidationError:
+        logger.warning("忽略无法解析的错题记录: %s", item.get("error_id"))
+        return None
+    if not entry.question or not entry.correct_answer:
+        logger.warning("忽略缺少题干或答案的错题记录: %s", entry.entry_id)
+        return None
+    return entry
+
+
+async def _entries_for_due_target(
+    user_id: str,
+    document_id: str,
+    target: dict,
+) -> list[WrongEntry]:
+    source_error_id = target.get("source_error_id")
+    if source_error_id:
+        error_id = str(source_error_id)
+        found = await memory_service.get_bank_events(user_id, "error_log", [error_id])
+        raw = found.get(error_id)
+        if raw is None or raw.get("document_id") != document_id:
+            return []
+        item = {**raw, "error_id": raw.get("error_id") or error_id}
+        entry = _valid_wrong_entry(item, document_id)
+        return [entry] if entry is not None else []
+
+    target_point = (target.get("point") or "").strip()
+    if not target_point:
+        return []
+    # Find source questions before applying any display limit. A scheduled
+    # question can be older than every item currently shown in the error bank.
+    concepts = await get_concept_identity_state(user_id)
+    target_identity = resolve_confirmed_point(concepts, document_id=document_id, point=target_point)
+    rows = await memory_service._run_store_io(
+        lambda: memory_service._search_all_items(
+            memory_service._bank_ns(user_id, "error_log"),
+            event_filter={"document_id": document_id},
+        ),
+        operation_name="find_due_review_source",
+    )
+    matches = []
+    for row in rows:
+        raw = row.value
+        gap = (raw.get("knowledge_gap") or "").strip()
+        if not gap or raw.get("document_id") != document_id:
+            continue
+        if is_low_confidence_stem_fallback(gap, raw.get("question") or ""):
+            continue
+        if resolve_confirmed_point(concepts, document_id=document_id, point=gap) != target_identity:
+            continue
+        matches.append(row)
+    # Prefer unresolved errors, then the most recent attempt in each group.
+    matches.sort(key=lambda row: (
+        not row.value.get("resolved_at"),
+        row.value.get("timestamp") or row.value.get("date") or "",
+        row.key,
+    ), reverse=True)
+    for row in matches:
+        entry = _valid_wrong_entry({**row.value, "error_id": row.key}, document_id)
+        if entry is not None:
+            return [entry]
+    return []
+
+
 async def get_wrong_questions(
     document_id: str,
     user_id: str = "default_user",
@@ -60,15 +130,9 @@ async def get_wrong_questions(
     items = await list_errors(user_id, document_id=document_id, limit=200)
     entries: list[WrongEntry] = []
     for item in items:
-        try:
-            entry = _to_wrong_entry(item, document_id)
-        except ValidationError:
-            logger.warning("忽略无法解析的错题记录: %s", item.get("error_id"))
-            continue
-        if not entry.question or not entry.correct_answer:
-            logger.warning("忽略缺少题干或答案的错题记录: %s", entry.entry_id)
-            continue
-        entries.append(entry)
+        entry = _valid_wrong_entry(item, document_id)
+        if entry is not None:
+            entries.append(entry)
 
     return WrongQuestionBank(
         document_id=document_id,
@@ -109,7 +173,7 @@ def build_repractice_provenance(
     provenance_entries: list[QuestionProvenanceEntry] = []
     if entries is not None:
         for index, entry in enumerate(entries):
-            gap = (entry.knowledge_gap or "").strip() or None
+            gap = (entry.knowledge_gap or "").strip()[:512] or None
             provenance_entries.append(
                 QuestionProvenanceEntry(
                     question_index=index,
@@ -138,15 +202,11 @@ def build_repractice_provenance(
     )
 
 
-async def prepare_repractice_session(
+def _build_session_from_entries(
     document_id: str,
-    user_id: str = "default_user",
+    user_id: str,
+    entries: list[WrongEntry],
 ) -> QuizSession:
-    """Build a wrong-question QuizSession without choosing its storage backend."""
-    bank = await get_wrong_questions(document_id, user_id=user_id)
-    if not bank.entries:
-        raise ValueError(f"No wrong questions for document '{document_id}'")
-
     questions = [
         Question(
             question=entry.question,
@@ -156,7 +216,7 @@ async def prepare_repractice_session(
             source=f"wrong-question:{entry.entry_id}",
             type=entry.question_type,
         )
-        for entry in bank.entries
+        for entry in entries
     ]
 
     return QuizSession(
@@ -167,3 +227,55 @@ async def prepare_repractice_session(
         user_answers=[],
         status="active",
     )
+
+
+async def prepare_repractice_with_provenance(
+    document_id: str,
+    user_id: str = "default_user",
+    *,
+    due_target_id: str | None = None,
+    today: date | None = None,
+) -> tuple[QuizSession, QuestionProvenanceSidecar]:
+    """Build a wrong-question QuizSession and signed provenance from verified server entries."""
+    if due_target_id is not None:
+        target = await resolve_due_review_target(
+            user_id,
+            document_id,
+            due_target_id,
+            today=today,
+        )
+        if target is None:
+            raise ValueError(
+                f"Due review target '{due_target_id}' is unavailable for document '{document_id}'"
+            )
+        entries = await _entries_for_due_target(user_id, document_id, target)
+        if not entries:
+            raise ValueError(
+                f"No original wrong question found for due target '{due_target_id}'"
+            )
+    else:
+        bank = await get_wrong_questions(document_id, user_id=user_id)
+        if not bank.entries:
+            raise ValueError(f"No wrong questions for document '{document_id}'")
+        entries = bank.entries
+
+    session = _build_session_from_entries(document_id, user_id, entries)
+    provenance = build_repractice_provenance(session, entries=entries)
+    return session, provenance
+
+
+async def prepare_repractice_session(
+    document_id: str,
+    user_id: str = "default_user",
+    *,
+    due_target_id: str | None = None,
+    today: date | None = None,
+) -> QuizSession:
+    """Build a wrong-question QuizSession without choosing its storage backend."""
+    session, _ = await prepare_repractice_with_provenance(
+        document_id,
+        user_id=user_id,
+        due_target_id=due_target_id,
+        today=today,
+    )
+    return session

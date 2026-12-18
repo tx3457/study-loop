@@ -184,6 +184,8 @@ def project_learner_profile(
     scoped_weak_points: list[str] | list[dict] | None = None,
     user_id: str | None = None,
     max_bytes: int = PROFILE_MAX_UTF8_BYTES,
+    explicit_preferences: dict[str, Any] | None = None,
+    personalization_paused: bool = False,
 ) -> dict | None:
     """Construct a bounded, whitelist-only learner profile view for model tools.
 
@@ -296,6 +298,19 @@ def project_learner_profile(
         "truncated": truncated,
         "omitted_counts": omitted_counts,
     }
+    if personalization_paused:
+        view["personalization_paused"] = True
+    if isinstance(explicit_preferences, dict) and explicit_preferences:
+        from services.learner_preferences import PREFERENCE_ENUMS, PROMPT_SAFE_PREFERENCE_KEYS
+
+        sanitized_explicit = {
+            key: value
+            for key in sorted(PROMPT_SAFE_PREFERENCE_KEYS)
+            if isinstance(value := explicit_preferences.get(key), str)
+            and value in PREFERENCE_ENUMS[key]
+        }
+        if sanitized_explicit:
+            view["explicit_preferences"] = sanitized_explicit
 
     def fits() -> bool:
         return utf8_byte_len(serialize_tool_json(view)) <= max_bytes
@@ -323,6 +338,13 @@ def project_learner_profile(
         last_topic = next(reversed(view["topic_mastery"]))
         del view["topic_mastery"][last_topic]
         mark_omitted("topic_mastery", 1)
+
+    while not fits() and view.get("explicit_preferences"):
+        last_pref = next(reversed(view["explicit_preferences"]))
+        del view["explicit_preferences"][last_pref]
+        if not view["explicit_preferences"]:
+            del view["explicit_preferences"]
+        mark_omitted("explicit_preferences", 1)
 
     if fits():
         return view
@@ -1034,16 +1056,31 @@ def _dedupe_repeated_evidence_in_units(units: list[_ConversationUnit]) -> bool:
     return changed
 
 
+def _latest_tool_batch_id(units: list[_ConversationUnit]) -> str | None:
+    """Return the unit_id of the most recent tool_batch, if any."""
+    for unit in reversed(units):
+        if unit.kind == "tool_batch":
+            return unit.unit_id
+    return None
+
+
 def _trim_old_non_evidence_tool_bodies(
     units: list[_ConversationUnit],
     *,
     protected_call_ids: frozenset[str],
     include_protected_non_evidence: bool = False,
 ) -> bool:
-    """Replace old non-evidence tool JSON bodies with compact valid JSON summaries."""
+    """Replace old non-evidence tool JSON bodies with compact valid JSON summaries.
+
+    Never trims the latest tool_batch or any explicitly protected tool_call_id,
+    even in aggressive overflow retry mode.
+    """
+    latest_batch_id = _latest_tool_batch_id(units)
     changed = False
     for unit in units:
         if unit.kind != "tool_batch":
+            continue
+        if unit.unit_id == latest_batch_id:
             continue
         if unit.protected and not include_protected_non_evidence:
             continue
@@ -1058,7 +1095,7 @@ def _trim_old_non_evidence_tool_bodies(
             if msg.get("role") != "tool":
                 continue
             call_id = msg.get("tool_call_id")
-            if not include_protected_non_evidence and call_id in protected_call_ids:
+            if call_id in protected_call_ids:
                 continue
             content = msg.get("content")
             if not isinstance(content, str):
@@ -1083,13 +1120,25 @@ def _trim_old_non_evidence_tool_bodies(
     return changed
 
 
-def _trim_oldest_evidence_items(units: list[_ConversationUnit]) -> bool:
-    """Drop whole oldest evidence entries (never mid-string) during aggressive overflow shrink."""
+def _trim_oldest_evidence_items(
+    units: list[_ConversationUnit],
+    *,
+    protected_call_ids: frozenset[str] = frozenset(),
+) -> bool:
+    """Drop whole oldest evidence entries (never mid-string) during aggressive overflow shrink.
+
+    Never omits evidence from the latest tool_batch or any explicitly protected tool_call_id.
+    """
+    latest_batch_id = _latest_tool_batch_id(units)
     for unit in units:
         if unit.kind != "tool_batch":
             continue
+        if unit.unit_id == latest_batch_id:
+            continue
         for msg in unit.messages:
             if msg.get("role") != "tool" or not isinstance(msg.get("content"), str):
+                continue
+            if msg.get("tool_call_id") in protected_call_ids:
                 continue
             try:
                 parsed = json.loads(msg["content"])
@@ -1242,7 +1291,9 @@ def prepare_model_context(
             ):
                 reductions.append("aggressive_trim_non_evidence_tools")
                 est = current_estimate()
-            while est.total_tokens > effective_target and _trim_oldest_evidence_items(units):
+            while est.total_tokens > effective_target and _trim_oldest_evidence_items(
+                units, protected_call_ids=protected_call_ids
+            ):
                 reductions.append("aggressive_omit_oldest_evidence")
                 est = current_estimate()
 

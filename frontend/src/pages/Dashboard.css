@@ -591,6 +591,7 @@
 
 /* ── Stage F: Learning Preferences & Memory Controls ─────────────── */
 
+.next-step-plan-card,
 .memory-control-card {
   margin-top: 20px;
 }

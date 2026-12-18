@@ -18,11 +18,13 @@ from dotenv import load_dotenv
 from pydantic import BaseModel, Field, field_validator
 
 from services.chat_history import (
+    PREFIX_CHAIN_DIGEST_PREFIX,
     SUMMARY_KEY_POINT_MAX_CHARS,
     SUMMARY_MAX_CHARS,
     SUMMARY_MAX_KEY_POINTS,
     ChatSummaryCheckpoint,
     ChatTurnRecord,
+    advance_prefix_chain_digest,
     compute_raw_prefix_digest,
     format_summary_background_message,
 )
@@ -140,28 +142,34 @@ def _select_fitting_prefix(
     prior_checkpoint: ChatSummaryCheckpoint | None,
     policy: ContextPolicy,
 ) -> tuple[tuple[ChatTurnRecord, ...], list[dict[str, str]]]:
-    """Select the largest contiguous complete prefix fitting within structured input budget."""
+    """Select the largest contiguous complete delta fitting within structured input budget."""
     ordered = tuple(turns)
     if not ordered:
         raise ValueError("no committed turns available to summarize")
 
-    min_count = (
-        prior_checkpoint.covered_through_turn + 1
+    prior_covered = (
+        prior_checkpoint.covered_through_turn
         if prior_checkpoint is not None and prior_checkpoint.covered_through_turn > 0
-        else 1
+        else 0
     )
-    if min_count > len(ordered):
+    delta_turns = tuple(t for t in ordered if t.turn_index > prior_covered)
+    if not delta_turns:
         raise ValueError("prior checkpoint already covers all provided turns")
 
+    expected_start = prior_covered + 1
+    for offset, turn in enumerate(delta_turns):
+        if turn.turn_index != expected_start + offset:
+            raise ValueError("delta turns must be contiguous after prior checkpoint")
+
     budget = policy.input_hard_budget if policy.mode == "enforce" else None
-    best_prefix: tuple[ChatTurnRecord, ...] | None = None
+    best_delta: tuple[ChatTurnRecord, ...] | None = None
     best_messages: list[dict[str, str]] | None = None
 
-    # Grow prefix one complete turn at a time; never split a single turn.
-    for end_idx in range(min_count, len(ordered) + 1):
-        candidate_prefix = ordered[:end_idx]
+    # Grow delta one complete turn at a time; never split a single turn.
+    for end_idx in range(1, len(delta_turns) + 1):
+        candidate_delta = delta_turns[:end_idx]
         candidate_text = _format_turns_for_summary(
-            candidate_prefix,
+            candidate_delta,
             prior_checkpoint=prior_checkpoint,
         )
         candidate_messages = [
@@ -174,17 +182,17 @@ def _select_fitting_prefix(
             )
             if est.total_tokens > budget:
                 break
-        best_prefix = candidate_prefix
+        best_delta = candidate_delta
         best_messages = candidate_messages
 
-    if best_prefix is None or best_messages is None:
+    if best_delta is None or best_messages is None:
         # Even the smallest complete delta turn cannot fit in the structured budget.
         smallest_messages = [
             {"role": "system", "content": _SUMMARY_SYSTEM_PROMPT},
             {
                 "role": "user",
                 "content": _format_turns_for_summary(
-                    ordered[:min_count], prior_checkpoint=prior_checkpoint
+                    delta_turns[:1], prior_checkpoint=prior_checkpoint
                 ),
             },
         ]
@@ -195,7 +203,7 @@ def _select_fitting_prefix(
             reason="summary_prefix_exceeds_structured_budget",
             capability="structured",
         )
-    return best_prefix, best_messages
+    return best_delta, best_messages
 
 
 async def summarize_chat_prefix(
@@ -204,21 +212,22 @@ async def summarize_chat_prefix(
     prior_checkpoint: ChatSummaryCheckpoint | None = None,
     context_policy: ContextPolicy | None = None,
 ) -> tuple[CompressionResult, int, str]:
-    """Summarize a complete contiguous prefix of committed turns using structured output.
+    """Summarize a complete contiguous prefix (or delta after a verified prior checkpoint).
 
     Returns ``(validated_result, covered_through_turn, raw_prefix_digest)``.
     Executes at most ONE structured LLM call.
     """
     policy = _cap_structured_policy(context_policy)
+    max_turn_index = turns[-1].turn_index if turns else 0
     use_prior = (
         prior_checkpoint
         if prior_checkpoint is not None
         and not prior_checkpoint.is_legacy
         and prior_checkpoint.covered_through_turn > 0
-        and prior_checkpoint.covered_through_turn < len(turns)
+        and prior_checkpoint.covered_through_turn < max_turn_index
         else None
     )
-    selected_prefix, call_messages = _select_fitting_prefix(
+    selected_delta, call_messages = _select_fitting_prefix(
         turns,
         prior_checkpoint=use_prior,
         policy=policy,
@@ -239,8 +248,23 @@ async def summarize_chat_prefix(
     validated = CompressionResult.model_validate(
         raw_parsed.model_dump() if isinstance(raw_parsed, BaseModel) else raw_parsed
     )
-    covered_through = selected_prefix[-1].turn_index
-    prefix_digest = compute_raw_prefix_digest(selected_prefix)
+    covered_through = selected_delta[-1].turn_index
+    if (
+        use_prior is not None
+        and use_prior.raw_prefix_digest.startswith(PREFIX_CHAIN_DIGEST_PREFIX)
+    ):
+        prefix_digest = advance_prefix_chain_digest(
+            use_prior.raw_prefix_digest, selected_delta
+        )
+    elif use_prior is None and selected_delta[0].turn_index == 1:
+        prefix_digest = advance_prefix_chain_digest(None, selected_delta)
+    elif turns and turns[0].turn_index == 1:
+        selected_full_prefix = tuple(t for t in turns if t.turn_index <= covered_through)
+        prefix_digest = compute_raw_prefix_digest(selected_full_prefix)
+    else:
+        raise ValueError(
+            "prior checkpoint without chain_v1 digest requires full prefix turns"
+        )
     return validated, covered_through, prefix_digest
 
 

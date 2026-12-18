@@ -1,7 +1,7 @@
 import logging
 
-from fastapi import Depends, APIRouter, Header, HTTPException
-from pydantic import BaseModel
+from fastapi import APIRouter, Body, Depends, Header, HTTPException
+from pydantic import BaseModel, ConfigDict, Field
 
 from models.session import QuestionView, QuizSessionAggregate
 from models.wrong_questions import WrongQuestionBank
@@ -17,15 +17,21 @@ from services.quiz_sessions import (
     quiz_sessions,
 )
 from services.session import question_views
+from services.srs import DUE_TARGET_ID_PATTERN
 from services.wrong_questions import (
-    build_repractice_provenance,
     get_wrong_questions,
-    prepare_repractice_session,
+    prepare_repractice_with_provenance,
 )
 
 
 router = APIRouter(prefix="/wrong-questions")
 logger = logging.getLogger(__name__)
+
+
+class RepracticeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    due_target_id: str | None = Field(default=None, pattern=DUE_TARGET_ID_PATTERN)
 
 
 class RepracticeResponse(BaseModel):
@@ -66,15 +72,19 @@ def _response(record) -> RepracticeResponse:
 @router.post("/{document_id}/practice", response_model=RepracticeResponse)
 async def repractice(
     document_id: str,
+    req: RepracticeRequest | None = Body(default=None),
     user_id: str = Depends(require_user_id),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
     key = normalize_idempotency_key(idempotency_key)
+    due_target_id = req.due_target_id if req is not None else None
     request_payload = {
         "origin": "wrong_question",
         "document_id": document_id,
         "user_id": user_id,
     }
+    if due_target_id is not None:
+        request_payload["due_target_id"] = due_target_id
     if key:
         try:
             existing = await quiz_sessions.find_start(key, request_payload)
@@ -100,14 +110,23 @@ async def repractice(
             return _response(existing)
 
     try:
-        session = await prepare_repractice_session(document_id, user_id=user_id)
+        session, provenance = await prepare_repractice_with_provenance(
+            document_id,
+            user_id=user_id,
+            due_target_id=due_target_id,
+        )
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail="该文档暂无可重练错题") from exc
+        detail = (
+            "该到期复习项不存在、未到期或暂不可复测"
+            if due_target_id is not None
+            else "该文档暂无可重练错题"
+        )
+        raise HTTPException(status_code=404, detail=detail) from exc
 
     aggregate = QuizSessionAggregate(
         origin="wrong_question",
         session=session,
-        question_provenance=build_repractice_provenance(session),
+        question_provenance=provenance,
     )
     try:
         decision = await quiz_sessions.create(

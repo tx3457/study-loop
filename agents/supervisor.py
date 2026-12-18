@@ -1,14 +1,6 @@
 """
 TeachingSupervisor：Supervisor-based Multi-Agent 的决策大脑
 
-和现有 orchestrator.py 的本质区别：
-  规则 workflow：input_guard → _route(if/else 按 action 硬分流) → worker...
-                 → critic → _should_revise(阈值) → 重出 or 收尾
-  LLM supervisor：input_guard → teaching_supervisor(LLM 动态编排) ⇄ worker...
-                  supervisor 每轮看"完整观察"（mode/turn/已完成 worker/批改/critique/轨迹）
-                  推理出"下一步派哪个 worker、做什么动作"，worker 干完回流 supervisor 再决策，
-                  直到 finish / 达到 MAX_HANDOFFS。
-
 通过 env MAS_SUPERVISOR_ENABLED 控制是否启用（默认 false），与现有
 orchestrator/worker/routers 链路灰度并存。
 

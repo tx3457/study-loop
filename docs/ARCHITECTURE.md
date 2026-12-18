@@ -103,8 +103,9 @@ eight-round budget on top of it.
   report replay does not refresh them. Correct source-error practice removes a
   point from active recall only when no other unresolved error for that document
   and point remains. New wrong evidence reactivates it; an old resolution replay
-  cannot hide the newer evidence. Point matching is exact trimmed text, not
-  semantic concept matching.
+  cannot hide the newer evidence. Point matching uses trimmed text unless the
+  learner has confirmed a document-specific alias. Recall and review scheduling
+  group confirmed aliases while retaining the original observations for undo.
   A retained report digest rejects conflicting reuse of a session identity before
   deriving learning state. New mastery observations replay in source timestamp
   order over the existing legacy baseline; question-type EMA is rebuilt from
@@ -127,9 +128,10 @@ eight-round budget on top of it.
   storage for unlimited events.
   Hot read paths (`get_user_session_count`, `get_user_profile`, `build_returning_context`,
   and `consolidate_session_extras`) consult bounded rebuildable global and per-document
-  summaries (`services/memory_summaries.py`) with CAS version guards so cache hits
-  perform zero full-history scans; local JSON snapshots still serialize the full
-  `InMemoryStore` on write.
+  summaries (`services/memory_summaries.py`). Migration has its own completion
+  marker. A write invalidates dependent summaries before it changes the sources.
+  Readers check the source generation and rebuild stale summaries. Local JSON
+  snapshots still serialize the full `InMemoryStore` on write.
 - `services/context_control.py` and `services/provider_config.py` provide bounded
   profile projection (`profile_projection_v2`, ≤ 8192 UTF-8 bytes) and opt-in
   context budget control (`CONTEXT_CONTROL_MODE=off|shadow|enforce`) with independent
@@ -138,6 +140,9 @@ eight-round budget on top of it.
 - `services/chat_history.py` and `services/compression.py` separate committed raw
   `/chat/history` turns from rebuildable rolling summary checkpoints (labeled as
   untrusted `user` background context, never `system`).
+  For new conversations the store saves a prefix digest with each turn.
+  A verified checkpoint allows the next request to read just the uncovered
+  turns. Older conversations without these records can require full reads.
 - `services/learner_preferences.py` stores explicit declared preferences
   (`declared_preferences` bank) and stop-using / ignore controls (`memory_controls`
   bank) with revision CAS, idempotency receipts, deterministic draft parsing
@@ -146,9 +151,17 @@ eight-round budget on top of it.
 - `services/concept_identity.py` provides per-subject, per-document stable concept
   identities with reversible merge/split and observation-ID deduplicated recomputation
   (no automatic cross-document merge).
-- `services/learning_strategy.py` provides an observe-only, leak-free strategy replay
-  and bounded next-step plan (≤ 3 items, user-skippable, honoring Stage F controls)
-  without altering default quiz generation.
+- `services/learning_strategy.py` builds an observational replay from recorded
+  decisions and subsequent results. A recommendation hit requires a verified
+  question concept. Missing evidence is shown as unknown. Skipping a suggestion
+  on the Dashboard leaves its actual review schedule unchanged.
+- `GET /user/{user_id}/reviews/due` returns a `target_id` for each scheduled item.
+  Passing it as `due_target_id` in the JSON body of
+  `POST /wrong-questions/{document_id}/practice` requests a targeted retest.
+  The server verifies ownership, due status and memory controls, and selects
+  an original question, including a resolved one. A bodyless request still
+  uses the unresolved question bank. The target participates in start replay
+  identity. An item without a recoverable source cannot be graded as reviewed.
 - `services/memory_persist.py` is a local JSON snapshot fallback when PostgreSQL
   is not configured. Startup validates snapshots strictly in an isolated
   `InMemoryStore` and fails closed without overwriting a corrupt file on shutdown.

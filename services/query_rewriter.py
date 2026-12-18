@@ -1,19 +1,6 @@
 """
 Query Rewriting：HyDE + Multi-query
 
-组合使用两个独立技术：
-  - HyDE(Hypothetical Document Embeddings, arXiv:2212.10496)
-    用 LLM 生成"假设性答案",再用这段答案做向量召回。
-    适用场景:用户 query 太短/太抽象,直接向量召回精度低。
-  - Multi-query / QueryFusion
-    用 LLM 生成 N 个 query 变体,分别检索后用 RRF 合并。
-    适用场景:用户 query 表达单一,容易漏召回同义/近义文档。
-
-两者关系:
-  HyDE 是 "改写 query → 加密"(语义扩展)
-  Multi-query 是 "拆 query → 多角度召回"(覆盖扩展)
-  本模块同时提供两个函数,调用方按场景选择或组合。
-
 env 开关:
   QUERY_REWRITE_ENABLED=false   全关
   HYDE_ENABLED=false             单独关 HyDE

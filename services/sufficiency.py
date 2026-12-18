@@ -10,21 +10,6 @@ Pre-generation 质量门：retrieve 之后、generate 之前判断检索结果�
      低于门槛只标注 passed_low_coverage，不再让 sufficiency 失败。
 
 判定逻辑：数量 AND 多样性（两条硬门全过才 sufficient）；覆盖率仅作诊断。
-为什么硬门用 AND：
-  - 用户最大痛点是 LLM 幻觉——chunks 与意图不相关时硬编答案。
-  - OR 太松：只要"题数够"就过，但内容可能完全跑题。
-  - AND 严格但安全：任一硬信号差就触发改写/降级，宁可降级出 2 题，不出 5 题幻觉。
-
-为什么覆盖率作为软信号：
-  - 覆盖率拿的是该文档的历史 weak_points，未按本次请求的目标方向 scope。
-  - 学生在同一文档探索「新方向」时，新方向与历史薄弱点无关，覆盖率必然偏低；
-    若硬 gating 会把合法请求误判为证据不足并白白降级（减题、降难度）。
-  - 故降级为非阻断诊断：低覆盖只标注，相关性把关交给后置 critic（避免假阴性降级）。
-
-为什么不用 LLM judge：
-  - 已经有 post-generation 的 critic_agent 做 LLM 评估（双门设计，前置门 heuristic 后置门 LLM）
-  - 这里再调 LLM 重复且贵
-  - heuristic 可在不增加模型调用的情况下拦截明显不充分的结果
 
 Rewrite Query：LLM 把过窄/口语化 query 改写得更宽泛，加同义词、去具体限定。
 """

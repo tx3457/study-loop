@@ -22,11 +22,6 @@ API 分两层：
   - get_user_profile / get_user_sessions 继续工作（聚合多个 bank）
   - write_episodic_memory / update_semantic_memory 内部分发到对应 bank
   - 首次读旧 profile 命名空间时自动迁移到新 bank（一次性）
-
-分 bank 的原因：
-  1. 调用方按需取：adapt_reader 只读 preferences+mastery+weak_points，不必拉一坨 profile
-  2. 写入责任清晰：error 单独成 bank，方便后续做错题本 / 间隔重复 / 知识点聚类
-  3. decision_log 形成可审计的 reasoning trace
 """
 
 import asyncio
@@ -42,7 +37,7 @@ import uuid
 import weakref
 from collections import Counter
 from collections.abc import Awaitable, Callable
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
@@ -93,10 +88,21 @@ _POSTGRES_SESSION_ARCHIVE_LOCK_TIMEOUT_ENV = (
 _POSTGRES_SESSION_ARCHIVE_LOCK_TIMEOUT_DEFAULT_SECONDS = 10.0
 _POSTGRES_SESSION_ARCHIVE_LOCK_POLL_SECONDS = 0.02
 _MEMORY_COMMIT_CANCEL_DRAIN_TIMEOUT_SECONDS = 15.0
+_MEMORY_COMMIT_SHUTDOWN_DRAIN_TIMEOUT_ENV = (
+    "MEMORY_COMMIT_SHUTDOWN_DRAIN_TIMEOUT_SECONDS"
+)
+_MEMORY_COMMIT_SHUTDOWN_DRAIN_TIMEOUT_SECONDS = 15.0
 _WRONG_QUESTION_SOURCE_PREFIX = "wrong-question:"
 _STORE_LOCK = threading.RLock()
+_MEMORY_COMMIT_LIFECYCLE_LOCK = threading.RLock()
+_MEMORY_COMMITS_ACCEPTING = True
+_ACTIVE_MEMORY_COMMITS: set[asyncio.Task] = set()
 _BACKGROUND_MEMORY_COMMITS: set[asyncio.Task] = set()
 _BACKGROUND_STORE_IO: set[asyncio.Task] = set()
+_ACTIVE_MEMORY_COMMIT_EVENTS: dict[object, tuple[asyncio.AbstractEventLoop, asyncio.Event]] = {}
+_ACTIVE_TASK_MUTATING_TOKENS: dict[asyncio.Task, object] = {}
+_MUTATING_MEMORY_COMMITS: set[object] = set()
+_ACTIVE_MEMORY_COMMIT_SPECS: dict[object, dict] = {}
 _STORE_IO_GATES_LOCK = threading.Lock()
 _STORE_IO_GATES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _T = TypeVar("_T")
@@ -104,6 +110,29 @@ _T = TypeVar("_T")
 
 class MemorySessionConflictError(ValueError):
     """A session identity was reused for different immutable grading evidence."""
+
+
+class MemoryCommitShuttingDownError(RuntimeError):
+    """Raised when a new learner-memory commit is rejected during application shutdown."""
+
+
+class MemoryShutdownTimeoutError(TimeoutError):
+    """Raised when shutdown drain times out while learner-memory commits remain incomplete."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        pending_count: int = 0,
+        pending_commits: list[dict] | None = None,
+        pending_path: str | None = None,
+        snapshot_preserved: bool = True,
+    ) -> None:
+        self.pending_count = pending_count
+        self.pending_commits = list(pending_commits or [])
+        self.pending_path = pending_path
+        self.snapshot_preserved = snapshot_preserved
+        super().__init__(message)
 
 
 @dataclass(frozen=True)
@@ -885,24 +914,57 @@ async def update_mastery(user_id: str, document_id: str, current_score: float) -
     return _update_mastery_sync(user_id, document_id, current_score)
 
 
+async def _read_concept_state_safe(user_id: str) -> dict | None:
+    try:
+        from services.concept_identity import get_concept_identity_state
+
+        return await get_concept_identity_state(user_id)
+    except Exception:
+        return None
+
+
+def _canonicalize_active_weak_points(
+    entries: list[dict],
+    concept_state: dict | None,
+) -> list[tuple[str | None, str]]:
+    """Collapse active weak points that share a confirmed same-document concept alias."""
+    from services.concept_identity import resolve_confirmed_point
+
+    seen: set[tuple[str | None, str]] = set()
+    out: list[tuple[str | None, str]] = []
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("status") == "resolved":
+            continue
+        raw_point = entry.get("point")
+        if not isinstance(raw_point, str) or not raw_point.strip():
+            continue
+        entry_doc = entry.get("document_id")
+        cid, canonical = resolve_confirmed_point(
+            concept_state,
+            document_id=entry_doc,
+            point=raw_point,
+        )
+        dedup_key = (entry_doc, cid or canonical)
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        out.append((entry_doc, canonical))
+    return out
+
+
 async def get_weak_points(user_id: str, document_id: str | None = None) -> list[str]:
     """返回薄弱点字符串列表（最新在前）。
 
     document_id=None → 返回全部文档的薄弱点（兼容未指定文档范围的调用）。
     document_id 给定 → 只返回「该文档」+「无文档标记的 legacy 通用」薄弱点。
-
-    为什么按文档隔离：
-      用户上传医学/数学/影视等不同领域文档时，全局 weak_points 会把别领域
-      的薄弱点带入当前文档，污染 sufficiency 的 coverage 判定，并互相挤占
-      WEAK_POINTS_MAX 上限。per-document 隔离与 mastery 的粒度一致。
     """
     state = await read_bank_state(user_id, "weak_points") or {}
     points = state.get("points", [])
     if document_id is not None:
         # 缺失 document_id 字段的旧条目 e.get() 返回 None，视为「通用」一并返回
         points = [e for e in points if e.get("document_id") in (document_id, None)]
-    return [e["point"] for e in points
-            if e.get("point") and e.get("status") != "resolved"]
+    concept_state = await _read_concept_state_safe(user_id)
+    return [point for _, point in _canonicalize_active_weak_points(points, concept_state)]
 
 
 def _append_weak_points_sync(
@@ -995,8 +1057,8 @@ async def get_prioritized_weak_points(user_id: str, document_id: str | None = No
     if document_id is not None:
         points = [e for e in points if e.get("document_id") in (document_id, None)]
     points = sorted(points, key=lambda e: e.get("last_seen") or e.get("ts", ""), reverse=True)
-    return [e["point"] for e in points
-            if e.get("point") and e.get("status") != "resolved"][:limit]
+    concept_state = await _read_concept_state_safe(user_id)
+    return [point for _, point in _canonicalize_active_weak_points(points, concept_state)][:limit]
 
 
 async def get_scoped_weak_point_entries(
@@ -1023,12 +1085,9 @@ async def get_scoped_weak_point_entries(
         key=lambda e: e.get("last_seen") or e.get("ts", ""),
         reverse=True,
     )
+    concept_state = await _read_concept_state_safe(user_id)
     entries: list[dict] = []
-    for entry in ordered:
-        point = entry.get("point")
-        if not isinstance(point, str) or not point.strip() or entry.get("status") == "resolved":
-            continue
-        entry_doc = entry.get("document_id")
+    for entry_doc, canonical in _canonicalize_active_weak_points(ordered, concept_state):
         if document_id is not None:
             if entry_doc not in (document_id, None):
                 continue
@@ -1039,7 +1098,7 @@ async def get_scoped_weak_point_entries(
             source = "legacy"
         else:
             source = "document" if entry_doc is not None else "legacy"
-        entries.append({"point": point.strip(), "source": source})
+        entries.append({"point": canonical, "source": source})
     return entries
 
 
@@ -1133,11 +1192,19 @@ def _append_session_brief_sync(user_id: str, brief: dict) -> None:
     namespace = _bank_ns(user_id, "session_briefs")
     source_namespace = _bank_ns(user_id, "session_sources")
     with _store_access_lock():
+        from services.memory_summaries import (
+            apply_session_to_summaries_sync,
+            ensure_session_applied_to_summaries_sync,
+            finish_session_summary_write_sync,
+            prepare_session_summary_write_sync,
+        )
+
         # session_id 是不可变事件键：请求重试不能覆盖归档线程已经读取的值，
         # 否则 archive 写入旧统计后会删除刚覆盖的新值。
         existing = store.get(namespace, key)
         if brief.get("session_id") and existing is not None:
             _preserve_session_source_sync(user_id, key, existing.value)
+            ensure_session_applied_to_summaries_sync(user_id, existing.value, has_source=True)
             return
         if brief.get("session_id"):
             # 已归档会话的迟到重试不应重新变成 raw brief 并重复计数。
@@ -1146,15 +1213,23 @@ def _append_session_brief_sync(user_id: str, brief: dict) -> None:
                 event_filter={"type": "archive"},
             )
             if any(key in (item.value.get("session_ids") or []) for item in archives):
+                source = store.get(source_namespace, key)
+                if source is not None and isinstance(source.value, dict):
+                    ensure_session_applied_to_summaries_sync(user_id, source.value, has_source=True)
                 return
         source = store.get(source_namespace, key)
         stored_brief = copy.deepcopy(source.value if source else brief)
         stored_brief.setdefault("timestamp", _now_iso())
+        write_token = prepare_session_summary_write_sync(user_id, stored_brief)
         _preserve_session_source_sync(user_id, key, stored_brief)
         store.put(namespace, key, stored_brief)
-        from services.memory_summaries import apply_session_to_summaries_sync
-
-        apply_session_to_summaries_sync(user_id, stored_brief, has_source=True)
+        write_token = finish_session_summary_write_sync(user_id, stored_brief, write_token)
+        apply_session_to_summaries_sync(
+            user_id,
+            stored_brief,
+            has_source=True,
+            write_token=write_token,
+        )
 
 
 async def append_session_brief(user_id: str, brief: dict) -> None:
@@ -1244,20 +1319,40 @@ def _resolve_error_sync(
         point = (payload.get("knowledge_gap") or "").strip()
         document_id = payload.get("document_id")
         if point:
-            unresolved = any(
+            from services.concept_identity import (
+                equivalent_point_names,
+                get_concept_identity_state_sync,
+            )
+
+            concept_state = get_concept_identity_state_sync(user_id)
+            equiv_names = equivalent_point_names(
+                concept_state, document_id=document_id, point=point,
+            )
+            doc_errors = _search_all_items(
+                namespace, event_filter={"document_id": document_id},
+            )
+            unresolved_exact = any(
                 not item.value.get("resolved_at")
                 and (item.value.get("knowledge_gap") or "").strip() == point
-                for item in _search_all_items(
-                    namespace, event_filter={"document_id": document_id},
-                )
+                for item in doc_errors
             )
-            if not unresolved:
+            unresolved_group = any(
+                not item.value.get("resolved_at")
+                and (item.value.get("knowledge_gap") or "").strip() in equiv_names
+                for item in doc_errors
+            )
+            target_points = (
+                equiv_names
+                if not unresolved_group
+                else ({point} if not unresolved_exact else set())
+            )
+            if target_points:
                 state = _read_bank_state_sync(user_id, "weak_points") or {}
                 changed = False
                 for entry in state.get("points", []):
                     resolutions = list(entry.get("resolution_session_ids") or [])
                     if (entry.get("document_id") == document_id
-                            and entry.get("point") == point
+                            and entry.get("point") in target_points
                             and entry.get("status") != "resolved"
                             and resolved_session_id not in resolutions
                             and (not resolution_time
@@ -1358,53 +1453,105 @@ async def list_errors(user_id: str, document_id: str | None = None, limit: int =
 # 兼容 API：内部委托到语义 bank
 # ═══════════════════════════════════════════════════════════════════════════
 def _maybe_migrate_legacy_sync(user_id: str) -> None:
-    """将 legacy profile / sessions 命名空间迁移到语义 bank，仅在目标为空时执行。"""
-    from services.memory_summaries import GLOBAL_SUMMARY_BANK
+    """将 legacy profile / sessions 命名空间幂等迁移到语义 bank，使用独立完成标记。"""
+    from services.memory_summaries import invalidate_summaries_for_migration_sync
 
-    # 快速路径：已有有界全局摘要或任意语义 bank 状态时，直接返回，避免额外 search 扫描。
+    migration_ns = _bank_ns(user_id, "legacy_migration")
     with _store_access_lock():
-        if store.get(_bank_ns(user_id, GLOBAL_SUMMARY_BANK), "current"):
+        # 快速路径：仅信任独立迁移完成标记，不以派生缓存（如全局摘要）代替迁移凭证。
+        marker = store.get(migration_ns, "current")
+        if (
+            marker is not None
+            and isinstance(marker.value, dict)
+            and marker.value.get("status") == "done"
+        ):
             return
-        for bank in SEMANTIC_BANKS:
-            if store.get(_bank_ns(user_id, bank), "current"):
-                return
-    for bank in EPISODIC_BANKS:
-        with _store_access_lock():
-            if store.get(_bank_ns(user_id, bank), "current"):
-                return
-            if store.search(_bank_ns(user_id, bank), limit=1):
-                return
 
-    # 1. legacy profile → mastery + weak_points + preferences
-    with _store_access_lock():
+        # 1. legacy profile → mastery + weak_points（按字段幂等补齐，支持半迁移恢复）
         legacy_profile = store.get(("users", user_id, "profile"), "profile")
-    if legacy_profile and legacy_profile.value:
-        v = legacy_profile.value
-        if v.get("topic_mastery"):
-            _write_bank_state_sync(
-                user_id,
-                "mastery",
-                {
-                    **v["topic_mastery"],
-                    "last_updated": v.get("last_updated", _now_iso()),
-                },
-            )
-        if v.get("weak_points"):
-            ts = _now_iso()
-            _write_bank_state_sync(
-                user_id,
-                "weak_points",
-                {
-                    "points": [{"point": p, "ts": ts} for p in v["weak_points"]],
-                    "last_updated": ts,
-                },
-            )
+        if legacy_profile and isinstance(legacy_profile.value, dict) and legacy_profile.value:
+            v = legacy_profile.value
+            if v.get("topic_mastery"):
+                existing_mastery = _read_bank_state_sync(user_id, "mastery")
+                if existing_mastery is None:
+                    _write_bank_state_sync(
+                        user_id,
+                        "mastery",
+                        {
+                            **v["topic_mastery"],
+                            "last_updated": v.get("last_updated", _now_iso()),
+                        },
+                    )
+                else:
+                    changed = False
+                    for doc_key, val in v["topic_mastery"].items():
+                        if doc_key not in existing_mastery:
+                            existing_mastery[doc_key] = val
+                            changed = True
+                    if changed:
+                        existing_mastery.setdefault(
+                            "last_updated", v.get("last_updated", _now_iso())
+                        )
+                        _write_bank_state_sync(user_id, "mastery", existing_mastery)
+            if v.get("weak_points"):
+                existing_wp = _read_bank_state_sync(user_id, "weak_points")
+                ts = _now_iso()
+                if existing_wp is None:
+                    _write_bank_state_sync(
+                        user_id,
+                        "weak_points",
+                        {
+                            "points": [{"point": p, "ts": ts} for p in v["weak_points"]],
+                            "last_updated": ts,
+                        },
+                    )
+                else:
+                    points = list(existing_wp.get("points") or [])
+                    existing_names = {
+                        e.get("point")
+                        for e in points
+                        if isinstance(e, dict) and e.get("point")
+                    }
+                    added = [
+                        {"point": p, "ts": ts}
+                        for p in v["weak_points"]
+                        if p and p not in existing_names
+                    ]
+                    if added:
+                        existing_wp["points"] = points + added
+                        existing_wp["last_updated"] = existing_wp.get("last_updated") or ts
+                        _write_bank_state_sync(user_id, "weak_points", existing_wp)
 
-    # 2. legacy sessions → session_briefs（按 key 透传）
-    legacy_sessions = _search_all_items(("users", user_id, "sessions"))
-    for r in legacy_sessions:
-        with _store_access_lock():
-            store.put(_bank_ns(user_id, "session_briefs"), r.key, r.value)
+        # 2. legacy sessions → session_briefs（按 key/session_id 幂等迁移）
+        legacy_sessions = _search_all_items(("users", user_id, "sessions"))
+        affected_docs: set[str] = set()
+        for r in legacy_sessions:
+            val = r.value if isinstance(r.value, dict) else {}
+            sid = str(val.get("session_id") or r.key)
+            doc_id = val.get("document_id")
+            if isinstance(doc_id, str) and doc_id:
+                affected_docs.add(doc_id)
+            if (
+                store.get(_bank_ns(user_id, "session_briefs"), r.key) is None
+                and store.get(_bank_ns(user_id, "session_sources"), sid) is None
+            ):
+                store.put(_bank_ns(user_id, "session_briefs"), r.key, copy.deepcopy(r.value))
+
+        # 若存在旧会话，令此前可能产生的空摘要或旧摘要失效，确保下次读取重建。
+        if legacy_sessions:
+            invalidate_summaries_for_migration_sync(user_id, affected_docs)
+
+        store.put(
+            migration_ns,
+            "current",
+            {
+                "version": 1,
+                "status": "done",
+                "migrated_profile": bool(legacy_profile and legacy_profile.value),
+                "migrated_sessions": len(legacy_sessions),
+                "completed_at": _now_iso(),
+            },
+        )
 
 
 async def _maybe_migrate_legacy(user_id: str) -> None:
@@ -1871,7 +2018,10 @@ async def write_episodic_memory(
             "source_error_id": source_error_id,
         })
 
-def _tool_grade_event_digest(
+TOOL_GRADE_EVENT_DIGEST_VERSION = 2
+
+
+def _tool_grade_event_digest_v1(
     user_id: str,
     document_id: str,
     score: float,
@@ -1892,6 +2042,107 @@ def _tool_grade_event_digest(
         allow_nan=False,
     )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _tool_grade_event_digest(
+    user_id: str,
+    document_id: str,
+    score: float,
+    gaps: list[str],
+    grade_digest: str,
+    *,
+    event_id: str | None = None,
+    observed_at: str | None = None,
+    logical_session_id: str | None = None,
+    grade_call_id: str | None = None,
+    version: int = TOOL_GRADE_EVENT_DIGEST_VERSION,
+) -> str:
+    if version == 1:
+        return _tool_grade_event_digest_v1(
+            user_id,
+            document_id,
+            score,
+            gaps,
+            grade_digest,
+        )
+    if isinstance(version, bool) or version != TOOL_GRADE_EVENT_DIGEST_VERSION:
+        raise ValueError(f"unsupported tool grade event digest version: {version!r}")
+    canonical = json.dumps(
+        {
+            "version": TOOL_GRADE_EVENT_DIGEST_VERSION,
+            "event_id": event_id,
+            "user_id": user_id,
+            "document_id": document_id,
+            "logical_session_id": logical_session_id,
+            "grade_call_id": grade_call_id,
+            "observed_at": observed_at,
+            "score": round(float(score), 3),
+            "gaps": [str(g).strip() for g in gaps if g and str(g).strip()],
+            "grade_digest": grade_digest,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _tool_grade_event_conflicts_with_existing(
+    existing: dict,
+    *,
+    event_id: str,
+    user_id: str,
+    document_id: str,
+    normalized_score: float,
+    cleaned_gaps: list[str],
+    grade_digest: str,
+    observed_at: str,
+    logical_session_id: str,
+    grade_call_id: str,
+    payload_digest_v2: str,
+) -> bool:
+    """Validate immutable single-question provenance against retained v2 or legacy v1 events."""
+    if (
+        existing.get("user_id") != user_id
+        or existing.get("document_id") != document_id
+        or existing.get("event_id") not in (None, event_id)
+    ):
+        return True
+    if "grade_digest" in existing and existing.get("grade_digest") != grade_digest:
+        return True
+
+    raw_version = existing.get("payload_digest_version")
+    if raw_version is None or (not isinstance(raw_version, bool) and raw_version == 1):
+        # Legacy v1 event: check v1 digest plus every retained provenance field.
+        v1_digest = _tool_grade_event_digest_v1(
+            user_id,
+            document_id,
+            normalized_score,
+            cleaned_gaps,
+            grade_digest,
+        )
+        if existing.get("payload_digest") != v1_digest:
+            return True
+        for field_name, incoming_value in (
+            ("logical_session_id", logical_session_id),
+            ("grade_call_id", grade_call_id),
+            ("observed_at", observed_at),
+        ):
+            stored_value = existing.get(field_name)
+            if stored_value is not None and stored_value != incoming_value:
+                return True
+        return False
+
+    if isinstance(raw_version, bool) or raw_version != TOOL_GRADE_EVENT_DIGEST_VERSION:
+        return True
+
+    return (
+        existing.get("payload_digest") != payload_digest_v2
+        or existing.get("logical_session_id") != logical_session_id
+        or existing.get("grade_call_id") != grade_call_id
+        or existing.get("observed_at") != observed_at
+    )
 
 
 def _apply_tool_grade_event_record_sync(user_id: str, record: dict) -> dict:
@@ -1943,7 +2194,7 @@ def _repair_pending_tool_grade_events_sync(
 ) -> int:
     """Repair any pending single-question grade events for this user using stored immutable payloads."""
     namespace = _bank_ns(user_id, TOOL_GRADE_EVENTS_BANK)
-    items = _search_all_items(namespace)
+    items = _search_all_items(namespace, event_filter={"status": "pending"})
     pending = [
         item.value
         for item in items
@@ -1979,6 +2230,12 @@ def _commit_tool_grade_event_sync(
         raise ValueError("tool grade event_id must carry the tge_ prefix")
     if not isinstance(observed_at, str) or not observed_at.strip():
         raise ValueError("tool grade event requires an initial observed_at timestamp")
+    if not isinstance(logical_session_id, str):
+        raise ValueError("tool grade event requires a logical_session_id string")
+    if not isinstance(grade_call_id, str):
+        raise ValueError("tool grade event requires a grade_call_id string")
+    if not isinstance(grade_digest, str):
+        raise ValueError("tool grade event requires a grade_digest string")
 
     cleaned_gaps = [str(g).strip() for g in gaps if g and str(g).strip()]
     normalized_score = 0.0 if float(score) == 0 else float(score)
@@ -1988,6 +2245,11 @@ def _commit_tool_grade_event_sync(
         normalized_score,
         cleaned_gaps,
         grade_digest,
+        event_id=event_id,
+        observed_at=observed_at,
+        logical_session_id=logical_session_id,
+        grade_call_id=grade_call_id,
+        version=TOOL_GRADE_EVENT_DIGEST_VERSION,
     )
     namespace = _bank_ns(user_id, TOOL_GRADE_EVENTS_BANK)
 
@@ -1995,10 +2257,18 @@ def _commit_tool_grade_event_sync(
         existing_item = store.get(namespace, event_id)
         if existing_item is not None:
             existing = copy.deepcopy(existing_item.value)
-            if (
-                existing.get("payload_digest") != payload_digest
-                or existing.get("document_id") != document_id
-                or existing.get("user_id") != user_id
+            if _tool_grade_event_conflicts_with_existing(
+                existing,
+                event_id=event_id,
+                user_id=user_id,
+                document_id=document_id,
+                normalized_score=normalized_score,
+                cleaned_gaps=cleaned_gaps,
+                grade_digest=grade_digest,
+                observed_at=observed_at,
+                logical_session_id=logical_session_id,
+                grade_call_id=grade_call_id,
+                payload_digest_v2=payload_digest,
             ):
                 raise MemorySessionConflictError(
                     "tool grade event conflicts with retained event payload"
@@ -2023,6 +2293,7 @@ def _commit_tool_grade_event_sync(
             "score": round(normalized_score, 3),
             "gaps": cleaned_gaps,
             "grade_digest": grade_digest,
+            "payload_digest_version": TOOL_GRADE_EVENT_DIGEST_VERSION,
             "payload_digest": payload_digest,
             "observed_at": observed_at,
             "status": "pending",
@@ -2046,12 +2317,66 @@ async def commit_tool_grade_event(
     persist_fn: Callable[[], Awaitable[bool]] | None = None,
 ) -> dict:
     """Commit one single-question tool grade event with provenance, idempotency, and B1 durability."""
-    if DATABASE_URL:
-        result: list[dict] = []
+    if not isinstance(event_id, str) or not event_id.startswith(TOOL_GRADE_EVENT_PREFIX):
+        raise ValueError("tool grade event_id must carry the tge_ prefix")
+    if not isinstance(observed_at, str) or not observed_at.strip():
+        raise ValueError("tool grade event requires an initial observed_at timestamp")
+    if not isinstance(logical_session_id, str):
+        raise ValueError("tool grade event requires a logical_session_id string")
+    if not isinstance(grade_call_id, str):
+        raise ValueError("tool grade event requires a grade_call_id string")
+    if not isinstance(grade_digest, str):
+        raise ValueError("tool grade event requires a grade_digest string")
 
-        def operation() -> None:
-            result.append(
-                _commit_tool_grade_event_sync(
+    cleaned_gaps = [str(g).strip() for g in gaps if g and str(g).strip()]
+    normalized_score = 0.0 if float(score) == 0 else float(score)
+    pending_spec = {
+        "kind": "tool_grade_event",
+        "commit_id": event_id,
+        "user_id": user_id,
+        "document_id": document_id,
+        "event_id": event_id,
+        "score": round(normalized_score, 3),
+        "gaps": cleaned_gaps,
+        "grade_digest": grade_digest,
+        "observed_at": observed_at,
+        "logical_session_id": logical_session_id,
+        "grade_call_id": grade_call_id,
+        "started_at": _now_iso(),
+    }
+
+    async with track_memory_commit(pending_spec=pending_spec) as commit_token:
+        _mark_memory_commit_mutating(commit_token, True)
+        try:
+            if DATABASE_URL:
+                result: list[dict] = []
+
+                def operation() -> None:
+                    result.append(
+                        _commit_tool_grade_event_sync(
+                            user_id=user_id,
+                            document_id=document_id,
+                            score=score,
+                            gaps=gaps,
+                            event_id=event_id,
+                            grade_digest=grade_digest,
+                            observed_at=observed_at,
+                            logical_session_id=logical_session_id,
+                            grade_call_id=grade_call_id,
+                        )
+                    )
+
+                await _run_store_io(
+                    lambda: _run_with_postgres_session_archive_lock(
+                        user_id,
+                        DATABASE_URL,
+                        operation,
+                    ),
+                    operation_name="commit_tool_grade_event",
+                )
+                response = result[0]
+            else:
+                response = _commit_tool_grade_event_sync(
                     user_id=user_id,
                     document_id=document_id,
                     score=score,
@@ -2062,32 +2387,11 @@ async def commit_tool_grade_event(
                     logical_session_id=logical_session_id,
                     grade_call_id=grade_call_id,
                 )
-            )
+        finally:
+            _mark_memory_commit_mutating(commit_token, False)
 
-        await _run_store_io(
-            lambda: _run_with_postgres_session_archive_lock(
-                user_id,
-                DATABASE_URL,
-                operation,
-            ),
-            operation_name="commit_tool_grade_event",
-        )
-        response = result[0]
-    else:
-        response = _commit_tool_grade_event_sync(
-            user_id=user_id,
-            document_id=document_id,
-            score=score,
-            gaps=gaps,
-            event_id=event_id,
-            grade_digest=grade_digest,
-            observed_at=observed_at,
-            logical_session_id=logical_session_id,
-            grade_call_id=grade_call_id,
-        )
-
-    await ensure_durable_memory_persistence(persist_fn=persist_fn)
-    return response
+        await ensure_durable_memory_persistence(persist_fn=persist_fn)
+        return response
 
 
 def _update_semantic_memory_sync(
@@ -2171,9 +2475,173 @@ async def ensure_durable_memory_persistence(
         raise RuntimeError("learner-memory snapshot was not persisted")
 
 
-async def _complete_memory_commit(operation: Awaitable[None]) -> None:
+def _prune_finished_commit_tasks_unlocked() -> None:
+    for task_set in (
+        _ACTIVE_MEMORY_COMMITS,
+        _BACKGROUND_MEMORY_COMMITS,
+        _BACKGROUND_STORE_IO,
+    ):
+        for task in list(task_set):
+            if task.done() or task.get_loop().is_closed():
+                task_set.discard(task)
+                mutating_token = _ACTIVE_TASK_MUTATING_TOKENS.pop(task, None)
+                if mutating_token is not None:
+                    _MUTATING_MEMORY_COMMITS.discard(mutating_token)
+                _MUTATING_MEMORY_COMMITS.discard(task)
+                _ACTIVE_MEMORY_COMMIT_SPECS.pop(task, None)
+    for token, (ev_loop, ev) in list(_ACTIVE_MEMORY_COMMIT_EVENTS.items()):
+        if ev.is_set() or ev_loop.is_closed():
+            _ACTIVE_MEMORY_COMMIT_EVENTS.pop(token, None)
+            _MUTATING_MEMORY_COMMITS.discard(token)
+            _ACTIVE_MEMORY_COMMIT_SPECS.pop(token, None)
+
+
+def start_memory_commits() -> None:
+    """Open a fresh memory-commit lifecycle; never reopen while timed-out commits still run."""
+    global _MEMORY_COMMITS_ACCEPTING
+    with _MEMORY_COMMIT_LIFECYCLE_LOCK:
+        _prune_finished_commit_tasks_unlocked()
+        if _MEMORY_COMMITS_ACCEPTING:
+            return
+        if (
+            _ACTIVE_MEMORY_COMMITS
+            or _BACKGROUND_MEMORY_COMMITS
+            or _BACKGROUND_STORE_IO
+            or _ACTIVE_MEMORY_COMMIT_EVENTS
+            or _MUTATING_MEMORY_COMMITS
+        ):
+            raise MemoryCommitShuttingDownError(
+                "learner-memory commits are still draining from a previous shutdown"
+            )
+        _MEMORY_COMMITS_ACCEPTING = True
+
+
+def _reset_memory_commit_lifecycle_for_tests() -> None:
+    """Reset the admission gate between isolated test runs once prior loop tasks have ended."""
+    global _MEMORY_COMMITS_ACCEPTING
+    with _MEMORY_COMMIT_LIFECYCLE_LOCK:
+        _prune_finished_commit_tasks_unlocked()
+        if not (
+            _ACTIVE_MEMORY_COMMITS
+            or _BACKGROUND_MEMORY_COMMITS
+            or _BACKGROUND_STORE_IO
+            or _ACTIVE_MEMORY_COMMIT_EVENTS
+            or _MUTATING_MEMORY_COMMITS
+        ):
+            _MEMORY_COMMITS_ACCEPTING = True
+
+
+def is_accepting_memory_commits() -> bool:
+    with _MEMORY_COMMIT_LIFECYCLE_LOCK:
+        return _MEMORY_COMMITS_ACCEPTING
+
+
+def has_incomplete_memory_commits() -> bool:
+    """Return True while any learner-memory commit is mid-mutation before core state is consistent."""
+    with _MEMORY_COMMIT_LIFECYCLE_LOCK:
+        _prune_finished_commit_tasks_unlocked()
+        return bool(_MUTATING_MEMORY_COMMITS)
+
+
+def _mark_memory_commit_mutating(token: object, active: bool) -> None:
+    with _MEMORY_COMMIT_LIFECYCLE_LOCK:
+        if active:
+            _MUTATING_MEMORY_COMMITS.add(token)
+        else:
+            _MUTATING_MEMORY_COMMITS.discard(token)
+
+
+@asynccontextmanager
+async def track_memory_commit(*, pending_spec: dict | None = None):
+    """Admit and track a learner-memory write so shutdown drains it before the final snapshot."""
+    done_event = asyncio.Event()
+    token = object()
+    loop = asyncio.get_running_loop()
+    with _MEMORY_COMMIT_LIFECYCLE_LOCK:
+        if not _MEMORY_COMMITS_ACCEPTING:
+            raise MemoryCommitShuttingDownError(
+                "learner-memory commit rejected because shutdown is in progress"
+            )
+        _ACTIVE_MEMORY_COMMIT_EVENTS[token] = (loop, done_event)
+        if pending_spec is not None:
+            _ACTIVE_MEMORY_COMMIT_SPECS[token] = copy.deepcopy(pending_spec)
+    try:
+        yield token
+    finally:
+        done_event.set()
+        with _MEMORY_COMMIT_LIFECYCLE_LOCK:
+            _ACTIVE_MEMORY_COMMIT_EVENTS.pop(token, None)
+            _MUTATING_MEMORY_COMMITS.discard(token)
+            _ACTIVE_MEMORY_COMMIT_SPECS.pop(token, None)
+
+
+def _serialize_learning_memory_commit_spec(
+    *,
+    commit_id: str,
+    user_id: str,
+    report: GradingReport,
+    document_id: str,
+    questions: list[Question] | None,
+    session_origin: str,
+    question_provenance,
+) -> dict:
+    return {
+        "kind": "learning_memory",
+        "commit_id": commit_id,
+        "user_id": user_id,
+        "document_id": document_id,
+        "session_id": report.session_id,
+        "session_origin": session_origin,
+        "report": report.model_dump(mode="json"),
+        "questions": (
+            [q.model_dump(mode="json") for q in questions]
+            if questions is not None
+            else None
+        ),
+        "question_provenance": (
+            question_provenance.model_dump(mode="json")
+            if question_provenance is not None and hasattr(question_provenance, "model_dump")
+            else None
+        ),
+        "started_at": _now_iso(),
+    }
+
+
+async def _complete_memory_commit(
+    operation: Awaitable[None] | Callable[[], Awaitable[None]],
+    *,
+    mutating_token: object | None = None,
+    pending_spec: dict | None = None,
+) -> None:
     """请求取消时仍等待已开始的记忆提交结束，再把取消信号交还调用方。"""
-    task = asyncio.create_task(operation)
+    with _MEMORY_COMMIT_LIFECYCLE_LOCK:
+        if not _MEMORY_COMMITS_ACCEPTING:
+            if not callable(operation):
+                close = getattr(operation, "close", None)
+                if callable(close):
+                    close()
+            raise MemoryCommitShuttingDownError(
+                "learner-memory commit rejected because shutdown is in progress"
+            )
+        coro = operation() if callable(operation) else operation
+        task = asyncio.create_task(coro)
+        _ACTIVE_MEMORY_COMMITS.add(task)
+        if mutating_token is not None:
+            _ACTIVE_TASK_MUTATING_TOKENS[task] = mutating_token
+            _MUTATING_MEMORY_COMMITS.add(mutating_token)
+        if pending_spec is not None:
+            _ACTIVE_MEMORY_COMMIT_SPECS[task] = copy.deepcopy(pending_spec)
+
+        def on_active_done(completed: asyncio.Task) -> None:
+            with _MEMORY_COMMIT_LIFECYCLE_LOCK:
+                _ACTIVE_MEMORY_COMMITS.discard(completed)
+                _ACTIVE_TASK_MUTATING_TOKENS.pop(completed, None)
+                if mutating_token is not None:
+                    _MUTATING_MEMORY_COMMITS.discard(mutating_token)
+                _ACTIVE_MEMORY_COMMIT_SPECS.pop(completed, None)
+
+        task.add_done_callback(on_active_done)
+
     try:
         await asyncio.shield(task)
         return
@@ -2209,10 +2677,12 @@ async def _complete_memory_commit(operation: Awaitable[None]) -> None:
 
 def _track_background_memory_commit(task: asyncio.Task) -> None:
     """保留超时后的提交任务，并消费异常，避免任务被回收或静默告警。"""
-    _BACKGROUND_MEMORY_COMMITS.add(task)
+    with _MEMORY_COMMIT_LIFECYCLE_LOCK:
+        _BACKGROUND_MEMORY_COMMITS.add(task)
 
     def on_done(completed: asyncio.Task) -> None:
-        _BACKGROUND_MEMORY_COMMITS.discard(completed)
+        with _MEMORY_COMMIT_LIFECYCLE_LOCK:
+            _BACKGROUND_MEMORY_COMMITS.discard(completed)
         try:
             completed.result()
         except asyncio.CancelledError:
@@ -2224,6 +2694,219 @@ def _track_background_memory_commit(task: asyncio.Task) -> None:
             )
 
     task.add_done_callback(on_done)
+
+
+async def shutdown_memory_commits(
+    *,
+    timeout_seconds: float | None = None,
+    persist_fn: Callable[[], Awaitable[bool]] | None = None,
+    snapshot_path_override: str | None = None,
+) -> bool:
+    """Close commit admission, wait for started commits, and flush final snapshot safely.
+
+    If in-flight or background commits do not finish within the bounded timeout:
+    - Do NOT overwrite the last reliable snapshot file on disk.
+    - Persist recoverable pending commit specs to the sidecar file (local mode only).
+    - Raise ``MemoryShutdownTimeoutError`` so shutdown explicitly reports incompleteness.
+    """
+    global _MEMORY_COMMITS_ACCEPTING
+    import services.memory_persist as memory_persist
+
+    if timeout_seconds is None:
+        raw_env = os.getenv(_MEMORY_COMMIT_SHUTDOWN_DRAIN_TIMEOUT_ENV)
+        if raw_env is not None and raw_env.strip():
+            timeout = _positive_float_environment(
+                _MEMORY_COMMIT_SHUTDOWN_DRAIN_TIMEOUT_ENV,
+                _MEMORY_COMMIT_SHUTDOWN_DRAIN_TIMEOUT_SECONDS,
+            )
+        else:
+            timeout = float(_MEMORY_COMMIT_SHUTDOWN_DRAIN_TIMEOUT_SECONDS)
+    else:
+        timeout = float(timeout_seconds)
+        if not math.isfinite(timeout) or timeout < 0:
+            raise ValueError("timeout_seconds must be a finite non-negative number")
+
+    with _MEMORY_COMMIT_LIFECYCLE_LOCK:
+        _MEMORY_COMMITS_ACCEPTING = False
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    local_snapshot_mode = not DATABASE_URL and memory_persist._is_inmemory()
+
+    while True:
+        with _MEMORY_COMMIT_LIFECYCLE_LOCK:
+            _prune_finished_commit_tasks_unlocked()
+            active_tasks = [
+                task
+                for task in (
+                    _ACTIVE_MEMORY_COMMITS
+                    | _BACKGROUND_MEMORY_COMMITS
+                    | _BACKGROUND_STORE_IO
+                )
+                if not task.done()
+            ]
+            active_events = [
+                (ev_loop, ev)
+                for ev_loop, ev in _ACTIVE_MEMORY_COMMIT_EVENTS.values()
+                if not ev.is_set()
+            ]
+            still_mutating = bool(_MUTATING_MEMORY_COMMITS)
+
+        if not active_tasks and not active_events and not still_mutating:
+            break
+
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            with _MEMORY_COMMIT_LIFECYCLE_LOCK:
+                _prune_finished_commit_tasks_unlocked()
+                pending_specs = [
+                    copy.deepcopy(spec)
+                    for spec in _ACTIVE_MEMORY_COMMIT_SPECS.values()
+                ]
+                pending_count = max(
+                    len(pending_specs),
+                    len(
+                        {
+                            t
+                            for t in (
+                                _ACTIVE_MEMORY_COMMITS
+                                | _BACKGROUND_MEMORY_COMMITS
+                                | _BACKGROUND_STORE_IO
+                            )
+                            if not t.done()
+                        }
+                    )
+                    + sum(
+                        1
+                        for _, ev in _ACTIVE_MEMORY_COMMIT_EVENTS.values()
+                        if not ev.is_set()
+                    ),
+                )
+            pending_path: str | None = None
+            if local_snapshot_mode and pending_specs:
+                pending_path = await asyncio.to_thread(
+                    memory_persist.save_pending_commits,
+                    pending_specs,
+                    snapshot_path_override,
+                )
+            logger.error(
+                "[memory] shutdown commit drain timed out after %.3fs; "
+                "pending_count=%d recoverable_specs=%d snapshot_preserved=True",
+                timeout,
+                pending_count,
+                len(pending_specs),
+            )
+            raise MemoryShutdownTimeoutError(
+                f"Timed out after {timeout:g}s waiting for {pending_count} learner-memory "
+                "commit(s) to finish before shutdown; last reliable snapshot was preserved",
+                pending_count=pending_count,
+                pending_commits=pending_specs,
+                pending_path=pending_path,
+                snapshot_preserved=True,
+            )
+
+        same_loop_tasks = [task for task in active_tasks if task.get_loop() is loop]
+        event_waiters = [
+            asyncio.create_task(ev.wait())
+            for ev_loop, ev in active_events
+            if ev_loop is loop
+        ]
+        wait_targets: list[asyncio.Task] = [*same_loop_tasks, *event_waiters]
+
+        if wait_targets:
+            has_cross_loop = (
+                len(same_loop_tasks) < len(active_tasks)
+                or len(event_waiters) < len(active_events)
+            )
+            wait_slice = min(remaining, 0.05) if has_cross_loop else remaining
+            try:
+                await asyncio.wait(
+                    wait_targets,
+                    timeout=wait_slice,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                for waiter in event_waiters:
+                    if not waiter.done():
+                        waiter.cancel()
+                if event_waiters:
+                    await asyncio.gather(*event_waiters, return_exceptions=True)
+        else:
+            await asyncio.sleep(min(0.01, remaining))
+
+    if persist_fn is not None:
+        snapshot_written = await persist_fn()
+    else:
+        snapshot_written = await memory_persist.persist_snapshot(snapshot_path_override)
+
+    if local_snapshot_mode and not snapshot_written:
+        raise RuntimeError("learner-memory final snapshot was not persisted")
+    return bool(snapshot_written)
+
+
+async def recover_pending_memory_commits(path: str | None = None) -> int:
+    """Replay recoverable pending commits saved on a previous timed-out shutdown."""
+    import services.memory_persist as memory_persist
+    from models.session import QuestionProvenanceSidecar
+
+    if DATABASE_URL or not memory_persist._is_inmemory():
+        return 0
+    pending = await asyncio.to_thread(memory_persist.load_pending_commits, path)
+    if not pending:
+        return 0
+
+    recovered = 0
+    for spec in pending:
+        kind = spec.get("kind")
+        if kind == "learning_memory":
+            report = GradingReport.model_validate(spec["report"])
+            raw_questions = spec.get("questions")
+            questions = (
+                [Question.model_validate(item) for item in raw_questions]
+                if raw_questions is not None
+                else None
+            )
+            raw_prov = spec.get("question_provenance")
+            provenance = (
+                QuestionProvenanceSidecar.model_validate(raw_prov)
+                if raw_prov is not None
+                else None
+            )
+            await commit_learning_memory(
+                str(spec["user_id"]),
+                report,
+                str(spec["document_id"]),
+                questions=questions,
+                session_origin=str(spec.get("session_origin") or "standard"),
+                question_provenance=provenance,
+            )
+            recovered += 1
+        elif kind == "tool_grade_event":
+            await commit_tool_grade_event(
+                user_id=str(spec["user_id"]),
+                document_id=str(spec["document_id"]),
+                score=float(spec["score"]),
+                gaps=list(spec.get("gaps") or []),
+                event_id=str(spec["event_id"]),
+                grade_digest=str(spec["grade_digest"]),
+                observed_at=str(spec["observed_at"]),
+                logical_session_id=str(spec["logical_session_id"]),
+                grade_call_id=str(spec["grade_call_id"]),
+            )
+            recovered += 1
+        else:
+            raise memory_persist.SnapshotIntegrityError(
+                "unsupported_pending_commit_kind",
+                f"unsupported pending memory commit kind: {kind!r}",
+            )
+
+    if path is not None:
+        persisted = await memory_persist.persist_snapshot(path)
+        if not persisted:
+            raise RuntimeError("recovered learner-memory snapshot was not persisted")
+
+    await asyncio.to_thread(memory_persist.clear_pending_commits, path)
+    return recovered
 
 
 async def commit_learning_memory(
@@ -2244,67 +2927,86 @@ async def commit_learning_memory(
     """
     from services.srs import apply_session_review_observations
 
+    commit_id = f"lc_{uuid.uuid4().hex}"
+    pending_spec = _serialize_learning_memory_commit_spec(
+        commit_id=commit_id,
+        user_id=user_id,
+        report=report,
+        document_id=document_id,
+        questions=questions,
+        session_origin=session_origin,
+        question_provenance=question_provenance,
+    )
+    mutating_token = object()
+
     async def operation() -> None:
-        await write_episodic_memory(
-            user_id,
-            report,
-            document_id,
-            questions=questions,
-            session_origin=session_origin,
-            question_provenance=question_provenance,
-        )
-        retained_source = await _run_store_io(
-            lambda: _check_learning_report_sync(
+        try:
+            await write_episodic_memory(
                 user_id,
                 report,
                 document_id,
-                questions,
-                check_questions=True,
+                questions=questions,
                 session_origin=session_origin,
                 question_provenance=question_provenance,
-            ),
-            operation_name="check_learning_report",
-        )
-        await update_semantic_memory(user_id, report, document_id)
-        if (
-            retained_source is not None
-            and retained_source.get("review_observations_version") is not None
-        ):
-            observations = list(retained_source.get("review_observations") or [])
-            if observations:
-                await apply_session_review_observations(
+            )
+            retained_source = await _run_store_io(
+                lambda: _check_learning_report_sync(
                     user_id,
-                    report.session_id,
-                    observations,
+                    report,
+                    document_id,
+                    questions,
+                    check_questions=True,
+                    session_origin=session_origin,
+                    question_provenance=question_provenance,
+                ),
+                operation_name="check_learning_report",
+            )
+            await update_semantic_memory(user_id, report, document_id)
+            if (
+                retained_source is not None
+                and retained_source.get("review_observations_version") is not None
+            ):
+                observations = list(retained_source.get("review_observations") or [])
+                if observations:
+                    await apply_session_review_observations(
+                        user_id,
+                        report.session_id,
+                        observations,
+                        persist=False,
+                    )
+            question_types = {q.type for q in questions or []}
+            try:
+                await consolidate_session_extras(
+                    user_id, report, document_id,
+                    question_type=next(iter(question_types)) if len(question_types) == 1 else None,
+                    session_id=report.session_id,
                     persist=False,
                 )
-        question_types = {q.type for q in questions or []}
-        try:
-            await consolidate_session_extras(
-                user_id, report, document_id,
-                question_type=next(iter(question_types)) if len(question_types) == 1 else None,
-                session_id=report.session_id,
-                persist=False,
-            )
-        except Exception as exc:
-            logger.warning(
-                "learner-memory optional consolidation failed: error_type=%s",
-                type(exc).__name__,
-            )
-        if after_write is not None:
-            try:
-                await after_write()
             except Exception as exc:
                 logger.warning(
-                    "learner-memory optional audit write failed: error_type=%s",
+                    "learner-memory optional consolidation failed: error_type=%s",
                     type(exc).__name__,
                 )
-        await maybe_archive_session_briefs(user_id)
+            if after_write is not None:
+                try:
+                    await after_write()
+                except Exception as exc:
+                    logger.warning(
+                        "learner-memory optional audit write failed: error_type=%s",
+                        type(exc).__name__,
+                    )
+            await maybe_archive_session_briefs(user_id)
+        finally:
+            _mark_memory_commit_mutating(mutating_token, False)
         await ensure_durable_memory_persistence()
         if on_core_written is not None:
             on_core_written()
 
-    await _complete_memory_commit(operation())
+    await _complete_memory_commit(
+        operation,
+        mutating_token=mutating_token,
+        pending_spec=pending_spec,
+    )
 
 
 async def consolidate_session_extras(user_id: str, report: GradingReport, document_id: str,

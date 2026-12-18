@@ -66,6 +66,14 @@ function normalizeStandardRequest(value) {
     || value.count > 10
     || !['easy', 'medium', 'hard'].includes(value.difficulty)
     || !['choice', 'true_false', 'short_answer'].includes(value.type)
+    || (
+      value.difficulty_explicit != null
+      && typeof value.difficulty_explicit !== 'boolean'
+    )
+    || (
+      value.type_explicit != null
+      && typeof value.type_explicit !== 'boolean'
+    )
     || !boundedText(value.user_id, 128)
     || (value.learning_path_source != null && !source)
   ) {
@@ -78,10 +86,18 @@ function normalizeStandardRequest(value) {
     count: value.count,
     difficulty: value.difficulty,
     type: value.type,
+    ...(typeof value.difficulty_explicit === 'boolean'
+      ? { difficulty_explicit: value.difficulty_explicit }
+      : {}),
+    ...(typeof value.type_explicit === 'boolean'
+      ? { type_explicit: value.type_explicit }
+      : {}),
     user_id: value.user_id.trim(),
     ...(source ? { learning_path_source: source } : {}),
   }
 }
+
+const DUE_TARGET_ID_PATTERN = /^due_[0-9a-f]{32}$/u
 
 function normalizeWrongQuestionRequest(value) {
   if (
@@ -91,10 +107,18 @@ function normalizeWrongQuestionRequest(value) {
   ) {
     return null
   }
+  const rawTarget = value.due_target_id
+  if (
+    rawTarget != null
+    && (typeof rawTarget !== 'string' || !DUE_TARGET_ID_PATTERN.test(rawTarget))
+  ) {
+    return null
+  }
 
   return {
     document_id: value.document_id.trim(),
     user_id: value.user_id.trim(),
+    ...(rawTarget ? { due_target_id: rawTarget } : {}),
   }
 }
 
@@ -240,12 +264,17 @@ export function createWrongQuestionQuizRecovery(
   documentId,
   idempotencyKey,
   userId = 'default_user',
+  dueTargetId = null,
 ) {
   return normalizeQuizRecovery({
     schema_version: SCHEMA_VERSION,
     intent: {
       kind: 'wrong_question',
-      request: { document_id: documentId, user_id: userId },
+      request: {
+        document_id: documentId,
+        user_id: userId,
+        ...(dueTargetId ? { due_target_id: dueTargetId } : {}),
+      },
     },
     launch_id: null,
     launch_preset: null,

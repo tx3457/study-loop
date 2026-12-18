@@ -3,14 +3,6 @@ Learning Path 多阶段流水线
 
 4 阶段流水线 + 可选 critique-revise：
   brief_extraction → explore → compress → synthesize → (critique → revise)?
-
-每个阶段都是纯函数：方便单测 + LangGraph 节点直接复用。
-
-设计目标：
-  - 解决长文档塞 LLM 爆 context 的硬伤（compress 阶段）
-  - brief 改写让 synthesize 输入稳定
-  - explore 并行多 query RAG sweep
-  - critique-revise 为规划结果增加质量门
 """
 
 import asyncio

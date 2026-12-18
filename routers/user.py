@@ -4,6 +4,12 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 
 from services.auth import require_own_subject, require_user_id
+from services.concept_identity import (
+    ConceptIdentityError,
+    list_confirmed_aliases,
+    register_confirmed_alias,
+    remove_confirmed_alias,
+)
 from services.idempotency import normalize_idempotency_key
 from services.learner_preferences import (
     build_memory_overview,
@@ -12,7 +18,11 @@ from services.learner_preferences import (
     update_declared_preferences,
     update_memory_controls,
 )
-from services.learning_strategy import build_next_step_plan, skip_plan_item
+from services.learning_strategy import (
+    build_next_step_plan,
+    replay_user_learning_strategy,
+    skip_plan_item,
+)
 from services.memory import get_user_profile, get_user_sessions
 from services.srs import get_due_review_items
 from services.vectorstore import NotFoundError, ensure_document_available
@@ -229,3 +239,94 @@ async def skip_next_step_plan_item(
         item_id=req.item_id,
         document_id=req.document_id,
     )
+
+
+@router.get("/{user_id}/memory/strategy-replay")
+async def get_strategy_replay(
+    user_id: str,
+    document_id: str | None = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    subject: str = Depends(require_user_id),
+):
+    """只读观察版教学策略回放（基于用户自己的真实决策与已验证作答，不改变当前教学）。"""
+    user_id = require_own_subject(user_id, subject)
+    if document_id is not None:
+        await _verify_owned_document(document_id, user_id)
+    return await replay_user_learning_strategy(
+        user_id,
+        document_id=document_id,
+        limit=limit,
+    )
+
+
+class ConfirmedConceptAliasRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    document_id: str = Field(min_length=1, max_length=512)
+    canonical_name: str = Field(min_length=1, max_length=200)
+    alias_text: str = Field(min_length=1, max_length=200)
+
+
+@router.get("/{user_id}/memory/concepts/aliases")
+async def get_confirmed_concept_aliases(
+    user_id: str,
+    document_id: str | None = None,
+    subject: str = Depends(require_user_id),
+):
+    """查看本人文档的已确认知识点别名映射。"""
+    user_id = require_own_subject(user_id, subject)
+    if document_id is not None:
+        clean_doc = document_id.strip()
+        if not clean_doc:
+            raise HTTPException(status_code=400, detail="document_id 不能为空")
+        await _verify_owned_document(clean_doc, user_id)
+        document_id = clean_doc
+    items = await list_confirmed_aliases(user_id, document_id=document_id)
+    return {"items": items, "total": len(items)}
+
+
+@router.post("/{user_id}/memory/concepts/aliases")
+async def create_confirmed_concept_alias(
+    user_id: str,
+    req: ConfirmedConceptAliasRequest,
+    subject: str = Depends(require_user_id),
+):
+    """在本人文档内注册已确认的知识点别名（不修改原始学习事件，支持拆分恢复）。"""
+    user_id = require_own_subject(user_id, subject)
+    clean_doc = req.document_id.strip()
+    if not clean_doc:
+        raise HTTPException(status_code=400, detail="document_id 不能为空")
+    await _verify_owned_document(clean_doc, user_id)
+    try:
+        return await register_confirmed_alias(
+            user_id,
+            document_id=clean_doc,
+            canonical_name=req.canonical_name,
+            alias_text=req.alias_text,
+        )
+    except ConceptIdentityError as exc:
+        raise HTTPException(status_code=400, detail=exc.detail) from None
+
+
+@router.delete("/{user_id}/memory/concepts/aliases")
+async def delete_confirmed_concept_alias(
+    user_id: str,
+    document_id: str = Query(min_length=1, max_length=512),
+    alias_text: str = Query(min_length=1, max_length=200),
+    subject: str = Depends(require_user_id),
+):
+    """撤销本人文档内的已确认知识点别名，恢复原知识点独立状态。"""
+    user_id = require_own_subject(user_id, subject)
+    clean_doc = document_id.strip()
+    if not clean_doc:
+        raise HTTPException(status_code=400, detail="document_id 不能为空")
+    await _verify_owned_document(clean_doc, user_id)
+    try:
+        return await remove_confirmed_alias(
+            user_id,
+            document_id=clean_doc,
+            alias_text=alias_text,
+        )
+    except ConceptIdentityError as exc:
+        status = 404 if exc.code in {"alias_not_found", "concept_not_found"} else 400
+        raise HTTPException(status_code=status, detail=exc.detail) from None

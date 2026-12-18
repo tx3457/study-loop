@@ -97,9 +97,11 @@ os.environ["LANGFUSE_SECRET_KEY"] = ""
 @pytest.fixture(autouse=True)
 def _open_vectorstore_lifecycle_for_each_test():
     """Tests that call services directly emulate application startup ownership."""
+    from services.memory import _reset_memory_commit_lifecycle_for_tests
     from services.vectorstore import start_vectorstore_io
 
     start_vectorstore_io()
+    _reset_memory_commit_lifecycle_for_tests()
     yield
 
 

@@ -23,8 +23,9 @@ import os
 import tempfile
 import threading
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from langgraph.store.memory import InMemoryStore
 
@@ -32,6 +33,7 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_PATH = str(Path(__file__).parent.parent / ".memory_snapshot.json")
 _SNAPSHOT_VERSION = 1
+_PENDING_COMMITS_VERSION = 1
 _SNAPSHOT_LOCK = threading.Lock()
 _PAGE_SIZE = 100
 
@@ -100,9 +102,20 @@ def _save_snapshot_unlocked(path: str | None = None) -> bool:
     # 确保 load_snapshot 发布新 Store 后始终访问最新实例。
     import services.memory as memory
 
+    if memory.has_incomplete_memory_commits():
+        logger.warning(
+            "[memory_persist] skipped snapshot while learner-memory commit is mid-flight"
+        )
+        return False
+
     path = path or snapshot_path()
     try:
         with memory._STORE_LOCK:
+            if memory.has_incomplete_memory_commits():
+                logger.warning(
+                    "[memory_persist] skipped snapshot while learner-memory commit is mid-flight"
+                )
+                return False
             current_store = memory.store
             items: list[dict] = []
             for ns in _all_namespaces(current_store):
@@ -114,6 +127,11 @@ def _save_snapshot_unlocked(path: str | None = None) -> bool:
                             "value": copy.deepcopy(it.value),
                         }
                     )
+            if memory.has_incomplete_memory_commits():
+                logger.warning(
+                    "[memory_persist] aborted snapshot because a commit was active during dump"
+                )
+                return False
         # 值在写入 Store 时也会 deepcopy；拿到独立副本后即可释放锁，避免
         # JSON 编码大快照时阻塞事件循环里的下一次记忆写入。
         serialized = json.dumps(
@@ -311,3 +329,174 @@ def load_snapshot_detailed(path: str | None = None) -> SnapshotLoadResult:
 def load_snapshot(path: str | None = None) -> int:
     """启动时从 JSON 完整校验并原子回灌 InMemoryStore；坏快照抛出 SnapshotIntegrityError。"""
     return load_snapshot_detailed(path).item_count
+
+
+def pending_commits_path(path: str | None = None) -> str:
+    """Return the sidecar path used to record timed-out shutdown pending commits."""
+    base = path or snapshot_path()
+    return f"{base}.pending.json"
+
+
+def _validate_pending_commits_payload(payload: object) -> list[dict[str, Any]]:
+    if not isinstance(payload, dict):
+        raise SnapshotIntegrityError(
+            "invalid_pending_payload_type",
+            "pending memory commits root must be a JSON object",
+        )
+    version = payload.get("version")
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise SnapshotIntegrityError(
+            "invalid_pending_version_type",
+            "pending memory commits version must be a strict integer",
+        )
+    if version != _PENDING_COMMITS_VERSION:
+        raise SnapshotIntegrityError(
+            "unsupported_pending_version",
+            f"unsupported pending memory commits version: {version}",
+        )
+    raw_commits = payload.get("pending_commits")
+    if not isinstance(raw_commits, list):
+        raise SnapshotIntegrityError(
+            "invalid_pending_commits_type",
+            "pending_commits must be a list",
+        )
+
+    validated: list[dict[str, Any]] = []
+    for index, item in enumerate(raw_commits):
+        if not isinstance(item, dict):
+            raise SnapshotIntegrityError(
+                "invalid_pending_commit_item",
+                f"pending commit at index {index} must be an object",
+            )
+        kind = item.get("kind")
+        user_id = item.get("user_id")
+        document_id = item.get("document_id")
+        if (
+            kind not in {"learning_memory", "tool_grade_event"}
+            or not isinstance(user_id, str)
+            or not user_id.strip()
+            or not isinstance(document_id, str)
+            or not document_id.strip()
+        ):
+            raise SnapshotIntegrityError(
+                "invalid_pending_commit_fields",
+                f"pending commit at index {index} has invalid metadata",
+            )
+        if kind == "learning_memory" and not isinstance(item.get("report"), dict):
+            raise SnapshotIntegrityError(
+                "invalid_pending_learning_report",
+                f"pending learning_memory commit at index {index} requires a report object",
+            )
+        if kind == "tool_grade_event" and (
+            not isinstance(item.get("event_id"), str) or not str(item.get("event_id")).strip()
+        ):
+            raise SnapshotIntegrityError(
+                "invalid_pending_tool_grade_event",
+                f"pending tool_grade_event commit at index {index} requires an event_id",
+            )
+        validated.append(copy.deepcopy(item))
+    return validated
+
+
+def _pending_commit_dedupe_key(spec: dict[str, Any]) -> tuple[str, str]:
+    kind = str(spec.get("kind") or "")
+    if kind == "learning_memory":
+        ident = str(spec.get("session_id") or spec.get("commit_id") or "")
+    else:
+        ident = str(spec.get("event_id") or spec.get("commit_id") or "")
+    return kind, ident
+
+
+def _load_pending_commits_unlocked(target: str) -> list[dict[str, Any]]:
+    if not os.path.exists(target):
+        return []
+    try:
+        with open(target, encoding="utf-8") as handle:
+            raw_text = handle.read()
+    except OSError as exc:
+        raise SnapshotIntegrityError(
+            "pending_io_error",
+            "failed to read pending memory commits sidecar",
+        ) from exc
+    except UnicodeDecodeError as exc:
+        raise SnapshotIntegrityError(
+            "pending_invalid_encoding",
+            "pending memory commits sidecar is not valid UTF-8",
+        ) from exc
+    try:
+        payload = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise SnapshotIntegrityError(
+            "pending_invalid_json",
+            "pending memory commits sidecar is not valid JSON",
+        ) from exc
+    return _validate_pending_commits_payload(payload)
+
+
+def save_pending_commits(
+    pending_commits: list[dict[str, Any]],
+    path: str | None = None,
+) -> str | None:
+    """Atomically save timed-out pending commits alongside (never over) the snapshot."""
+    if not _is_inmemory() or not pending_commits:
+        return None
+    target = pending_commits_path(path)
+    with _SNAPSHOT_LOCK:
+        merged_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+        try:
+            existing = _load_pending_commits_unlocked(target)
+        except SnapshotIntegrityError as exc:
+            logger.warning(
+                "[memory_persist] existing pending commits sidecar unreadable; overwriting with fresh pending entries reason=%s",
+                exc.reason,
+            )
+            existing = []
+        for entry in existing:
+            merged_by_key[_pending_commit_dedupe_key(entry)] = entry
+        for entry in pending_commits:
+            if isinstance(entry, dict):
+                merged_by_key[_pending_commit_dedupe_key(entry)] = copy.deepcopy(entry)
+        merged = list(merged_by_key.values())
+        payload = {
+            "version": _PENDING_COMMITS_VERSION,
+            "timed_out_at": datetime.now(timezone.utc).isoformat(),
+            "snapshot_preserved": True,
+            "pending_commits": merged,
+        }
+        serialized = json.dumps(payload, ensure_ascii=False)
+        directory = os.path.dirname(target) or "."
+        os.makedirs(directory, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=directory, prefix=".mempend_", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(serialized)
+            os.replace(tmp, target)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        logger.warning(
+            "[memory_persist] saved pending shutdown commits count=%d",
+            len(merged),
+        )
+        return target
+
+
+def load_pending_commits(path: str | None = None) -> list[dict[str, Any]]:
+    """Load and validate any pending shutdown commits sidecar in local mode."""
+    if not _is_inmemory():
+        return []
+    target = pending_commits_path(path)
+    with _SNAPSHOT_LOCK:
+        return _load_pending_commits_unlocked(target)
+
+
+def clear_pending_commits(path: str | None = None) -> bool:
+    """Remove the pending shutdown commits sidecar once recovery has persisted."""
+    if not _is_inmemory():
+        return False
+    target = pending_commits_path(path)
+    with _SNAPSHOT_LOCK:
+        if os.path.exists(target):
+            os.remove(target)
+            return True
+        return False

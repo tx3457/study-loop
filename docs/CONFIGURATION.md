@@ -352,6 +352,21 @@ summary checkpoints separately from learner profiles and agent pause snapshots:
   background messages (never `system`), and are saved via independent CAS without ever
   rolling back committed raw turns.
 
+## Learner memory recovery and chat ownership
+
+The local learner store waits up to `MEMORY_COMMIT_SHUTDOWN_DRAIN_TIMEOUT_SECONDS`
+(default 15 seconds) for active commits on shutdown. A timeout reports failure
+and preserves the previous snapshot. Recoverable unfinished learning and grading
+operations are recorded in `<MEMORY_SNAPSHOT_PATH>.pending.json`. Keep this
+file private alongside the snapshot. Startup replays pending operations and
+removes the recovery file after persistence succeeds. This mechanism covers
+orderly shutdown. Abrupt process termination can still lose unsaved work.
+
+For plain chat, `CHAT_HISTORY_LEASE_SECONDS` defaults to 120 seconds. Completion
+checks ownership and the expiration time after taking the conversation lock.
+An expired owner cannot commit, even if nobody has taken over. A completed
+request remains replayable with its original idempotency key.
+
 ## Context budget control
 
 Context budget control is opt-in and defaults to `CONTEXT_CONTROL_MODE=off` so

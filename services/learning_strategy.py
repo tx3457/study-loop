@@ -26,6 +26,7 @@ from typing import Any
 import services.learner_preferences as lp
 import services.memory as memory
 import services.srs as srs
+from services.concept_identity import resolve_confirmed_point
 
 STRATEGY_RULE_VERSION = "strategy_replay_v1"
 STRATEGY_PLAN_SKIPS_BANK = "strategy_plan_skips"
@@ -145,14 +146,21 @@ def replay_learning_strategy(
         qtype = str(dec.get("question_type") or "")
         diff = str(dec.get("difficulty") or "")
 
+        dec_session_id = str(dec.get("source_session_id") or dec.get("session_id") or "")
+        trackable = bool(doc_id and concept)
+
         # Strictly visible prior history: ONLY observations strictly BEFORE dec_ts for same (doc, concept)
-        prior_same_point = [
-            obs
-            for obs in dedup_obs
-            if str(obs.get("document_id") or "") == doc_id
-            and _norm_text(obs.get("concept")) == concept
-            and str(obs.get("timestamp") or "") < dec_ts
-        ]
+        prior_same_point = (
+            [
+                obs
+                for obs in dedup_obs
+                if str(obs.get("document_id") or "") == doc_id
+                and _norm_text(obs.get("concept")) == concept
+                and str(obs.get("timestamp") or "") < dec_ts
+            ]
+            if trackable
+            else []
+        )
         prior_scores = [
             float(obs["score"])
             for obs in prior_same_point
@@ -170,16 +178,26 @@ def replay_learning_strategy(
             "last_score": prior_scores[-1] if prior_scores else None,
         }
 
-        # Next same-point outcome: earliest observation strictly AFTER dec_ts for same (doc, concept)
-        next_same_point = next(
-            (
-                obs
-                for obs in dedup_obs
-                if str(obs.get("document_id") or "") == doc_id
-                and _norm_text(obs.get("concept")) == concept
-                and str(obs.get("timestamp") or "") > dec_ts
-            ),
-            None,
+        # Next same-point outcome: earliest observation strictly AFTER dec_ts for same (doc, concept),
+        # never matching an observation from the same session as the decision itself.
+        next_same_point = (
+            next(
+                (
+                    obs
+                    for obs in dedup_obs
+                    if str(obs.get("document_id") or "") == doc_id
+                    and _norm_text(obs.get("concept")) == concept
+                    and str(obs.get("timestamp") or "") > dec_ts
+                    and (
+                        not dec_session_id
+                        or str(obs.get("source_session_id") or obs.get("session_id") or "")
+                        != dec_session_id
+                    )
+                ),
+                None,
+            )
+            if trackable
+            else None
         )
         if next_same_point is None:
             outcome_status = "unknown"
@@ -217,7 +235,6 @@ def replay_learning_strategy(
                     diff_buckets[diff]["hit_num"] += 1
 
         # Trackable decision for follow-up retest coverage (requires document_id + concept)
-        trackable = bool(doc_id and concept)
         if trackable:
             cov_den += 1
             if outcome_status != "unknown":
@@ -274,6 +291,291 @@ def replay_learning_strategy(
             },
         },
     }
+
+
+def _difficulty_label(raw_difficulty: Any, raw_score: Any) -> str:
+    if isinstance(raw_difficulty, str) and raw_difficulty in _KNOWN_DIFFICULTIES:
+        return raw_difficulty
+    if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool):
+        if raw_score <= 0.35:
+            return "easy"
+        if raw_score >= 0.65:
+            return "hard"
+        return "medium"
+    return ""
+
+
+def _map_decision_strategy(raw: dict[str, Any]) -> str:
+    explicit = raw.get("strategy")
+    if isinstance(explicit, str) and explicit in STRATEGY_ENUM:
+        return explicit
+    source = str(raw.get("source") or raw.get("decision") or "").strip()
+    mapping = {
+        "personalization_paused": "personalization_paused",
+        "cold_start": "cold_start_diagnose",
+        "remediate": "remediate_error",
+        "advance": "advance_difficulty",
+        "due_review": "due_review",
+    }
+    return mapping.get(source, "consolidate_practice")
+
+
+def _fallback_decision_id(raw: dict[str, Any]) -> str:
+    payload = json.dumps(
+        [
+            str(raw.get("agent") or ""),
+            str(raw.get("document_id") or ""),
+            str(raw.get("timestamp") or ""),
+            str(raw.get("session_id") or ""),
+            raw.get("turn"),
+            str(raw.get("rationale") or ""),
+        ],
+        ensure_ascii=False,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return f"dec_{hashlib.sha256(payload.encode('utf-8')).hexdigest()[:16]}"
+
+
+def _confirmed_concept(controls: dict, document_id: str | None, raw: object) -> str:
+    _, name = resolve_confirmed_point(
+        controls.get("_concept_state"), document_id=document_id, point=_norm_text(raw)
+    )
+    return name
+
+
+def _decision_record_to_replay_input(
+    raw: dict[str, Any],
+    *,
+    controls: dict[str, Any],
+) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    agent = str(raw.get("agent") or "")
+    if agent == "adapt_writer":
+        return None
+    if not (
+        agent in {"adapt_reader", "adaptive_loop"}
+        or raw.get("strategy") in STRATEGY_ENUM
+        or raw.get("decision")
+    ):
+        return None
+
+    doc_id = str(raw.get("document_id") or "")
+    raw_targets = raw.get("eligible_targets")
+    if not isinstance(raw_targets, list):
+        raw_targets = raw.get("target_weak_points")
+    normalized_targets = (
+        list(dict.fromkeys(_confirmed_concept(controls, doc_id, t) for t in raw_targets if _norm_text(t)))
+        if isinstance(raw_targets, list)
+        else []
+    )
+    eligible_targets = [
+        t for t in normalized_targets if not lp.is_weak_point_ignored(controls, doc_id, t)
+    ]
+
+    # Only assign concept when explicitly recorded or unambiguously single-target.
+    concept = _confirmed_concept(controls, doc_id, raw.get("concept"))
+    if not concept and len(normalized_targets) == 1:
+        concept = normalized_targets[0]
+    if concept and lp.is_weak_point_ignored(controls, doc_id, concept):
+        return None
+
+    qtype = raw.get("question_type")
+    if qtype not in _KNOWN_QUESTION_TYPES:
+        qtype = ""
+
+    item: dict[str, Any] = {
+        "decision_id": str(raw.get("decision_id") or _fallback_decision_id(raw)),
+        "timestamp": str(raw.get("timestamp") or raw.get("created_at") or ""),
+        "strategy": _map_decision_strategy(raw),
+        "trigger_reason": str(raw.get("trigger_reason") or raw.get("rationale") or ""),
+        "document_id": doc_id,
+        "concept": concept,
+        "eligible_targets": eligible_targets,
+        "question_type": qtype,
+        "difficulty": _difficulty_label(raw.get("difficulty"), raw.get("difficulty_score")),
+        "source_agent": agent or "unknown",
+        "source_session_id": raw.get("session_id"),
+    }
+    actual_concept = _confirmed_concept(controls, doc_id, raw.get("actual_question_concept"))
+    if actual_concept:
+        item["actual_question_concept"] = actual_concept
+    return item
+
+
+def _session_briefs_to_replay_observations(
+    briefs: Sequence[dict[str, Any]],
+    *,
+    controls: dict[str, Any],
+    paused_docs: set[str],
+) -> list[dict[str, Any]]:
+    observations: list[dict[str, Any]] = []
+    for brief in briefs:
+        if not isinstance(brief, dict) or brief.get("type") == "archive":
+            continue
+        doc_id = str(brief.get("document_id") or "")
+        if doc_id in paused_docs:
+            continue
+        session_id = str(brief.get("session_id") or "")
+        brief_ts = str(brief.get("timestamp") or brief.get("date") or "")
+        qtype = brief.get("question_type")
+        if qtype not in _KNOWN_QUESTION_TYPES:
+            qtype = ""
+        raw_rate = brief.get("correct_rate")
+        single_q_score = (
+            float(raw_rate)
+            if brief.get("total_questions") == 1
+            and isinstance(raw_rate, (int, float))
+            and not isinstance(raw_rate, bool)
+            else None
+        )
+
+        raw_review_obs = brief.get("review_observations")
+        if isinstance(raw_review_obs, list):
+            for idx, obs in enumerate(raw_review_obs):
+                if not isinstance(obs, dict):
+                    continue
+                obs_doc = str(obs.get("document_id") or doc_id)
+                if obs_doc != doc_id:
+                    continue
+                point = _confirmed_concept(controls, obs_doc, obs.get("point"))
+                if (
+                    not point
+                    or obs_doc in paused_docs
+                    or lp.is_weak_point_ignored(controls, obs_doc, point)
+                ):
+                    continue
+                obs_key = str(obs.get("schedule_key") or point)
+                obs_id = f"{session_id}:{obs.get('min_question_index', idx)}:{obs_key}"
+                observations.append(
+                    {
+                        "observation_id": obs_id,
+                        "timestamp": str(obs.get("observed_at") or brief_ts),
+                        "document_id": obs_doc,
+                        "concept": point,
+                        "question_type": qtype,
+                        "passed": bool(obs.get("passed")),
+                        "score": single_q_score,
+                        "source_session_id": session_id,
+                        "source_kind": "review_observation",
+                    }
+                )
+        else:
+            # Legacy pre-Stage-C brief: only factual wrong-answer gaps, never fabricated passes.
+            seen_gaps: set[str] = set()
+            for idx, raw_gap in enumerate(brief.get("knowledge_gaps") or []):
+                point = _confirmed_concept(controls, doc_id, raw_gap)
+                if (
+                    not point
+                    or point in seen_gaps
+                    or lp.is_weak_point_ignored(controls, doc_id, point)
+                ):
+                    continue
+                seen_gaps.add(point)
+                observations.append(
+                    {
+                        "observation_id": f"{session_id}:legacy_gap:{idx}:{point}",
+                        "timestamp": brief_ts,
+                        "document_id": doc_id,
+                        "concept": point,
+                        "question_type": qtype,
+                        "passed": False,
+                        "score": None,
+                        "source_session_id": session_id,
+                        "source_kind": "legacy_knowledge_gap",
+                    }
+                )
+    return observations
+
+
+async def collect_user_strategy_replay_inputs(
+    user_id: str,
+    *,
+    document_id: str | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Collect sourced, control-filtered replay inputs from a user's real memory banks."""
+    controls, controls_unavailable = await lp.get_memory_controls_fail_closed(user_id)
+    paused = controls_unavailable or (
+        document_id is not None and lp.is_document_personalization_paused(controls, document_id)
+    )
+    if paused:
+        return {
+            "personalization_paused": True,
+            "decisions": [],
+            "observations": [],
+        }
+
+    paused_docs = lp.paused_document_ids(controls)
+    bounded_limit = max(1, min(int(limit), 200))
+    raw_decisions = await memory.list_bank_events(
+        user_id, "decision_log", limit=bounded_limit * 2
+    )
+    decisions: list[dict[str, Any]] = []
+    for raw in raw_decisions:
+        rec_doc = str(raw.get("document_id") or "") if isinstance(raw, dict) else ""
+        if document_id is not None and rec_doc != document_id:
+            continue
+        if rec_doc in paused_docs:
+            continue
+        mapped = _decision_record_to_replay_input(raw, controls=controls)
+        if mapped is not None:
+            decisions.append(mapped)
+        if len(decisions) >= bounded_limit:
+            break
+
+    briefs = await memory.get_session_briefs(
+        user_id,
+        document_id=document_id,
+        limit=max(50, bounded_limit * 2),
+    )
+    observations = _session_briefs_to_replay_observations(
+        briefs,
+        controls=controls,
+        paused_docs=paused_docs,
+    )
+    return {
+        "personalization_paused": False,
+        "decisions": decisions,
+        "observations": observations,
+    }
+
+
+async def replay_user_learning_strategy(
+    user_id: str,
+    *,
+    document_id: str | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Read-only strategy replay over a user's own real decisions and verified observations."""
+    collected = await collect_user_strategy_replay_inputs(
+        user_id,
+        document_id=document_id,
+        limit=limit,
+    )
+    if collected["personalization_paused"]:
+        empty = replay_learning_strategy([], [])
+        empty["document_id"] = document_id
+        empty["personalization_paused"] = True
+        empty["input_provenance"] = {
+            "decision_records": 0,
+            "observation_records": 0,
+            "unmapped_decisions": 0,
+        }
+        return empty
+
+    decisions = collected["decisions"]
+    observations = collected["observations"]
+    result = replay_learning_strategy(decisions, observations)
+    result["document_id"] = document_id
+    result["personalization_paused"] = False
+    result["input_provenance"] = {
+        "decision_records": len(decisions),
+        "observation_records": len(observations),
+        "unmapped_decisions": sum(1 for d in decisions if not d.get("concept")),
+    }
+    return result
 
 
 async def skip_plan_item(
@@ -370,10 +672,10 @@ async def build_next_step_plan(
     all_errors = await memory.list_errors(user_id, document_id=document_id, limit=100)
     err_counts: dict[tuple[str | None, str], int] = {}
     for err in all_errors:
-        if not isinstance(err, dict) or err.get("resolved"):
+        if not isinstance(err, dict) or err.get("resolved") or err.get("resolved_at"):
             continue
-        pt = _norm_text(err.get("knowledge_gap"))
         doc = err.get("document_id") or document_id
+        pt = _confirmed_concept(controls, doc, err.get("knowledge_gap"))
         if not pt or (doc in paused_docs) or lp.is_weak_point_ignored(controls, doc, pt):
             continue
         err_counts[(doc, pt)] = err_counts.get((doc, pt), 0) + 1
@@ -405,7 +707,7 @@ async def build_next_step_plan(
         goal_text = _norm_text(goal_info["value"])
         goal_doc = goal_info.get("document_id") or document_id
         item_id = _make_plan_item_id("learning_goal", goal_doc, goal_text)
-        if item_id not in skipped_ids:
+        if goal_doc not in paused_docs and item_id not in skipped_ids:
             candidates.append(
                 {
                     "item_id": item_id,

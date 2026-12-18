@@ -96,6 +96,68 @@ async def get_concept_identity_state(user_id: str) -> dict[str, Any]:
     return state
 
 
+def get_concept_identity_state_sync(user_id: str) -> dict[str, Any]:
+    state = memory._read_bank_state_sync(user_id, CONCEPT_IDENTITY_BANK)
+    if not isinstance(state, dict):
+        return empty_concept_state()
+    return state
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def resolve_confirmed_point(
+    state: dict[str, Any] | None,
+    *,
+    document_id: str | None,
+    point: str,
+    stem_text: str | None = None,
+) -> tuple[str | None, str]:
+    """Resolve a point to ``(concept_id, canonical_name)`` ONLY when a same-document confirmed alias exists."""
+    clean = (point or "").strip()
+    if not clean or not document_id or not isinstance(state, dict):
+        return None, clean
+    norm = light_normalize_text(clean)
+    if stem_text and is_low_confidence_stem_fallback(norm, stem_text):
+        return None, clean
+    concepts = state.get("concepts") or {}
+    alias_index = state.get("alias_index") or {}
+    cid = alias_index.get(_alias_key(document_id, norm))
+    if cid and cid in concepts:
+        entry = concepts[cid]
+        if isinstance(entry, dict) and entry.get("document_id") == document_id:
+            canonical = light_normalize_text(str(entry.get("canonical_name") or "")) or clean
+            return str(cid), canonical
+    return None, clean
+
+
+def equivalent_point_names(
+    state: dict[str, Any] | None,
+    *,
+    document_id: str | None,
+    point: str,
+) -> set[str]:
+    """Return all confirmed equivalent names for ``(document_id, point)`` (always includes ``point.strip()``)."""
+    clean = (point or "").strip()
+    if not clean:
+        return set()
+    names = {clean}
+    if not document_id or not isinstance(state, dict):
+        return names
+    norm = light_normalize_text(clean)
+    concepts = state.get("concepts") or {}
+    alias_index = state.get("alias_index") or {}
+    cid = alias_index.get(_alias_key(document_id, norm))
+    entry = concepts.get(cid) if cid else None
+    if isinstance(entry, dict) and entry.get("document_id") == document_id:
+        for raw in [entry.get("canonical_name") or "", *(entry.get("aliases") or [])]:
+            alias = light_normalize_text(str(raw))
+            if alias:
+                names.add(alias)
+    return names
+
+
 def resolve_concept_identity(
     state: dict[str, Any] | None,
     *,
@@ -184,6 +246,15 @@ async def register_confirmed_alias(
     clean_alias = light_normalize_text(alias_text)
     if not clean_doc or not clean_canonical or not clean_alias:
         raise ConceptIdentityError("invalid_concept_alias", "document_id, canonical_name, and alias_text are required")
+    if (
+        len(clean_doc) > 512
+        or len(clean_canonical) > 200
+        or len(clean_alias) > 200
+        or _has_control_chars(clean_doc)
+        or _has_control_chars(clean_canonical)
+        or _has_control_chars(clean_alias)
+    ):
+        raise ConceptIdentityError("invalid_concept_alias", "invalid length or control characters in concept alias")
 
     now_iso = _utc_now_iso()
     cid = make_concept_id(user_id, clean_doc, clean_canonical)
@@ -197,9 +268,15 @@ async def register_confirmed_alias(
         entry = dict(concepts.get(cid) or {})
         aliases = list(entry.get("aliases") or [])
         for candidate in (clean_canonical, clean_alias):
+            akey = _alias_key(clean_doc, candidate)
+            prev_cid = alias_index.get(akey)
+            if prev_cid and prev_cid != cid and isinstance(concepts.get(prev_cid), dict):
+                prev_entry = dict(concepts[prev_cid])
+                prev_entry["aliases"] = [a for a in (prev_entry.get("aliases") or []) if a != candidate]
+                concepts[prev_cid] = prev_entry
             if candidate not in aliases:
                 aliases.append(candidate)
-            alias_index[_alias_key(clean_doc, candidate)] = cid
+            alias_index[akey] = cid
 
         entry.update(
             {
@@ -224,6 +301,90 @@ async def register_confirmed_alias(
     result = await memory.mutate_bank_state(user_id, CONCEPT_IDENTITY_BANK, _mutate)
     await memory.ensure_durable_memory_persistence()
     return result
+
+
+async def remove_confirmed_alias(
+    user_id: str,
+    *,
+    document_id: str,
+    alias_text: str,
+) -> dict[str, Any]:
+    """Reversibly remove a confirmed alias in one document without mutating raw learning events."""
+    clean_doc = (document_id or "").strip()
+    clean_alias = light_normalize_text(alias_text)
+    if not clean_doc or not clean_alias or _has_control_chars(clean_doc) or _has_control_chars(clean_alias):
+        raise ConceptIdentityError("invalid_concept_alias", "valid document_id and alias_text are required")
+
+    now_iso = _utc_now_iso()
+
+    def _mutate(current: dict | None) -> tuple[dict, dict[str, Any]]:
+        state = copy.deepcopy(current) if isinstance(current, dict) else empty_concept_state()
+        concepts = dict(state.get("concepts") or {})
+        alias_index = dict(state.get("alias_index") or {})
+        akey = _alias_key(clean_doc, clean_alias)
+        cid = alias_index.get(akey)
+        entry = concepts.get(cid) if cid else None
+        if not isinstance(entry, dict) or entry.get("document_id") != clean_doc:
+            raise ConceptIdentityError("alias_not_found", f"confirmed alias {clean_alias!r} not found")
+
+        new_ver = int(state.get("version", 0)) + 1
+        canonical = light_normalize_text(str(entry.get("canonical_name") or ""))
+        if clean_alias == canonical:
+            for alias in [canonical, *(entry.get("aliases") or [])]:
+                norm_a = light_normalize_text(str(alias))
+                if norm_a:
+                    alias_index.pop(_alias_key(clean_doc, norm_a), None)
+            concepts.pop(cid, None)
+            remaining: list[str] = []
+        else:
+            alias_index.pop(akey, None)
+            remaining = [a for a in (entry.get("aliases") or []) if light_normalize_text(str(a)) != clean_alias]
+            non_canonical = [a for a in remaining if light_normalize_text(str(a)) != canonical]
+            if not non_canonical:
+                if canonical:
+                    alias_index.pop(_alias_key(clean_doc, canonical), None)
+                concepts.pop(cid, None)
+                remaining = []
+            else:
+                entry = dict(entry)
+                entry["aliases"] = remaining
+                entry["version"] = new_ver
+                entry["updated_at"] = now_iso
+                concepts[cid] = entry
+
+        state["version"] = new_ver
+        state["concepts"] = concepts
+        state["alias_index"] = alias_index
+        state["updated_at"] = now_iso
+        return state, {
+            "document_id": clean_doc,
+            "concept_id": cid,
+            "removed_alias": clean_alias,
+            "remaining_aliases": remaining,
+            "version": new_ver,
+        }
+
+    result = await memory.mutate_bank_state(user_id, CONCEPT_IDENTITY_BANK, _mutate)
+    await memory.ensure_durable_memory_persistence()
+    return result
+
+
+async def list_confirmed_aliases(
+    user_id: str,
+    *,
+    document_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """List confirmed per-document concept alias mappings for ``user_id``."""
+    state = await get_concept_identity_state(user_id)
+    concepts = state.get("concepts") or {}
+    items = [
+        copy.deepcopy(entry)
+        for entry in concepts.values()
+        if isinstance(entry, dict)
+        and (document_id is None or entry.get("document_id") == document_id)
+    ]
+    items.sort(key=lambda item: (str(item.get("document_id") or ""), str(item.get("canonical_name") or "")))
+    return items
 
 
 def _validate_observations_for_recompute(observations: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:

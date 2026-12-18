@@ -21,7 +21,7 @@ import routers.chat as chat_router
 import services.context_control as cc
 import services.llm as llm
 from services.autonomous_sessions import AutonomousSessionStore
-from services.tool_registry import tool_registry
+from services.tool_registry import SideEffectAmbiguousError, tool_registry
 from services.vectorstore import DEFAULT_DOCUMENT_OWNER
 
 
@@ -245,12 +245,11 @@ class TestContextOverflowD3(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(r_trunc.json()["code"], "model_output_truncated")
 
     async def test_overflow_recovery_never_reexecutes_write_tool_and_forced_finish_enforces_budget(self):
-        # Autonomous run: Round 0 grade_answer -> Round 1 update_learning_profile (handler runs ONCE!)
-        # -> Round 2 provider overflows on first try, shrinks & succeeds on 2nd try -> write handler count == 1!
+        # A superseded grade is safe to drop. The latest grade and write are not.
         write_tool = tool_registry.get("update_learning_profile")
         write_spy = AsyncMock(return_value='{"status":"ok","mastery":1.0,"weak_points_added":[]}')
         calls = {"round2": 0}
-        round_iter = iter([
+        required_rounds = [
             _ok_resp(
                 tool_calls=[
                     _tc("g1", "grade_answer", {"question": "1+1", "answer": "2", "correct_answer": "2"})
@@ -265,7 +264,11 @@ class TestContextOverflowD3(unittest.IsolatedAsyncioTestCase):
                     )
                 ]
             ),
+        ]
+        old_grade = _ok_resp(tool_calls=[
+            _tc("g0", "grade_answer", {"question": "1+2", "answer": "3", "correct_answer": "3"})
         ])
+        round_iter = iter([old_grade, *required_rounds])
 
         async def dynamic_responses(**kwargs):
             try:
@@ -274,6 +277,12 @@ class TestContextOverflowD3(unittest.IsolatedAsyncioTestCase):
                 calls["round2"] += 1
                 if calls["round2"] == 1:
                     raise _bad_request("maximum context length exceeded")
+                results = {
+                    m["tool_call_id"]: json.loads(m["content"])
+                    for m in kwargs["messages"] if m["role"] == "tool"
+                }
+                self.assertEqual(results["g1"]["score"], 1.0)
+                self.assertEqual(results["w1"]["mastery"], 1.0)
                 return _ok_resp(
                     tool_calls=[_tc("f1", "finalize", {"final_answer": "完成", "reason": "ok"})]
                 )
@@ -298,8 +307,22 @@ class TestContextOverflowD3(unittest.IsolatedAsyncioTestCase):
                 ),
                 subject="u1",
             )
-        self.assertEqual(out.final_answer, "完成")
-        self.assertEqual(write_spy.await_count, 1)
+            self.assertEqual(out.final_answer, "完成")
+            self.assertEqual(calls["round2"], 2)
+            self.assertEqual(write_spy.await_count, 1)
+
+            # With only required results, the model request cannot safely shrink.
+            round_iter = iter(required_rounds)
+            calls["round2"] = 0
+            write_spy.reset_mock()
+            with self.assertRaises(SideEffectAmbiguousError) as rejected:
+                await au.autonomous_agent(
+                    au.AutonomousRequest(query="长背景" * 300, user_id="u1", document_id="d1"),
+                    subject="u1",
+                )
+            self.assertIsInstance(rejected.exception.__cause__, cc.ProviderContextOverflow)
+            self.assertEqual(calls["round2"], 1)
+            self.assertEqual(write_spy.await_count, 1)
 
         # Assistant agent also enforces budget before calling provider
         assist_client = MagicMock()

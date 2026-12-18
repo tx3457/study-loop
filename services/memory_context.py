@@ -22,6 +22,7 @@ from services.learner_preferences import (
     resolve_effective_preferences,
 )
 from services.memory import (
+    _maybe_migrate_legacy,
     get_mastery,
     get_preferences,
     get_prioritized_weak_points,
@@ -97,6 +98,14 @@ async def build_returning_context(user_id: str, document_id: str) -> dict:
     controls, controls_unavailable = await get_memory_controls_fail_closed(user_id)
     if controls_unavailable or is_document_personalization_paused(controls, document_id):
         return {"is_returning": False}
+
+    try:
+        await _maybe_migrate_legacy(user_id)
+    except Exception as e:
+        logger.warning(
+            "[memory_context] legacy migration failed: error_type=%s",
+            type(e).__name__,
+        )
 
     # Coalesce per-request reads using bounded rebuildable summaries (0 full scans on hit)
     doc_summary = None
@@ -183,6 +192,7 @@ async def build_profile_card(user_id: str, document_id: str | None = None) -> st
     paused_docs = paused_document_ids(controls)
 
     try:
+        await _maybe_migrate_legacy(user_id)
         prefs = await get_preferences(user_id)
         mastery = await get_mastery(user_id, document_id)
         weak = await get_prioritized_weak_points(user_id, document_id)

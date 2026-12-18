@@ -111,6 +111,12 @@ async function mockApi(page, handler) {
           },
         }
       }
+      if (!response && request.method() === 'GET' && [
+        '/user/default_user/memory/next-plan',
+        '/user/default_user/memory/strategy-replay',
+      ].includes(path)) {
+        response = { body: { items: [], observe_only: true, personalization_paused: false } }
+      }
       if (
         !response
         && request.method() === 'GET'
@@ -8139,4 +8145,53 @@ test('Dashboard shows model usage per feature without inventing a cost', async (
   await expect(card).toContainText('另有 1 次调用服务商未返回用量')
   expect(unexpectedRequests).toEqual([])
   expect(problems).toEqual([])
+})
+
+test('Dashboard keeps a skipped suggestion separate from the actual due retest', async ({ page }) => {
+  const targetId = 'due_' + 'a'.repeat(32)
+  const doc = 'calculus.md'
+  const skipped = []
+  const launches = []
+  const unexpected = await mockApi(page, async ({ path, request }) => {
+    if (request.method() === 'GET') {
+      if (path === '/documents') return { body: { documents: [doc] } }
+      if (path === '/user/default_user/sessions') return { body: [] }
+      if (path === '/user/default_user/profile') {
+        return { body: { topic_mastery: { [doc]: 0.5 }, weak_points: [], total_sessions: 2 } }
+      }
+      if (path === '/user/default_user/reviews/due') {
+        return { body: { total: 1, items: [{
+          point: '链式法则', document_id: doc, target_id: targetId, streak: 1, overdue_days: 0,
+        }] } }
+      }
+      if (path === '/user/default_user/memory/next-plan') {
+        return { body: { items: skipped.length ? [] : [{
+          item_id: 'plan-1', kind: 'due_review', document_id: doc, target: '链式法则',
+        }] } }
+      }
+    }
+    if (request.method() === 'POST' && path === '/user/default_user/memory/next-plan/skip') {
+      skipped.push(request.postDataJSON())
+      return { body: { item_id: 'plan-1' } }
+    }
+    if (request.method() === 'POST' && path === '/wrong-questions/calculus.md/practice') {
+      launches.push({ body: request.postDataJSON(), key: await request.headerValue('idempotency-key') })
+      return { body: {
+        session_id: 'scheduled-review-1', revision: 1, expires_at: Date.now() / 1000 + 3600,
+        total: 1, questions: [{ index: 0, question: '如何求复合函数的导数？', type: 'short_answer', options: null }],
+      } }
+    }
+    return null
+  })
+  await page.goto('/dashboard')
+  const panel = page.getByRole('region', { name: '下一步学习计划' })
+  await panel.getByRole('button', { name: '跳过' }).click()
+  await expect(panel).toContainText('暂无待安排')
+  expect(skipped).toEqual([{ item_id: 'plan-1', document_id: doc }])
+  await page.getByRole('button', { name: '开始复测' }).click()
+  await expect(page.getByText('如何求复合函数的导数？')).toBeVisible()
+  expect(launches).toHaveLength(1)
+  expect(launches[0].body).toEqual({ due_target_id: targetId })
+  expect(launches[0].key).toBeTruthy()
+  expect(unexpected).toEqual([])
 })

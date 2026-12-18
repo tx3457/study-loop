@@ -6,11 +6,6 @@ QuizAgent：Hybrid 检索 + Sufficiency Check + Context Engineering 出题 + 质
                                 ├─ insufficient (rewrite_count<1) → rewrite_query → retrieve
                                 └─ insufficient (rewrite_count>=1) → degrade → generate → review
 
-为什么是双门设计：
-  - sufficiency_check：前置门，heuristic-based（快、零 LLM 开销），筛掉 chunks 明显不够的情况
-  - critic_agent：后置门（在 orchestrator 层）LLM judge，深度评估生成题质量
-  两道门互补，形成 defense-in-depth
-
 Tiered fallback：
   L1 改写 query 重试检索（LLM 改写）
   L2 降级出题：减题数、降难度、insufficient_evidence=True 让 critic 更严格
