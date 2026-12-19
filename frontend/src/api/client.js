@@ -7,6 +7,7 @@
 
 const BASE_URL = import.meta.env.VITE_API_URL || '/api'
 const REQUEST_ID_PATTERN = /^req_[0-9a-f]{32}$/
+const TRACE_ID_PATTERN = /^trc_[0-9a-f]{32}$/
 const TOKEN_KEY = 'studyloop.auth.token'
 
 // 浏览器禁止存储时（部分隐私模式、站点数据被禁用）令牌只能留在内存里：
@@ -119,11 +120,19 @@ export function isTerminalExecutionError(error) {
     )
 }
 
+function responseTraceId(response) {
+  const headerValue = response?.headers?.get?.('X-StudyLoop-Trace-ID')
+  return typeof headerValue === 'string' && TRACE_ID_PATTERN.test(headerValue)
+    ? headerValue
+    : null
+}
+
 /**
  * 通用请求封装，自动处理错误
  */
-async function request(path, options = {}) {
+async function request(path, options = {}, onTraceId = null) {
   const res = await fetch(`${BASE_URL}${path}`, withAuth(options))
+  onTraceId?.(responseTraceId(res))
 
   if (!res.ok) {
     const body = await res.json().catch(() => ({}))
@@ -618,6 +627,7 @@ export async function runAutonomous({
   web_enabled = false,
   idempotency_key,
   signal,
+  onTraceId,
 }) {
   return request('/agent/autonomous', {
     method: 'POST',
@@ -634,7 +644,7 @@ export async function runAutonomous({
       grounding_required,
       web_enabled,
     }),
-  })
+  }, onTraceId)
 }
 
 /** 续跑 autonomous agent（ask_user 后用户回答） */
@@ -643,6 +653,7 @@ export async function continueAutonomous({
   user_reply,
   idempotency_key,
   signal,
+  onTraceId,
 }) {
   return request('/agent/autonomous/continue', {
     method: 'POST',
@@ -652,7 +663,7 @@ export async function continueAutonomous({
       ...(idempotency_key ? { 'Idempotency-Key': idempotency_key } : {}),
     },
     body: JSON.stringify({ conversation_id, user_reply }),
-  })
+  }, onTraceId)
 }
 
 /** 放弃一个尚未续跑的 autonomous HITL 暂停会话。 */
@@ -666,6 +677,11 @@ export async function cancelAutonomous(conversationId, { signal } = {}) {
 /** 查询 audit trail（按 run_id） */
 export async function getAudit(runId) {
   return request(`/audit/${encodeURIComponent(runId)}`)
+}
+
+/** 按需查询单次自主 Agent 执行详情（仅服务端返回 X-StudyLoop-Trace-ID 时调用） */
+export async function getExecutionTrace(traceId, { signal } = {}) {
+  return request(`/audit/execution/${encodeURIComponent(traceId)}`, { signal })
 }
 
 /* ═══════════════════════════════════════════════════════════════════

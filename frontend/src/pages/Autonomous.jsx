@@ -35,6 +35,7 @@ import {
   replaceAutonomousRecovery,
   writeAutonomousRecovery,
 } from '../state/autonomousRecovery'
+import ExecutionTrace from '../components/ExecutionTrace'
 import './Autonomous.css'
 
 const DEFAULT_USER_ID = 'default_user'
@@ -190,6 +191,7 @@ export default function Autonomous() {
   const [knowledgeBaseRevision, setKnowledgeBaseRevision] = useState(null)
   const [webImporting, setWebImporting] = useState(null)
   const [webImportNotice, setWebImportNotice] = useState('')
+  const [traceId, setTraceId] = useState(null)
   const documentsRequestId = useRef(0)
   const modalRef = useRef(null)
   const modalInputRef = useRef(null)
@@ -488,6 +490,7 @@ export default function Autonomous() {
     const expectedToken = autonomousRecoveryToken(record)
     const epoch = ++recoveryEpoch.current
     recoveryInFlight.current = true
+    setTraceId(null)
     setState(current => ({
       ...current,
       phase: record.kind === 'pending_start' ? 'running' : 'continuing',
@@ -499,17 +502,23 @@ export default function Autonomous() {
       retryBlocked: false,
     }))
 
+    const handleTraceId = id => {
+      if (mountedRef.current && epoch === recoveryEpoch.current) setTraceId(id)
+    }
+
     const pendingRequest = runWithDeadline(signal => (
       record.kind === 'pending_start'
         ? runAutonomous({
             ...record.request,
             idempotency_key: record.idempotency_key,
             signal,
+            onTraceId: handleTraceId,
           })
         : continueAutonomous({
             ...record.body,
             idempotency_key: record.idempotency_key,
             signal,
+            onTraceId: handleTraceId,
           })
     ))
 
@@ -669,6 +678,7 @@ export default function Autonomous() {
       }
       adoptRecovery(null)
       setAskReply('')
+      setTraceId(null)
       setState(initialState)
     }
 
@@ -713,6 +723,7 @@ export default function Autonomous() {
     recoveryEpoch.current += 1
     recoveryInFlight.current = false
     clearAutonomousRecovery()
+    setTraceId(null)
     setState(initialState)
     setAskReply('')
   }
@@ -1178,6 +1189,8 @@ export default function Autonomous() {
       {state.phase === 'error' && (
         <div className="error-banner" role="alert">⚠️ {state.error}</div>
       )}
+
+      {traceId && <ExecutionTrace key={traceId} traceId={traceId} />}
       </div>
 
       {/* ── HITL Modal：ask_user 弹框 ───────────────────────────────────── */}

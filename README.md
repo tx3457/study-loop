@@ -101,7 +101,7 @@ Web 产品主线包括今日页与碎片练习、文档管理、学习路径、�
 - [配置、Provider 与运行说明](docs/CONFIGURATION.md)
 - [本地开发与验证](docs/DEVELOPMENT.md)
 - [在手机上使用](docs/MOBILE.md)
-- [学习记忆四组对照与 Agent 工具评测](docs/evaluation/STUDYLOOP.md)
+- [运行测试与合成样例](docs/TESTING.md)
 - [A/B 评测与 LLM-as-Judge](docs/EVALUATION.md)
 - [安全与数据处理](SECURITY.md)
 - [产品与界面设计](DESIGN.md)

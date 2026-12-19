@@ -30,6 +30,8 @@ export default defineConfig([
   {
     files: [
       'playwright.config.js',
+      'playwright.real.config.js',
+      'e2e-real/**/*.js',
       'playwright.standalone.config.js',
       'vite.standalone.config.js',
       'e2e/**/*.js',

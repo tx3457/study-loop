@@ -19,6 +19,7 @@ import copy
 import json
 import logging
 import os
+import sys
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -65,7 +66,6 @@ _DEFAULT_PATH = str(Path(__file__).parent.parent / ".memory_snapshot.json")
 _SNAPSHOT_VERSION = 1
 _PENDING_COMMITS_VERSION = 1
 _SNAPSHOT_LOCK = threading.Lock()
-_PAGE_SIZE = 100
 
 
 class SnapshotIntegrityError(RuntimeError):
@@ -94,29 +94,12 @@ def _is_inmemory() -> bool:
 
 
 def _all_namespaces(store) -> list[tuple]:
-    namespaces = []
-    offset = 0
-    while True:
-        batch = store.list_namespaces(limit=_PAGE_SIZE, offset=offset)
-        namespaces.extend(batch)
-        if len(batch) < _PAGE_SIZE:
-            return namespaces
-        offset += len(batch)
+    return store.list_namespaces(limit=sys.maxsize)
 
 
 def _all_items(store, namespace: tuple) -> list:
-    items = []
-    offset = 0
-    while True:
-        batch = store.search(
-            namespace,
-            limit=_PAGE_SIZE,
-            offset=offset,
-        )
-        items.extend(batch)
-        if len(batch) < _PAGE_SIZE:
-            return items
-        offset += len(batch)
+    # Local snapshots serialize every entry. Offset pages rescan earlier keys.
+    return store.search(namespace, limit=sys.maxsize)
 
 
 def _dump_and_write_snapshot(

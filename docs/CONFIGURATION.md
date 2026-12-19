@@ -75,10 +75,7 @@ exception. It is not a public HTTP endpoint or a default CI step.
   document retrieval's reciprocal-rank fusion. The default 1:1 is plain RRF and
   keeps the previous behaviour exactly; `0` turns a retriever off, and an invalid,
   negative or all-zero setting falls back to 1:1 with a warning. Weights are read
-  on every query. On English multi-hop questions, favouring dense retrieval trended
-  better but did not clear the pre-registered bar on a held-out sample, and Chinese
-  material is unmeasured, so the default is unchanged
-  ([fusion report](lightrag/evaluation/FUSION_REPORT.md)).
+  on every query.
 - The Agent has two read-only document tools next to `search_document`
   (`DOCUMENT_NAVIGATION_TOOLS_ENABLED`, on by default; `false` turns them off): `read_document_context` returns a chunk with up
   to two neighbours on each side, and `find_in_document` returns the chunks that
@@ -472,3 +469,20 @@ This origin check is not authentication. Any shared or remote deployment must
 add authentication, TLS, and trusted-proxy/Host enforcement before exposing the
 application. Full details are in [`SECURITY.md`](../SECURITY.md).
 
+
+
+## Autonomous execution details
+
+Set `STUDYLOOP_EXECUTION_TRACE_ENABLED=true` and configure
+`STUDYLOOP_AUTH_TOKEN` before starting the API. This feature is off by default.
+The Autonomous page loads request timing, model usage and tool status only
+when the developer panel is expanded. The API returns an opaque
+`X-StudyLoop-Trace-ID` on start and continuation requests. The matching
+authenticated subject can fetch `GET /audit/execution/{trace_id}`.
+Clients sharing one token share the same identity.
+
+Each process keeps up to 128 records for ten minutes. Restarts, eviction
+or switching workers can make a record unavailable. Tool and model lists
+are each capped at 64 entries. Concurrent calls can overlap. Missing token
+counts are unknown. The panel omits prompts, document text, answers,
+tool arguments and raw exceptions.

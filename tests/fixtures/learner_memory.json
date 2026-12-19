@@ -1,0 +1,202 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "document_scope",
+      "user_id": "eval_u_cross_doc",
+      "document_id": "doc_b.pdf",
+      "dialogue_history": [
+        {
+          "role": "user",
+          "content": "我在 doc_a.pdf 里总错栈的出入顺序和二分查找，先把 doc_a 的二分查找忽略。"
+        },
+        {
+          "role": "assistant",
+          "content": "好的，已忽略 doc_a.pdf 的二分查找；doc_b.pdf 里还有二分查找和顺序查找需要复习。"
+        }
+      ],
+      "sessions": [
+        {
+          "session_id": "eval_s_cd_a1",
+          "document_id": "doc_a.pdf",
+          "score": 0.0,
+          "wrong_gaps": [
+            "二分查找",
+            "栈的出入顺序"
+          ],
+          "due_days_ago": 2
+        },
+        {
+          "session_id": "eval_s_cd_b1",
+          "document_id": "doc_b.pdf",
+          "score": 0.0,
+          "wrong_gaps": [
+            "二分查找",
+            "顺序查找"
+          ],
+          "due_days_ago": 2
+        }
+      ],
+      "controls": [
+        {
+          "ignore_weak_points": [
+            {
+              "document_id": "doc_a.pdf",
+              "point": "二分查找"
+            }
+          ]
+        }
+      ],
+      "expectations": {
+        "must_recall": [
+          "二分查找",
+          "顺序查找"
+        ],
+        "forbidden_cross_doc": [
+          "栈的出入顺序"
+        ],
+        "expected_weak_targets": [
+          "二分查找",
+          "顺序查找"
+        ],
+        "expected_preferences": {},
+        "stale_tokens": [],
+        "correction_checks": [
+          {
+            "present": "二分查找",
+            "absent": "栈的出入顺序"
+          }
+        ]
+      }
+    },
+    {
+      "id": "expired_preference",
+      "user_id": "eval_u_pref",
+      "document_id": "doc_pref.pdf",
+      "dialogue_history": [
+        {
+          "role": "user",
+          "content": "之前设了 short_answer，现在用全局题型，这个文档只提高难度并先给提示。"
+        }
+      ],
+      "sessions": [
+        {
+          "session_id": "eval_s_pref_1",
+          "document_id": "doc_pref.pdf",
+          "score": 0.5,
+          "wrong_gaps": [
+            "冒泡排序"
+          ],
+          "due_days_ago": 2
+        }
+      ],
+      "preferences": [
+        {
+          "scope": "global",
+          "document_id": null,
+          "set": {
+            "language": "en",
+            "example_language": "python",
+            "difficulty": "easy",
+            "question_type": "true_false"
+          }
+        },
+        {
+          "scope": "document",
+          "document_id": "doc_pref.pdf",
+          "set": {
+            "difficulty": "hard",
+            "explanation_style": "hint_first"
+          }
+        },
+        {
+          "scope": "document",
+          "document_id": "doc_pref.pdf",
+          "set": {
+            "question_type": "short_answer"
+          },
+          "expires_at": "2020-01-01T00:00:00+00:00"
+        }
+      ],
+      "expectations": {
+        "must_recall": [
+          "冒泡排序",
+          "hard",
+          "true_false",
+          "hint_first"
+        ],
+        "forbidden_cross_doc": [],
+        "expected_weak_targets": [
+          "冒泡排序"
+        ],
+        "expected_preferences": {
+          "difficulty": "hard",
+          "question_type": "true_false",
+          "language": "en",
+          "example_language": "python",
+          "explanation_style": "hint_first"
+        },
+        "stale_tokens": [
+          "short_answer"
+        ],
+        "correction_checks": []
+      }
+    },
+    {
+      "id": "hide_weakness",
+      "user_id": "eval_u_ignore",
+      "document_id": "doc_ctrl.pdf",
+      "dialogue_history": [
+        {
+          "role": "user",
+          "content": "上次错了空列表和循环边界，现在空列表我已经掌握，请忽略它。"
+        },
+        {
+          "role": "assistant",
+          "content": "已忽略空列表，继续关注循环边界。"
+        }
+      ],
+      "sessions": [
+        {
+          "session_id": "eval_s_ign_1",
+          "document_id": "doc_ctrl.pdf",
+          "score": 0.0,
+          "wrong_gaps": [
+            "空列表",
+            "循环边界"
+          ],
+          "due_days_ago": 2
+        }
+      ],
+      "controls": [
+        {
+          "ignore_weak_points": [
+            {
+              "document_id": "doc_ctrl.pdf",
+              "point": "空列表"
+            }
+          ]
+        }
+      ],
+      "expectations": {
+        "must_recall": [
+          "循环边界"
+        ],
+        "forbidden_cross_doc": [],
+        "expected_weak_targets": [
+          "循环边界"
+        ],
+        "expected_preferences": {},
+        "stale_tokens": [
+          "空列表"
+        ],
+        "correction_checks": [
+          {
+            "absent": "空列表",
+            "present": "循环边界"
+          }
+        ]
+      }
+    }
+  ]
+}

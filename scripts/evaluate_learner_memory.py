@@ -18,7 +18,7 @@ from typing import Any
 from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_CASES_PATH = REPO_ROOT / "evaluation" / "learner_memory" / "cases.json"
+DEFAULT_CASES_PATH = REPO_ROOT / "tests" / "fixtures" / "learner_memory.json"
 MODES = ("none", "history", "basic", "full")
 METRIC_NAMES = (
     "recall",

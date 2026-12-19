@@ -14,6 +14,12 @@ from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from services.execution_trace import (
+    TRACE_ID_HEADER,
+    begin_request_trace,
+    finish_request_trace,
+)
+
 
 logger = logging.getLogger(__name__)
 
@@ -183,11 +189,17 @@ class RequestContextMiddleware:
             await self.app(scope, receive, send)
             return
 
-        incoming_id = Headers(scope=scope).get(REQUEST_ID_HEADER)
+        headers = Headers(scope=scope)
+        incoming_id = headers.get(REQUEST_ID_HEADER)
         request_id = normalize_request_id(incoming_id)
         scope.setdefault("state", {})["request_id"] = request_id
         token: Token[str | None] = _request_id.set(request_id)
         path_token: Token[str | None] = _request_path.set(scope.get("path"))
+        trace, trace_token = begin_request_trace(
+            scope.get("method"),
+            scope.get("path"),
+            headers.get("authorization"),
+        )
         response_status: int | None = None
         response_complete = False
 
@@ -195,7 +207,10 @@ class RequestContextMiddleware:
             nonlocal response_status, response_complete
             if message["type"] == "http.response.start":
                 status = int(message["status"])
-                MutableHeaders(scope=message)[REQUEST_ID_HEADER] = request_id
+                response_headers = MutableHeaders(scope=message)
+                response_headers[REQUEST_ID_HEADER] = request_id
+                if trace is not None and status not in {401, 403}:
+                    response_headers[TRACE_ID_HEADER] = trace.trace_id
                 await send(message)
                 response_status = status
                 return
@@ -234,5 +249,11 @@ class RequestContextMiddleware:
                         route_template,
                         response_status,
                     )
+            finish_request_trace(
+                trace,
+                trace_token,
+                http_status=response_status,
+                completed=response_complete,
+            )
             _request_path.reset(path_token)
             _request_id.reset(token)

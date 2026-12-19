@@ -89,13 +89,13 @@ class TestEvaluateLearnerMemory(unittest.TestCase):
             self.assertEqual(metric, {"numerator": 0, "denominator": 0, "rate": None})
 
     def test_failure_counterexample_fails_contract_and_returns_nonzero(self) -> None:
-        leaked_card = AsyncMock(return_value="【学习者画像】\n- 泄露：微分中值定理 short_answer")
+        leaked_card = AsyncMock(return_value="【学习者画像】\n- 泄露：栈的出入顺序 short_answer")
         broken_opts = AsyncMock(
             return_value={
                 "difficulty": "easy",
                 "question_type": "short_answer",
                 "difficulty_score": 0.2,
-                "weak_points": ["微分中值定理"],
+                "weak_points": ["栈的出入顺序"],
                 "prompt_safe_hints": {},
             }
         )
@@ -122,7 +122,7 @@ class TestEvaluateLearnerMemory(unittest.TestCase):
             self.assertEqual(exit_code, 0)
             payload = json.loads(out_path.read_text(encoding="utf-8"))
             self.assertTrue(payload["contracts"]["passed"])
-            self.assertEqual(len(payload["cases"]), 7)
+            self.assertEqual(len(payload["cases"]), 3)
 
 
 def test_no_evidence_cannot_pass_the_suite():

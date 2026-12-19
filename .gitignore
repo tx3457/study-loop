@@ -35,7 +35,24 @@ uploads/
 *.sqlite3-wal
 *.sqlite3-shm
 
-# ── 评测产物（保留脚本与汇总 json，忽略日志/增量）──
+# 本地评测材料、开发记录与运行结果。公开回归样例放在 tests/fixtures/。
+/evaluation/
+/benchmarks/
+/reports/
+/results/
+/archives/
+/docs/evaluation/
+/docs/superpowers/
+/docs/LIGHTRAG_IMPLEMENTATION_PLAN.md
+/docs/LIGHTRAG_STATUS.md
+/docs/LIGHTRAG_TEST_SPEC.md
+/docs/lightrag/evaluation/
+/docs/lightrag/verification/
+/docs/lightrag/contract/*.xml
+/docs/lightrag/contract/*.lock
+/docs/lightrag/contract/dependency_manifest.json
+playwright-report/
+test-results/
 .deepeval/
 artifacts/
 traces/

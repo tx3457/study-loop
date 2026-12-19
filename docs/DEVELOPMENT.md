@@ -85,6 +85,9 @@ runtime.
 
 ## Validation
 
+The [testing guide](TESTING.md) covers synthetic examples and the browser
+learning flow across an API restart. Store local test output under `artifacts/`.
+
 The three existing upstream requirements for `orjson` can produce missing-package
 reports in `pip check` or `uv pip check`. Run `python scripts/verify_json_runtime.py`
 in a fresh process to verify the replacement and check [the security policy](../SECURITY.md)

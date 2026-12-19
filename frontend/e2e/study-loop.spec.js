@@ -5648,6 +5648,7 @@ test('Autonomous grounds a selected document and renders server evidence as plai
   await page.getByLabel('你的学习目标').fill('解释这份材料里的 RAG')
   await page.getByRole('button', { name: '开始执行' }).click()
 
+  await expect(page.getByText('引用 ID 已核验')).toBeVisible()
   expect(startRequest).toEqual({
     query: '解释这份材料里的 RAG',
     user_id: 'default_user',
@@ -5656,7 +5657,6 @@ test('Autonomous grounds a selected document and renders server evidence as plai
     grounding_required: true,
     web_enabled: false,
   })
-  await expect(page.getByText('引用 ID 已核验')).toBeVisible()
   await expect(page.getByText('文档证据')).toBeVisible()
   await expect(page.locator('.citation-snippet')).toContainText(snippet)
   await expect(page.locator('.citation-snippet img')).toHaveCount(0)

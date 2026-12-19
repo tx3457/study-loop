@@ -8,6 +8,3 @@
 *.jar binary
 # Windows batch files need CRLF; the Gradle wrapper script ships one.
 *.bat text eol=crlf
-
-# Preserve captured test stdout verbatim, including diagnostic padding.
-docs/lightrag/verification/**/*.txt -whitespace

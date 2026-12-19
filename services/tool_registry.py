@@ -21,8 +21,9 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from enum import Enum
-from typing import Awaitable, Callable, Optional
+from typing import Awaitable, Callable, NoReturn, Optional
 
+from services.execution_trace import record_trace_tool_step
 from services.idempotency import (
     IdempotencyConflictError,
     ReceiptLease,
@@ -184,6 +185,12 @@ class ToolRegistry:
     """工具注册器（单例）+ 内存 LRU audit。"""
 
     _instance: Optional["ToolRegistry"] = None
+    _tools: dict[str, Tool]
+    _audit_log: list[ToolCallRecord]
+    _run_effect_digests: dict[str, set[tuple[str, str]]]
+    _run_effect_attempts: set[str]
+    _run_untrusted_content: set[str]
+    _run_gated_attempts: set[str]
     _AUDIT_MAX = 1000               # audit 内存上限
     _POLICY_MAX_RESERVATIONS = 256
     _POLICY_TOOL_NAME_MAX_BYTES = 128
@@ -273,6 +280,7 @@ class ToolRegistry:
                 run_id=run_id, user_id=user_id,
                 error_message=err,
             ))
+            record_trace_tool_step(tool_name="unregistered_tool", status="error", registered=False)
             return '{"error": "未知工具"}'
 
         tool_call_id = uuid.uuid4().hex
@@ -315,12 +323,13 @@ class ToolRegistry:
                 error_message=binding_error,
                 retry_attempts=0,
             ))
+            record_trace_tool_step(tool_name=tool.name, status="error")
             return json.dumps(
                 {"error": message, "reason": "invalid_tool_arguments"},
                 ensure_ascii=False,
             )
 
-        def reject_policy(reason: str) -> None:
+        def reject_policy(reason: str) -> NoReturn:
             self._record(ToolCallRecord(
                 tool_call_id=tool_call_id,
                 tool_name=name,
@@ -334,6 +343,7 @@ class ToolRegistry:
                 error_message=reason,
                 retry_attempts=0,
             ))
+            record_trace_tool_step(tool_name=tool.name, status="blocked")
             raise ToolPolicyViolation(reason, name)
 
         owner_argument = tool.metadata.owner_argument
@@ -439,6 +449,7 @@ class ToolRegistry:
                     error_message=exc.reason,
                     retry_attempts=0,
                 ))
+                record_trace_tool_step(tool_name=tool.name, status="error")
                 raise SideEffectAmbiguousError(name) from exc
 
         start = time.monotonic()
@@ -543,12 +554,20 @@ class ToolRegistry:
                 raise SideEffectAmbiguousError(name) from e
             raise
         finally:
-            record.duration_ms = (time.monotonic() - start) * 1000
+            end = time.monotonic()
+            record.duration_ms = (end - start) * 1000
             record.output_preview = output_preview
             record.error_message = error_message
             record.retry_attempts = attempts
             # status 最后写入：并发读取 audit 时，不会看到“已完成”却仍带旧字段。
             record.status = status
+            record_trace_tool_step(
+                tool_name=tool.name,
+                status=status,
+                retries=max(0, attempts - 1),
+                start_monotonic=start,
+                end_monotonic=end,
+            )
 
     # ── Audit 查询 ───────────────────────────────────────────────────────
     @staticmethod

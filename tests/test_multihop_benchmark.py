@@ -1,24 +1,53 @@
 """Offline checks of the MuSiQue benchmark's fixtures, scoring and decision rule."""
 
-import importlib.util
-from pathlib import Path
+import hashlib
+import json
 
 import pytest
 
-_SPEC = importlib.util.spec_from_file_location(
-    "evaluate_multihop", Path(__file__).resolve().parent.parent / "scripts" / "evaluate_multihop.py"
-)
-bench = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(bench)
+from scripts import evaluate_multihop as bench
 
 
-def test_frozen_sample_matches_its_manifest_and_protocol():
-    loaded = bench.load_benchmark()
-    assert len(loaded["questions"]) == 100
+def write_sample(root, prefix, *, missing=False):
+    root.mkdir()
+    ids = [f"{prefix}-{i}" for i in range(4)]
+    questions = [
+        {"question_id": f"{prefix}-q{n}", "hop": f"{n}hop", "supporting_source_ids": ids[:n]}
+        for n in (2, 3, 4)
+    ]
+    corpus = [{"source_id": key, "text": f"Note {key}"} for key in ids]
+    if missing:
+        corpus.pop()
+    files = {}
+    for name, payload in (
+        ("corpus.json", corpus),
+        ("questions.json", questions),
+        ("protocol.json", {"frozen_before_model_calls": True}),
+    ):
+        raw = json.dumps(payload).encode()
+        (root / name).write_bytes(raw)
+        files[name] = hashlib.sha256(raw).hexdigest()
+    (root / "manifest.json").write_text(json.dumps({"files": files}), encoding="utf-8")
+    return root
+
+
+def test_sample_matches_its_manifest_and_protocol(tmp_path):
+    root = write_sample(tmp_path / "input", "demo")
+    loaded = bench.load_benchmark(root=root)
+    assert len(loaded["questions"]) == 3
     assert {q["hop"] for q in loaded["questions"]} == {"2hop", "3hop", "4hop"}
     # Each question needs as many supporting paragraphs as it has hops.
     assert all(len(q["supporting_source_ids"]) == int(q["hop"][0]) for q in loaded["questions"])
     assert loaded["protocol"]["frozen_before_model_calls"] is True
+
+
+def test_changed_or_missing_evidence_is_rejected(tmp_path):
+    root = write_sample(tmp_path / "input", "demo")
+    (root / "corpus.json").write_bytes(b"[]")
+    with pytest.raises(SystemExit, match="changed after freezing"):
+        bench.load_benchmark(root=root)
+    with pytest.raises(SystemExit, match="absent paragraphs"):
+        bench.load_benchmark(root=write_sample(tmp_path / "other", "demo", missing=True))
 
 
 def test_answer_scoring_follows_squad_normalisation_and_aliases():
@@ -62,17 +91,23 @@ def test_statistics_are_centred_and_exact():
 )
 def test_decision_rule_matches_the_frozen_protocol(mean, low, high, expected):
     comparison = {"mean_difference": mean, "ci95_low": low, "ci95_high": high}
-    assert bench.decide(comparison, bench.load_benchmark()["protocol"]["decision_rule"]) == expected
+    assert bench.decide(comparison, {}) == expected
 
 
-def test_holdout_sample_is_frozen_and_disjoint_from_the_tuning_sample():
-    holdout = bench.load_benchmark(root=bench.REPO_ROOT / "evaluation" / "musique_multihop_holdout")
-    tuning = bench.load_benchmark()
-    assert len(holdout["questions"]) == 100
+def test_holdout_sample_is_frozen_and_disjoint_from_the_tuning_sample(tmp_path):
+    holdout = bench.load_benchmark(root=write_sample(tmp_path / "holdout", "holdout"))
+    tuning = bench.load_benchmark(root=write_sample(tmp_path / "tuning", "tuning"))
+    assert len(holdout["questions"]) == 3
     assert not {q["question_id"] for q in holdout["questions"]} & {
         q["question_id"] for q in tuning["questions"]
     }
     assert holdout["protocol"]["frozen_before_model_calls"] is True
+
+
+def test_sweep_rejects_an_overlapping_holdout_before_reading_scores(tmp_path):
+    sample = write_sample(tmp_path / "shared", "shared")
+    with pytest.raises(SystemExit, match="share question IDs"):
+        bench.sweep_score(tmp_path, tmp_path, bench.load_benchmark(root=sample), tuning_root=sample)
 
 
 def test_weight_selection_follows_the_frozen_tie_breaks():

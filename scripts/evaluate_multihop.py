@@ -1,7 +1,7 @@
 """MuSiQue multi-hop benchmark: existing hybrid retrieval versus GraphRAG (LightRAG).
 
-The protocol, including the decision rule, is frozen in
-evaluation/musique_multihop/protocol.json before any model call. Each phase runs
+Supply an external frozen sample with --benchmark or prepare it locally under
+evaluation/musique_multihop with prepare_musique_benchmark.py. Each phase runs
 in the environment its method runs in production, because the main app and the
 knowledge service pin different openai versions; phases hand over JSON files in
 one state directory and every live phase resumes where it stopped.
@@ -61,6 +61,8 @@ def _read(path: Path) -> Any:
 
 def load_benchmark(limit: int | None = None, root: Path = BENCHMARK) -> dict[str, Any]:
     """Load the frozen sample after checking it against its manifest."""
+    if not (root / "manifest.json").is_file():
+        raise SystemExit("Missing manifest.json. Supply a sample with --benchmark or prepare it locally.")
     manifest = _read(root / "manifest.json")
     for name, expected in manifest["files"].items():
         actual = hashlib.sha256((root / name).read_bytes()).hexdigest()
@@ -273,8 +275,14 @@ def select_weight(metrics: dict[str, dict[str, Any]]) -> str:
                                        -_weight_distance(w)))
 
 
-def sweep_score(tuning: Path, holdout: Path, holdout_bench: dict[str, Any]) -> dict[str, Any]:
-    tuning_metrics = _sweep_metrics(tuning, load_benchmark())
+def sweep_score(
+    tuning: Path, holdout: Path, holdout_bench: dict[str, Any], *, tuning_root: Path = BENCHMARK
+) -> dict[str, Any]:
+    tuning_bench = load_benchmark(root=tuning_root)
+    tuning_ids = {q["question_id"] for q in tuning_bench["questions"]}
+    if any(q["question_id"] in tuning_ids for q in holdout_bench["questions"]):
+        raise SystemExit("Tuning and holdout samples share question IDs")
+    tuning_metrics = _sweep_metrics(tuning, tuning_bench)
     holdout_metrics = _sweep_metrics(holdout, holdout_bench)
     chosen = select_weight(tuning_metrics)
     comparison = None
@@ -665,7 +673,9 @@ def main() -> int:
     parser.add_argument("phase", choices=["validate", "retrieve-baseline", "retrieve-graph",
                                           "answer", "score", "sweep-baseline", "sweep-score"])
     parser.add_argument("--benchmark", type=Path, default=BENCHMARK,
-                        help="frozen sample directory (default: the GraphRAG comparison sample)")
+                        help="local frozen sample directory (default: evaluation/musique_multihop)")
+    parser.add_argument("--tuning-benchmark", type=Path, default=BENCHMARK,
+                        help="sweep-score: tuning sample, separate from --benchmark")
     parser.add_argument("--holdout-state", type=Path, help="sweep-score: held-out state directory")
     parser.add_argument("--weights", default="1:0,4:1,3:1,2:1,1.5:1,1:1,1:1.5,1:2",
                         help="sweep-baseline: dense:bm25 fusion weights")
@@ -694,7 +704,7 @@ def main() -> int:
     elif args.phase == "sweep-score":
         if args.holdout_state is None:
             parser.error("--holdout-state is required for sweep-score")
-        result = sweep_score(args.state, args.holdout_state, bench)
+        result = sweep_score(args.state, args.holdout_state, bench, tuning_root=args.tuning_benchmark)
         print(json.dumps({k: result[k] for k in ("selected_on_tuning", "decision",
                                                  "holdout_comparison_vs_1_1")}, indent=1))
     else:

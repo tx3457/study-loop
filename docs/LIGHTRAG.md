@@ -135,14 +135,8 @@ python scripts/knowledge_backup.py restore \
 
 ## 验证入口
 
-- `docs/LIGHTRAG_IMPLEMENTATION_PLAN.md`：已批准范围与决策。
-- `docs/LIGHTRAG_TEST_SPEC.md`：验收标准。
-- `docs/LIGHTRAG_STATUS.md`：执行过程、失败基线和当前完成情况。
-- `docs/lightrag/verification/`：真实 HTTP、恢复演练和页面证据。
-- `docs/lightrag/evaluation/`：冻结小语料实验，包含修复前失败记录。
-
-主应用使用原来的 lint/pytest/Playwright 命令。知识库服务使用独立环境，避免根目录
-测试 fixture 要求 Chroma：
+主应用测试见[测试指南](TESTING.md)，接口约定见[知识库 API](lightrag/contract/application-api.md)。
+图服务测试使用独立环境和可清空的 PostgreSQL 测试库。运行前确认数据库中没有用户数据。
 
 ```bash
 TEST_GRAPH_SERVICE_DATABASE_URL=<可清空的临时PostgreSQL数据库> \
@@ -159,9 +153,5 @@ python scripts/verify_knowledge_source_consistency.py \
 和实体/关系向量中的片段引用是否仍属于当前有效资料；只应指向专用产品数据库，
 不要混用包含未注册评测 workspace 的临时库。备份恢复后也应运行一次。
 
-此次修复补全了知识库写操作的幂等目标标识。修复前生成的旧格式收据会返回 409；
+旧格式的知识库写入收据缺少幂等目标标识，可能返回 409。
 应先核对原任务与资料状态，再决定是否创建新操作，避免自动换键重复提交。
-
-上述图服务测试会清空其临时库内的业务表，不能指向用户数据库。真实模型评测必须
-显式传入 `--allow-live-models`；默认仅验证冻结清单。替身测试、真实检索实验、词项
-覆盖评分和逐事实语义正确性是不同的证据，不应混为一谈。

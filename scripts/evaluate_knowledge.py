@@ -517,7 +517,7 @@ def _parser() -> argparse.ArgumentParser:
         "--fixtures-dir",
         type=Path,
         default=DEFAULT_FIXTURES,
-        help="Frozen fixture directory (default: repository evaluation/knowledge)",
+        help="Locally supplied fixture directory (default: evaluation/knowledge)",
     )
     parser.add_argument(
         "--allow-live-models",

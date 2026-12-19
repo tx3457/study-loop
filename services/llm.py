@@ -264,6 +264,7 @@ async def llm_chat(
         provider_attempts += 1
         response = await with_retry(
             lambda: use_client.chat.completions.create(messages=call_messages, **send_kwargs),
+            model_kind="chat",
             max_retries=transport_retries,
             base_delay=base_delay,
             timeout=timeout,
@@ -489,6 +490,7 @@ async def llm_parse(
                 lambda: use_client.beta.chat.completions.parse(
                     messages=call_messages, response_format=response_format, **send_kwargs
                 ),
+                model_kind="structured",
                 max_retries=transport_retries,
                 base_delay=base_delay,
                 timeout=timeout,

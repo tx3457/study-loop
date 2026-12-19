@@ -16,11 +16,6 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURE_ROOT = REPO_ROOT / "evaluation" / "knowledge"
-PROTOCOL_PATH = FIXTURE_ROOT / "answer_protocol.json"
-ANSWER_MANIFEST_PATH = FIXTURE_ROOT / "answer_manifest.json"
-RETRIEVAL_MANIFEST_PATH = FIXTURE_ROOT / "manifest.json"
-QUESTIONS_PATH = FIXTURE_ROOT / "questions.json"
-SOURCES_PATH = FIXTURE_ROOT / "sources.json"
 
 
 class AnswerEvaluationError(RuntimeError):
@@ -51,15 +46,19 @@ def _payload_hash(files: dict[str, str]) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def validate_frozen_protocol() -> dict[str, Any]:
-    answer_manifest = _read_json(ANSWER_MANIFEST_PATH)
-    protocol = _read_json(PROTOCOL_PATH)
-    retrieval_manifest = _read_json(RETRIEVAL_MANIFEST_PATH)
-    questions_payload = _read_json(QUESTIONS_PATH)
-    sources_payload = _read_json(SOURCES_PATH)
+def validate_frozen_protocol(root: Path = FIXTURE_ROOT) -> dict[str, Any]:
+    protocol_path = root / "answer_protocol.json"
+    retrieval_manifest_path = root / "manifest.json"
+    questions_path = root / "questions.json"
+    sources_path = root / "sources.json"
+    answer_manifest = _read_json(root / "answer_manifest.json")
+    protocol = _read_json(protocol_path)
+    retrieval_manifest = _read_json(retrieval_manifest_path)
+    questions_payload = _read_json(questions_path)
+    sources_payload = _read_json(sources_path)
 
     files = answer_manifest.get("files")
-    expected_files = {"answer_protocol.json": _sha256(PROTOCOL_PATH)}
+    expected_files = {"answer_protocol.json": _sha256(protocol_path)}
     if files != expected_files:
         raise AnswerEvaluationError("fixture_error", "answer protocol hash mismatch")
     if answer_manifest.get("files_payload_sha256") != _payload_hash(expected_files):
@@ -69,7 +68,7 @@ def validate_frozen_protocol() -> dict[str, Any]:
             "fixture_error", "answer protocol was not frozen before live calls"
         )
     if answer_manifest.get("parent_retrieval_manifest_sha256") != _sha256(
-        RETRIEVAL_MANIFEST_PATH
+        retrieval_manifest_path
     ):
         raise AnswerEvaluationError("fixture_error", "retrieval manifest hash mismatch")
     parent_hashes = answer_manifest.get("required_parent_hashes", {})
@@ -81,9 +80,9 @@ def validate_frozen_protocol() -> dict[str, Any]:
         "sources.json": retrieval_manifest.get("files", {}).get("sources.json"),
     }:
         raise AnswerEvaluationError("fixture_error", "parent fixture hashes changed")
-    if _sha256(QUESTIONS_PATH) != parent_hashes["questions.json"]:
+    if _sha256(questions_path) != parent_hashes["questions.json"]:
         raise AnswerEvaluationError("fixture_error", "questions.json content changed")
-    if _sha256(SOURCES_PATH) != parent_hashes["sources.json"]:
+    if _sha256(sources_path) != parent_hashes["sources.json"]:
         raise AnswerEvaluationError("fixture_error", "sources.json content changed")
 
     questions = questions_payload.get("questions")
@@ -590,6 +589,8 @@ async def _run_live(
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--fixtures-dir", type=Path, default=FIXTURE_ROOT,
+                        help="Directory of locally supplied question and answer manifests")
     parser.add_argument(
         "--retrieval-results",
         type=Path,
@@ -611,7 +612,7 @@ def _parser() -> argparse.ArgumentParser:
 def main() -> int:
     args = _parser().parse_args()
     try:
-        frozen = validate_frozen_protocol()
+        frozen = validate_frozen_protocol(args.fixtures_dir.resolve())
         if not args.allow_live_models:
             print(
                 json.dumps(

@@ -15,8 +15,10 @@ Audit 查询端点
 import os
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 
+import services.auth as auth_service
+from services.execution_trace import execution_trace_enabled, execution_traces
 from services.tool_registry import tool_registry
 
 router = APIRouter(prefix="/audit", tags=["audit"])
@@ -71,6 +73,28 @@ def _serialize(records, include_payload: bool) -> list[dict]:
             },
         )
     return [r.to_dict() if include_payload else _redact(r.to_dict()) for r in records]
+
+
+@router.get("/execution/{trace_id}")
+def get_execution_trace(
+    trace_id: str,
+    response: Response,
+    subject: str = Depends(auth_service.require_user_id),
+):
+    """按服务端随机 trace_id 查询本人自主 Agent 执行详情；默认关闭且匿名不可用。"""
+    if not execution_trace_enabled() or not auth_service.auth_enabled():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="执行详情不可用",
+        )
+    trace = execution_traces.get(trace_id, owner_id=subject)
+    if trace is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="执行详情不存在或已过期",
+        )
+    response.headers["Cache-Control"] = "private, no-store"
+    return trace
 
 
 @router.get("/{run_id}")

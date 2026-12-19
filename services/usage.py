@@ -24,6 +24,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
+from services.execution_trace import record_trace_model_usage
 from services.request_context import current_request_path
 
 
@@ -107,28 +108,36 @@ class UsageLedger:
     def _record(self, kind: str, response) -> None:
         key, label = operation_for(current_request_path())
         usage = getattr(response, "usage", None)
+        trace_kwargs: dict = {"kind": kind, "has_usage": False}
         with self._lock:
             bucket = self._buckets.setdefault(key, _Bucket(label=label))
             bucket.calls += 1
             if usage is None:
                 bucket.calls_without_usage += 1
-                return
-            if kind == "embedding":
+            elif kind == "embedding":
                 tokens = _count(usage, "total_tokens")
                 if tokens is None:
                     tokens = _count(usage, "prompt_tokens")
                 if tokens is None:
                     bucket.calls_without_usage += 1
-                    return
-                bucket.embedding_tokens += tokens
-                return
-            prompt = _count(usage, "prompt_tokens")
-            completion = _count(usage, "completion_tokens")
-            if prompt is None and completion is None:
-                bucket.calls_without_usage += 1
-                return
-            bucket.prompt_tokens += prompt or 0
-            bucket.completion_tokens += completion or 0
+                else:
+                    bucket.embedding_tokens += tokens
+                    trace_kwargs = {"kind": kind, "embedding_tokens": tokens, "has_usage": True}
+            else:
+                prompt = _count(usage, "prompt_tokens")
+                completion = _count(usage, "completion_tokens")
+                if prompt is None and completion is None:
+                    bucket.calls_without_usage += 1
+                else:
+                    bucket.prompt_tokens += prompt or 0
+                    bucket.completion_tokens += completion or 0
+                    trace_kwargs = {
+                        "kind": kind,
+                        "prompt_tokens": prompt,
+                        "completion_tokens": completion,
+                        "has_usage": True,
+                    }
+        record_trace_model_usage(**trace_kwargs)
 
     def snapshot(self) -> dict:
         with self._lock:

@@ -31,6 +31,7 @@ import json
 import logging
 import math
 import os
+import sys
 import threading
 import time
 import uuid
@@ -687,8 +688,12 @@ def _search_all_items(
     event_filter: dict | None = None,
     batch_size: int = 100,
 ) -> list:
-    """分页读取完整 namespace，避免 Store 默认只返回 10 条。"""
+    """Read a complete namespace under the active store's locking policy."""
     with _store_access_lock():
+        if not DATABASE_URL:
+            # InMemoryStore rebuilds the matching prefix for every offset.
+            # This caller already materializes the entire result.
+            return store.search(namespace, filter=event_filter, limit=sys.maxsize)
         items = []
         offset = 0
         while True:

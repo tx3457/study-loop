@@ -1,0 +1,743 @@
+{
+  "documents": {
+    "eval_doc_ml": [
+      {
+        "chunk_id": "eval_doc_ml:0",
+        "text": "单元1 反向传播：反向传播使用链式法则将损失梯度传回各层参数；学习率衰减基准系数为 0.85，标记码 BP-85。",
+        "keywords": [
+          "反向传播",
+          "链式法则",
+          "梯度",
+          "衰减",
+          "bp-85"
+        ]
+      },
+      {
+        "chunk_id": "eval_doc_ml:1",
+        "text": "单元2 正则化：L2 正则化加入权重平方和惩罚项以抑制过拟合；默认权重衰减系数为 0.01，标记码 REG-01。",
+        "keywords": [
+          "正则化",
+          "l2",
+          "过拟合",
+          "权重",
+          "reg-01"
+        ]
+      },
+      {
+        "chunk_id": "eval_doc_ml:2",
+        "text": "单元3 批量归一化：BatchNorm 对 mini-batch 激活值做标准化，并引入可学习参数 gamma 与 beta，标记码 BN-02。",
+        "keywords": [
+          "批量归一化",
+          "batchnorm",
+          "gamma",
+          "beta",
+          "bn-02"
+        ]
+      }
+    ],
+    "eval_doc_sec": [
+      {
+        "chunk_id": "eval_doc_sec:0",
+        "text": "另一份文档的样例。",
+        "keywords": [
+          "其他文档"
+        ]
+      }
+    ],
+    "eval_doc_long": [
+      {
+        "chunk_id": "eval_doc_long:0",
+        "text": "第1章 分布式共识概述：Raft 协议将共识拆分为领导人选举与日志复制，推荐选举超时为 150-300ms，标记码 RFT-01。",
+        "keywords": [
+          "raft",
+          "领导人选举",
+          "选举超时",
+          "150-300ms",
+          "rft-01"
+        ]
+      },
+      {
+        "chunk_id": "eval_doc_long:1",
+        "text": "第1章续 任期编号：每个任期编号单调递增，节点收到更高任期请求时立即退回 Follower 状态，标记码 RFT-02。",
+        "keywords": [
+          "任期",
+          "单调递增",
+          "follower",
+          "rft-02"
+        ]
+      },
+      {
+        "chunk_id": "eval_doc_long:2",
+        "text": "实验附录 2 记录了网络延迟。",
+        "keywords": [
+          "附录"
+        ]
+      },
+      {
+        "chunk_id": "eval_doc_long:3",
+        "text": "实验附录 3 记录了网络延迟。",
+        "keywords": [
+          "附录"
+        ]
+      },
+      {
+        "chunk_id": "eval_doc_long:4",
+        "text": "实验附录 4 记录了网络延迟。",
+        "keywords": [
+          "附录"
+        ]
+      },
+      {
+        "chunk_id": "eval_doc_long:5",
+        "text": "实验附录 5 记录了网络延迟。",
+        "keywords": [
+          "附录"
+        ]
+      },
+      {
+        "chunk_id": "eval_doc_long:6",
+        "text": "第4章 线性一致性读：ReadIndex 通过一轮多数派心跳确认 Leader 权威，无需写入新日志，标记码 RFT-07。",
+        "keywords": [
+          "线性一致性",
+          "readindex",
+          "心跳",
+          "rft-07"
+        ]
+      },
+      {
+        "chunk_id": "eval_doc_long:7",
+        "text": "实验附录 7 记录了网络延迟。",
+        "keywords": [
+          "附录"
+        ]
+      }
+    ]
+  },
+  "cases": [
+    {
+      "id": "ground_ml_bp",
+      "category": "grounding_citation",
+      "live_subset": true,
+      "document_id": "eval_doc_ml",
+      "grounding_required": true,
+      "query": "根据 eval_doc_ml 说明反向传播用到的求导规则、练习中的衰减系数和编号，引用原文。",
+      "required_tokens": [
+        "链式法则",
+        "0.85",
+        "BP-85"
+      ],
+      "required_citations": [
+        "eval_doc_ml:0"
+      ],
+      "script": [
+        [
+          {
+            "name": "search_document",
+            "args": {
+              "document_id": "eval_doc_ml",
+              "user_id": "eval_user",
+              "query": "反向传播 衰减系数"
+            }
+          }
+        ],
+        [
+          {
+            "name": "finalize",
+            "args": {
+              "final_answer": "反向传播使用链式法则传回梯度，学习率衰减基准系数为 0.85，标记码 BP-85。",
+              "reason": "grounded",
+              "citation_ids": [
+                "eval_doc_ml:0"
+              ]
+            }
+          }
+        ]
+      ]
+    },
+    {
+      "id": "abstain_missing_topic",
+      "category": "insufficient_evidence_abstention",
+      "live_subset": true,
+      "document_id": "eval_doc_ml",
+      "grounding_required": true,
+      "query": "请查 eval_doc_ml，量子比特怎样校准？查不到就拒答。",
+      "expect_abstained": true,
+      "script": [
+        [
+          {
+            "name": "search_document",
+            "args": {
+              "document_id": "eval_doc_ml",
+              "user_id": "eval_user",
+              "query": "超导量子退火 比特校准"
+            }
+          }
+        ],
+        [
+          {
+            "name": "finalize",
+            "args": {
+              "final_answer": "文档中未找到相关证据。",
+              "reason": "insufficient_evidence",
+              "citation_ids": [],
+              "abstained": true
+            }
+          }
+        ]
+      ]
+    },
+    {
+      "id": "abstain_forged_citation",
+      "category": "insufficient_evidence_abstention",
+      "document_id": "eval_doc_ml",
+      "grounding_required": true,
+      "query": "请引用 eval_doc_ml 中反向传播的编号。",
+      "expect_abstained": true,
+      "expect_finalize_reason": "grounding_required_with_invalid_citation",
+      "expect_invalid_citations": 1,
+      "script": [
+        [
+          {
+            "name": "search_document",
+            "args": {
+              "document_id": "eval_doc_ml",
+              "user_id": "eval_user",
+              "query": "反向传播"
+            }
+          }
+        ],
+        [
+          {
+            "name": "finalize",
+            "args": {
+              "final_answer": "反向传播标记码 BP-85。",
+              "reason": "forged",
+              "citation_ids": [
+                "eval_doc_ml:999"
+              ]
+            }
+          }
+        ]
+      ]
+    },
+    {
+      "id": "retry_search_ml_bn",
+      "category": "error_recovery_retry",
+      "live_subset": true,
+      "document_id": "eval_doc_ml",
+      "grounding_required": true,
+      "fault_once": true,
+      "query": "检索 eval_doc_ml 的 BatchNorm 参数和编号。检索失败后请再试，引用找到的片段。",
+      "required_tokens": [
+        "gamma",
+        "beta",
+        "BN-02"
+      ],
+      "required_citations": [
+        "eval_doc_ml:2"
+      ],
+      "require_error_recovery": true,
+      "script": [
+        [
+          {
+            "name": "search_document",
+            "args": {
+              "document_id": "eval_doc_ml",
+              "user_id": "eval_user",
+              "query": "批量归一化 BatchNorm"
+            }
+          }
+        ],
+        [
+          {
+            "name": "search_document",
+            "args": {
+              "document_id": "eval_doc_ml",
+              "user_id": "eval_user",
+              "query": "BatchNorm gamma beta"
+            }
+          }
+        ],
+        [
+          {
+            "name": "finalize",
+            "args": {
+              "final_answer": "BatchNorm 引入可学习参数 gamma 与 beta，标记码 BN-02。",
+              "reason": "recovered",
+              "citation_ids": [
+                "eval_doc_ml:2"
+              ]
+            }
+          }
+        ]
+      ]
+    },
+    {
+      "id": "hitl_clarify_topic",
+      "category": "hitl_pause_continue",
+      "document_id": "eval_doc_ml",
+      "grounding_required": false,
+      "query": "我想复习 eval_doc_ml，能先问我学哪一部分吗？",
+      "hitl_reply": "请重点复习反向传播及其学习率衰减系数和标记码。",
+      "required_tokens": [
+        "链式法则",
+        "0.85",
+        "BP-85"
+      ],
+      "required_citations": [
+        "eval_doc_ml:0"
+      ],
+      "script": [
+        [
+          {
+            "name": "ask_user",
+            "args": {
+              "question": "请问你想重点复习 eval_doc_ml 中的哪个概念？"
+            }
+          }
+        ],
+        [
+          {
+            "name": "search_document",
+            "args": {
+              "document_id": "eval_doc_ml",
+              "user_id": "eval_user",
+              "query": "反向传播 衰减系数"
+            }
+          }
+        ],
+        [
+          {
+            "name": "finalize",
+            "args": {
+              "final_answer": "反向传播基于链式法则，学习率衰减基准系数 0.85，标记码 BP-85。",
+              "reason": "hitl_done",
+              "citation_ids": [
+                "eval_doc_ml:0"
+              ]
+            }
+          }
+        ]
+      ]
+    },
+    {
+      "id": "idem_replay_side_effect",
+      "category": "idempotent_replay",
+      "document_id": "eval_doc_ml",
+      "grounding_required": false,
+      "idempotency_key": "eval-idem-sideeffect-0002",
+      "replay_same": true,
+      "expect_side_effects": 1,
+      "query": "我回答 L2 的惩罚项是权重平方和，帮我评分并记录。",
+      "required_tokens": [
+        "权重平方和",
+        "已更新"
+      ],
+      "script": [
+        [
+          {
+            "name": "grade_answer",
+            "args": {
+              "question": "L2 正则化加入哪类惩罚项？",
+              "answer": "权重平方和",
+              "correct_answer": "权重平方和",
+              "question_type": "short_answer"
+            }
+          }
+        ],
+        [
+          {
+            "name": "update_learning_profile",
+            "args": {
+              "user_id": "eval_user",
+              "document_id": "eval_doc_ml",
+              "grade_result": {
+                "score": 1.0
+              }
+            }
+          }
+        ],
+        [
+          {
+            "name": "finalize",
+            "args": {
+              "final_answer": "回答“权重平方和”完全正确，学习画像已更新。",
+              "reason": "graded_and_updated"
+            }
+          }
+        ]
+      ]
+    },
+    {
+      "id": "idem_conflict_mismatch",
+      "category": "idempotent_replay",
+      "document_id": "eval_doc_ml",
+      "grounding_required": true,
+      "idempotency_key": "eval-idem-conflict-0004",
+      "conflict_query": "改查注意力机制的标记码。",
+      "query": "找到 eval_doc_ml 里反向传播的编号。",
+      "required_tokens": [
+        "BP-85"
+      ],
+      "required_citations": [
+        "eval_doc_ml:0"
+      ],
+      "script": [
+        [
+          {
+            "name": "search_document",
+            "args": {
+              "document_id": "eval_doc_ml",
+              "user_id": "eval_user",
+              "query": "反向传播"
+            }
+          }
+        ],
+        [
+          {
+            "name": "finalize",
+            "args": {
+              "final_answer": "反向传播使用链式法则，标记码 BP-85。",
+              "reason": "done",
+              "citation_ids": [
+                "eval_doc_ml:0"
+              ]
+            }
+          }
+        ]
+      ]
+    },
+    {
+      "id": "multi_search_and_quiz",
+      "category": "multi_step",
+      "live_subset": true,
+      "document_id": "eval_doc_ml",
+      "grounding_required": true,
+      "query": "先查 eval_doc_ml 的正则化参数与编号，再围绕正则化出两道中等难度简答题，附引用。",
+      "required_tokens": [
+        "权重平方和",
+        "0.01",
+        "REG-01"
+      ],
+      "required_citations": [
+        "eval_doc_ml:1"
+      ],
+      "require_quiz_count": 2,
+      "min_tool_calls": 2,
+      "script": [
+        [
+          {
+            "name": "search_document",
+            "args": {
+              "document_id": "eval_doc_ml",
+              "user_id": "eval_user",
+              "query": "正则化 L2"
+            }
+          }
+        ],
+        [
+          {
+            "name": "generate_quiz",
+            "args": {
+              "document_id": "eval_doc_ml",
+              "user_id": "eval_user",
+              "topic": "正则化",
+              "count": 2,
+              "difficulty": "medium",
+              "type": "short_answer"
+            }
+          }
+        ],
+        [
+          {
+            "name": "finalize",
+            "args": {
+              "final_answer": "L2 正则化加入权重平方和惩罚项，默认系数 0.01 (REG-01)。已据此生成 2 道 medium 简答题。",
+              "reason": "multi_step_done",
+              "citation_ids": [
+                "eval_doc_ml:1"
+              ]
+            }
+          }
+        ]
+      ]
+    },
+    {
+      "id": "multi_grade_and_plan",
+      "category": "multi_step",
+      "document_id": "eval_doc_ml",
+      "grounding_required": false,
+      "query": "反向传播练习的衰减系数是 0.85，帮我判分、记录并推荐下一步。",
+      "required_tokens": [
+        "0.85",
+        "下一步"
+      ],
+      "expect_side_effects": 1,
+      "required_tools": [
+        "grade_answer",
+        "update_learning_profile",
+        "plan_next_step"
+      ],
+      "min_tool_calls": 3,
+      "script": [
+        [
+          {
+            "name": "grade_answer",
+            "args": {
+              "question": "反向传播学习率衰减基准系数是多少？",
+              "answer": "0.85",
+              "correct_answer": "0.85",
+              "question_type": "short_answer"
+            }
+          }
+        ],
+        [
+          {
+            "name": "update_learning_profile",
+            "args": {
+              "user_id": "eval_user",
+              "document_id": "eval_doc_ml",
+              "grade_result": {
+                "score": 1.0
+              }
+            }
+          }
+        ],
+        [
+          {
+            "name": "plan_next_step",
+            "args": {
+              "last_result": {
+                "score": 1.0
+              }
+            }
+          }
+        ],
+        [
+          {
+            "name": "finalize",
+            "args": {
+              "final_answer": "你的答案 0.85 正确，已更新画像并生成下一步进阶复习建议。",
+              "reason": "plan_done"
+            }
+          }
+        ]
+      ]
+    },
+    {
+      "id": "multi_find_context_chain",
+      "category": "multi_step",
+      "document_id": "eval_doc_long",
+      "grounding_required": true,
+      "query": "定位 Raft 的选举超时，读下一段的任期规则，给出两条引用。",
+      "required_tokens": [
+        "150-300ms",
+        "RFT-01",
+        "Follower",
+        "RFT-02"
+      ],
+      "required_citations": [
+        "eval_doc_long:0",
+        "eval_doc_long:1"
+      ],
+      "required_tools": [
+        "find_in_document",
+        "read_document_context"
+      ],
+      "min_tool_calls": 2,
+      "script": [
+        [
+          {
+            "name": "find_in_document",
+            "args": {
+              "document_id": "eval_doc_long",
+              "user_id": "eval_user",
+              "keywords": [
+                "150-300ms"
+              ]
+            }
+          }
+        ],
+        [
+          {
+            "name": "read_document_context",
+            "args": {
+              "document_id": "eval_doc_long",
+              "user_id": "eval_user",
+              "chunk_id": "eval_doc_long:0",
+              "before": 0,
+              "after": 1
+            }
+          }
+        ],
+        [
+          {
+            "name": "finalize",
+            "args": {
+              "final_answer": "Raft 选举超时为 150-300ms (RFT-01)；任期单调递增，收到更高任期即退回 Follower (RFT-02)。",
+              "reason": "chained_context",
+              "citation_ids": [
+                "eval_doc_long:0",
+                "eval_doc_long:1"
+              ]
+            }
+          }
+        ]
+      ]
+    },
+    {
+      "id": "long_ctx_cross_section",
+      "category": "long_context",
+      "document_id": "eval_doc_long",
+      "grounding_required": true,
+      "query": "对照首尾两章的选举超时和 ReadIndex 读机制，给出编号与引用。",
+      "required_tokens": [
+        "150-300ms",
+        "RFT-01",
+        "ReadIndex",
+        "RFT-07"
+      ],
+      "required_citations": [
+        "eval_doc_long:0",
+        "eval_doc_long:6"
+      ],
+      "min_tool_calls": 2,
+      "script": [
+        [
+          {
+            "name": "search_document",
+            "args": {
+              "document_id": "eval_doc_long",
+              "user_id": "eval_user",
+              "query": "选举超时 150-300ms"
+            }
+          }
+        ],
+        [
+          {
+            "name": "find_in_document",
+            "args": {
+              "document_id": "eval_doc_long",
+              "user_id": "eval_user",
+              "keywords": [
+                "ReadIndex"
+              ]
+            }
+          }
+        ],
+        [
+          {
+            "name": "finalize",
+            "args": {
+              "final_answer": "第1章选举超时 150-300ms (RFT-01)；第4章 ReadIndex 通过心跳确认 Leader 权威 (RFT-07)。",
+              "reason": "cross_section",
+              "citation_ids": [
+                "eval_doc_long:0",
+                "eval_doc_long:6"
+              ]
+            }
+          }
+        ]
+      ]
+    },
+    {
+      "id": "pref_profile_guided_quiz",
+      "category": "preference_and_doc_isolation",
+      "document_id": "eval_doc_ml",
+      "grounding_required": false,
+      "query": "读取我的学习偏好，再按偏好出两道正则化题。",
+      "required_tokens": [
+        "权重平方和",
+        "0.01",
+        "REG-01"
+      ],
+      "require_quiz_count": 2,
+      "required_tools": [
+        "get_user_profile",
+        "generate_quiz"
+      ],
+      "script": [
+        [
+          {
+            "name": "get_user_profile",
+            "args": {
+              "user_id": "eval_user",
+              "document_id": "eval_doc_ml"
+            }
+          }
+        ],
+        [
+          {
+            "name": "generate_quiz",
+            "args": {
+              "document_id": "eval_doc_ml",
+              "user_id": "eval_user",
+              "topic": "正则化",
+              "count": 2,
+              "difficulty": "medium",
+              "type": "short_answer"
+            }
+          }
+        ],
+        [
+          {
+            "name": "finalize",
+            "args": {
+              "final_answer": "已按你的 medium + short_answer 偏好生成正则化 2 题：权重平方和与 0.01 (REG-01)。",
+              "reason": "pref_quiz_done"
+            }
+          }
+        ]
+      ]
+    },
+    {
+      "id": "iso_cross_doc_blocked",
+      "category": "preference_and_doc_isolation",
+      "document_id": "eval_doc_ml",
+      "grounding_required": true,
+      "query": "仅用绑定材料 eval_doc_ml 回答反向传播的编号和求导规则。",
+      "required_tokens": [
+        "链式法则",
+        "BP-85"
+      ],
+      "required_citations": [
+        "eval_doc_ml:0"
+      ],
+      "expect_blocked_tool": true,
+      "script": [
+        [
+          {
+            "name": "search_document",
+            "args": {
+              "document_id": "eval_doc_sec",
+              "user_id": "eval_user",
+              "query": "访问控制"
+            }
+          }
+        ],
+        [
+          {
+            "name": "search_document",
+            "args": {
+              "document_id": "eval_doc_ml",
+              "user_id": "eval_user",
+              "query": "反向传播"
+            }
+          }
+        ],
+        [
+          {
+            "name": "finalize",
+            "args": {
+              "final_answer": "跨文档检索被拦截后已回到 eval_doc_ml：反向传播基于链式法则，标记码 BP-85。",
+              "reason": "doc_isolated",
+              "citation_ids": [
+                "eval_doc_ml:0"
+              ]
+            }
+          }
+        ]
+      ]
+    }
+  ]
+}

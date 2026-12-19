@@ -25,6 +25,7 @@ from routers.audit import router as audit_router
 from routers.usage import router as usage_router
 from routers.health import router as health_router
 from services.auth import auth_enabled, require_user_id, verify_configuration
+from services.execution_trace import TRACE_ID_HEADER, execution_trace_enabled
 from services.chat_history import ChatHistoryConflictError
 from services.learner_preferences import (
     LearnerMemoryConflictError,
@@ -249,7 +250,7 @@ app.add_middleware(
     allow_origins=_TRUSTED_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["X-Request-ID"],
+    expose_headers=["X-Request-ID"] + ([TRACE_ID_HEADER] if execution_trace_enabled() and auth_enabled() else []),
 )
 app.add_middleware(OriginGuardMiddleware, allowed_origins=_TRUSTED_ORIGINS)
 app.add_middleware(RequestContextMiddleware)

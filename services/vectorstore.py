@@ -34,6 +34,7 @@ from services.query_rewriter import (
 )
 from services.tokenization import BM25_TOKENIZER_ID
 from services.usage import usage_ledger
+from services.rank_fusion import weighted_rrf
 
 logger = logging.getLogger(__name__)
 load_dotenv(Path(__file__).parent.parent / ".env")
@@ -91,26 +92,6 @@ def hybrid_fusion_weights() -> tuple[float, float]:
         logger.warning("[vectorstore] both hybrid fusion weights are zero; using 1:1")
         return 1.0, 1.0
     return dense, bm25
-
-
-def weighted_rrf(
-    ranked_lists: list[tuple[float, list[str], list[str]]], limit: int, k: int = 60
-) -> tuple[list[str], list[str]]:
-    """Fuse (weight, ids, docs) rankings by weighted reciprocal rank.
-
-    Each list adds weight / (k + rank) for rank starting at 1. Ties keep the order
-    in which ids were first seen, so equal weights reproduce plain RRF exactly.
-    """
-    scores: dict[str, float] = {}
-    id_to_doc: dict[str, str] = {}
-    for weight, ids, docs in ranked_lists:
-        if weight == 0:
-            continue
-        for rank, (doc_id, doc) in enumerate(zip(ids, docs, strict=True)):
-            scores[doc_id] = scores.get(doc_id, 0) + weight / (k + rank + 1)
-            id_to_doc.setdefault(doc_id, doc)
-    top_ids = sorted(scores, key=scores.get, reverse=True)[:limit]
-    return top_ids, [id_to_doc[doc_id] for doc_id in top_ids]
 
 
 def _positive_integer_environment(name: str, default: int) -> int:
@@ -628,6 +609,7 @@ async def _embed(texts: list[str]):
     async def embed_attempt():
         response = await with_retry(
             lambda: client.embeddings.create(model=embedding_model, input=texts),
+            model_kind="embedding",
             max_retries=3,
             base_delay=1.0,
             timeout=30,

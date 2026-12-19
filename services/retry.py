@@ -16,6 +16,8 @@ import random
 
 from openai import APIConnectionError, APIStatusError, APITimeoutError, RateLimitError
 
+from services.execution_trace import trace_model_attempt
+
 logger = logging.getLogger(__name__)
 
 # 需要重试的暂时性错误
@@ -32,6 +34,8 @@ async def with_retry(
     max_retries: int = 3,
     base_delay: float = 1.0,
     timeout: float | None = None,
+    *,
+    model_kind: str | None = None,
 ):
     """指数退避重试（带 jitter）+ per-call timeout。
 
@@ -48,9 +52,10 @@ async def with_retry(
     last_exc = None
     for attempt in range(max_retries + 1):
         try:
-            if timeout is not None:
-                return await asyncio.wait_for(fn(), timeout=timeout)
-            return await fn()
+            with trace_model_attempt(model_kind):
+                if timeout is not None:
+                    return await asyncio.wait_for(fn(), timeout=timeout)
+                return await fn()
 
         except asyncio.TimeoutError:
             # per-call 超时：cancel 已传到底层 coroutine

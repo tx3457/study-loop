@@ -1,6 +1,6 @@
 # V1 application boundary
 
-Implemented V1 boundary; execution evidence and limitations are recorded in LIGHTRAG_STATUS.md.
+See the [knowledge base guide](../../LIGHTRAG.md) for setup, recovery and operational limits.
 
 ## Transport and identity
 

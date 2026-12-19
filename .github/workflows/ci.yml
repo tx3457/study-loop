@@ -75,6 +75,20 @@ jobs:
           --cov-report=term-missing:skip-covered
       - name: Run deterministic Agent demo
         run: python scripts/demo_react_tutor_agent.py
+      - name: Verify offline Autonomous tool use and citations
+        run: python scripts/evaluate_autonomous.py --output "$RUNNER_TEMP/autonomous.json"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Prepare Chromium for the integrated learning flow
+        working-directory: frontend
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+      - name: Verify learning and recovery across an API restart
+        run: python scripts/run_learning_flow.py
 
   dependency-audit:
     runs-on: ubuntu-latest
@@ -175,8 +189,8 @@ jobs:
         run: python scripts/verify_lightrag_contract.py
       - name: Verify knowledge-service state and real SDK integration
         run: python -m pytest -q --confcutdir=tests/graph_service tests/graph_service
-      - name: Verify frozen evaluation inputs without live models
-        run: python scripts/evaluate_knowledge.py
+      - name: Verify knowledge manifests with synthetic inputs
+        run: python -m pytest -q --noconftest tests/test_knowledge_fixtures.py
 
   frontend:
     runs-on: ubuntu-latest
@@ -218,14 +232,6 @@ jobs:
         run: npm run test:e2e
         env:
           CI: "true"
-      - name: Upload Playwright diagnostics
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: study-loop-playwright-${{ github.run_attempt }}
-          path: output/playwright/
-          if-no-files-found: warn
-          retention-days: 7
 
   compose-config:
     runs-on: ubuntu-latest

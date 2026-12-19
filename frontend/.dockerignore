@@ -2,6 +2,9 @@ node_modules/
 dist/
 output/
 e2e/
+e2e-real/
+playwright-report/
+test-results/
 *.log
 .env
 .env.*
