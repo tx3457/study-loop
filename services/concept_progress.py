@@ -8,6 +8,7 @@ point name, a prompt hint, or merely opening the dashboard.
 from __future__ import annotations
 
 from datetime import date, timedelta
+from heapq import nlargest
 from typing import Any
 
 from services.concept_identity import light_normalize_text, resolve_confirmed_point
@@ -50,6 +51,43 @@ def _valid_day(value: Any) -> str | None:
         return None
 
 
+def _evidence_order(row: dict[str, Any]) -> tuple[str, str]:
+    return (
+        str(row.get("observed_at") or row.get("review_date") or ""),
+        str(row.get("session_id") or ""),
+    )
+
+
+def _merge_observation(
+    by_session: dict[str, dict[str, Any]], observation: dict[str, Any]
+) -> None:
+    """Merge one observation into a bounded session-level evidence record."""
+    session_id = observation.get("session_id")
+    passed = observation.get("passed")
+    if not isinstance(session_id, str) or not session_id.strip() or type(passed) is not bool:
+        return
+    observed_at = str(observation.get("observed_at") or "")
+    review_day = _valid_day(observation.get("review_date") or observed_at)
+    evidence_kind = "variant" if observation.get("evidence_kind") == "variant" else "original"
+    current = by_session.get(session_id)
+    if current is None:
+        by_session[session_id] = {
+            "session_id": session_id,
+            "passed": passed,
+            "observed_at": observed_at,
+            "review_date": review_day,
+            "evidence_kind": evidence_kind,
+        }
+        return
+    current["passed"] = bool(current["passed"] and passed)
+    if evidence_kind == "variant":
+        current["evidence_kind"] = "variant"
+    if observed_at > str(current.get("observed_at") or ""):
+        current["observed_at"] = observed_at
+    if review_day and (not current.get("review_date") or review_day > current["review_date"]):
+        current["review_date"] = review_day
+
+
 def _merge_session_observations(observations: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Collapse aliases/questions from one session conservatively.
 
@@ -61,33 +99,10 @@ def _merge_session_observations(observations: list[dict[str, Any]]) -> list[dict
     for observation in observations:
         if not isinstance(observation, dict):
             continue
-        session_id = observation.get("session_id")
-        passed = observation.get("passed")
-        if not isinstance(session_id, str) or not session_id.strip() or type(passed) is not bool:
-            continue
-        observed_at = str(observation.get("observed_at") or "")
-        review_day = _valid_day(observation.get("review_date") or observed_at)
-        evidence_kind = "variant" if observation.get("evidence_kind") == "variant" else "original"
-        current = by_session.get(session_id)
-        if current is None:
-            by_session[session_id] = {
-                "session_id": session_id,
-                "passed": passed,
-                "observed_at": observed_at,
-                "review_date": review_day,
-                "evidence_kind": evidence_kind,
-            }
-            continue
-        current["passed"] = bool(current["passed"] and passed)
-        if evidence_kind == "variant":
-            current["evidence_kind"] = "variant"
-        if observed_at > str(current.get("observed_at") or ""):
-            current["observed_at"] = observed_at
-        if review_day and (not current.get("review_date") or review_day > current["review_date"]):
-            current["review_date"] = review_day
+        _merge_observation(by_session, observation)
     return sorted(
         by_session.values(),
-        key=lambda row: (str(row.get("observed_at") or ""), row["session_id"]),
+        key=_evidence_order,
     )
 
 
@@ -116,25 +131,26 @@ def build_concept_progress(
         item = raw_items.get(raw_key)
         observations_by_session = raw_observations.get(raw_key)
         if not isinstance(item, dict):
-            candidates = (
-                list(observations_by_session.values())
-                if isinstance(observations_by_session, dict)
-                else []
-            )
             item = next(
-                (candidate for candidate in candidates if isinstance(candidate, dict)), None
+                (
+                    candidate
+                    for candidate in (
+                        observations_by_session.values()
+                        if isinstance(observations_by_session, dict)
+                        else ()
+                    )
+                    if isinstance(candidate, dict)
+                ),
+                None,
             )
         if not isinstance(item, dict) or not str(item.get("point") or "").strip():
             continue
         identity = _group_identity(str(raw_key), item, concept_state)
-        group = grouped.setdefault(identity, {"raw_keys": [], "observations": []})
-        group["raw_keys"].append(str(raw_key))
+        group = grouped.setdefault(identity, {"sessions": {}})
         if isinstance(observations_by_session, dict):
-            group["observations"].extend(
-                observation
-                for observation in observations_by_session.values()
-                if isinstance(observation, dict)
-            )
+            for observation in observations_by_session.values():
+                if isinstance(observation, dict):
+                    _merge_observation(group["sessions"], observation)
 
     effective_by_identity: dict[tuple[str, str, str], tuple[str, dict[str, Any]]] = {}
     for schedule_key, item in _effective_schedule_items(state, concept_state):
@@ -152,28 +168,70 @@ def build_concept_progress(
         schedule_key, item = effective
         point = str(item.get("point") or "").strip()
         document_id = item.get("document_id")
-        sessions = _merge_session_observations(group["observations"])
-        first_day = next(
-            (row["review_date"] for row in sessions if row.get("review_date")),
-            None,
+        sessions = group["sessions"]
+        first_day = min(
+            (row["review_date"] for row in sessions.values() if row.get("review_date")),
+            default=None,
         )
-        for evidence in sessions:
-            evidence["timing"] = (
-                "cross_day"
-                if first_day and evidence.get("review_date") and evidence["review_date"] > first_day
-                else "same_day"
-            )
+        weekly_attempts = 0
+        weekly_passed = 0
+        weekly_variants = 0
+        pass_count = 0
+        variant_pass_count = 0
+        cross_day_pass_count = 0
+        cross_day_variant_pass_count = 0
+        evidence_days: set[str] = set()
+        latest: dict[str, Any] | None = None
+        for evidence in sessions.values():
+            review_day = evidence.get("review_date")
+            if review_day:
+                evidence_days.add(review_day)
+            if start <= (review_day or "") <= end.isoformat():
+                weekly_attempts += 1
+                weekly_passed += int(evidence["passed"])
+                weekly_variants += int(evidence["evidence_kind"] == "variant")
+            if evidence["passed"]:
+                pass_count += 1
+                is_variant = evidence["evidence_kind"] == "variant"
+                is_cross_day = bool(first_day and review_day and review_day > first_day)
+                variant_pass_count += int(is_variant)
+                cross_day_pass_count += int(is_cross_day)
+                cross_day_variant_pass_count += int(is_cross_day and is_variant)
+            if latest is None or _evidence_order(evidence) > _evidence_order(latest):
+                latest = evidence
 
-        weekly = [
-            row for row in sessions if start <= (row["review_date"] or "") <= end.isoformat()
-        ]
-        passed = [row for row in sessions if row["passed"]]
-        variant_pass_count = sum(row["evidence_kind"] == "variant" for row in passed)
-        cross_day_pass_count = sum(row["timing"] == "cross_day" for row in passed)
-        cross_day_variant_pass_count = sum(
-            row["timing"] == "cross_day" and row["evidence_kind"] == "variant" for row in passed
+        latest_passed = latest["passed"] if latest is not None else None
+        if not sessions:
+            learning_status = "unverified"
+        elif latest_passed is False:
+            learning_status = "needs_reinforcement"
+        elif cross_day_variant_pass_count > 0:
+            learning_status = "cross_day_variant_passed"
+        elif cross_day_pass_count > 0:
+            learning_status = "cross_day_passed"
+        elif pass_count > 0:
+            learning_status = "initial_understanding"
+        else:
+            learning_status = "needs_reinforcement"
+
+        recent_sessions = nlargest(
+            _RECENT_EVIDENCE_LIMIT,
+            sessions.values(),
+            key=_evidence_order,
         )
-        evidence_days = sorted({row["review_date"] for row in sessions if row.get("review_date")})
+        recent_evidence = [
+            {
+                **evidence,
+                "timing": (
+                    "cross_day"
+                    if first_day
+                    and evidence.get("review_date")
+                    and evidence["review_date"] > first_day
+                    else "same_day"
+                ),
+            }
+            for evidence in recent_sessions
+        ]
 
         ignored_rule = _find_matching_ignore_rule(
             controls,
@@ -201,9 +259,9 @@ def build_concept_progress(
                 "last_reviewed_on": item.get("last"),
                 "consecutive_correct": max(0, int(item.get("n", 0) or 0)),
                 "last_seven_days": {
-                    "attempts": len(weekly),
-                    "passed": sum(row["passed"] for row in weekly),
-                    "variants": sum(row["evidence_kind"] == "variant" for row in weekly),
+                    "attempts": weekly_attempts,
+                    "passed": weekly_passed,
+                    "variants": weekly_variants,
                 },
                 "evidence_session_count": len(sessions),
                 "evidence_day_count": len(evidence_days),
@@ -217,7 +275,9 @@ def build_concept_progress(
                     if sessions
                     else "no_verified_observations"
                 ),
-                "recent_evidence": list(reversed(sessions[-_RECENT_EVIDENCE_LIMIT:])),
+                "learning_status": learning_status,
+                "latest_observation_passed": latest_passed,
+                "recent_evidence": recent_evidence,
                 "action_ref": action_ref,
             }
         )

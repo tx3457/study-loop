@@ -146,4 +146,222 @@ test('流意外断开时不能将半段回答当成已保存结果', async ({ pa
   await expect(page.getByRole('alert')).toContainText('回复中断')
   await expect(page.getByRole('button', { name: '使用原请求重试' })).toBeVisible()
   await expect(page.getByRole('button', { name: '存入笔记' })).toHaveCount(0)
+  await page.getByLabel('给 AI 导师发消息').fill('换个问题')
+  await page.getByRole('button', { name: '放弃待恢复请求' }).click()
+  await expect(page.getByRole('button', { name: '发送', exact: true })).toBeEnabled()
+})
+
+test('刷新后手动沿用原请求完整设置且不覆盖新草稿', async ({ page }) => {
+  const attempts = []
+  await page.route('/api/**', async route => {
+    const request = route.request()
+    const path = new URL(request.url()).pathname
+    if (path === '/api/knowledge-bases/capabilities') {
+      return route.fulfill({ json: { enabled: false, available: false } })
+    }
+    if (path === '/api/documents') return route.fulfill({ json: { documents: ['并发编程.pdf'] } })
+    if (path === '/api/tutor/threads') return route.fulfill({ json: { items: [] } })
+    if (path.startsWith('/api/tutor/threads/')) {
+      return route.fulfill({ status: 404, json: { detail: 'not saved' } })
+    }
+    if (path === '/api/tutor/stream') {
+      attempts.push({ key: request.headers()['idempotency-key'], body: request.postDataJSON() })
+      return route.fulfill({
+        contentType: 'text/event-stream',
+        body: attempts.length === 1
+          ? 'data: {"type":"delta","text":"半段回答"}\n\n'
+          : 'data: {"type":"delta","text":"恢复完成"}\n\ndata: {"type":"done"}\n\n',
+      })
+    }
+    return route.fulfill({ status: 500, json: { detail: `unexpected ${path}` } })
+  })
+
+  await page.goto('/tutor')
+  await page.getByLabel('教学方式').selectOption('exam')
+  await page.getByLabel('学习材料').selectOption('并发编程.pdf')
+  await page.getByLabel('参考学习记忆').uncheck()
+  await page.getByLabel('给 AI 导师发消息').fill('原问题')
+  await page.getByRole('button', { name: '发送' }).click()
+  await expect(page.getByRole('alert')).toContainText('回复中断')
+
+  await page.reload()
+  await expect(page.getByText('有一条未确认保存的请求')).toBeVisible()
+  await expect(page.getByRole('button', { name: '沿用原设置恢复' })).toBeVisible()
+  expect(attempts).toHaveLength(1)
+
+  await page.getByLabel('给 AI 导师发消息').fill('刷新后新写的草稿')
+  await page.getByRole('button', { name: '沿用原设置恢复' }).click()
+  await expect(page.getByText('恢复完成')).toBeVisible()
+  await expect(page.getByLabel('给 AI 导师发消息')).toHaveValue('刷新后新写的草稿')
+  expect(attempts).toHaveLength(2)
+  expect(attempts[1]).toEqual(attempts[0])
+  expect(attempts[1].body).toMatchObject({
+    document_id: '并发编程.pdf',
+    mode: 'exam',
+    use_memory: false,
+    message: '原问题',
+  })
+})
+
+test('待恢复请求若已保存则只恢复历史而不重复发送', async ({ page }) => {
+  let streamCalls = 0
+  await page.addInitScript(() => {
+    sessionStorage.setItem('study-loop.tutor.recovery.v1', JSON.stringify({
+      version: 1,
+      message: '已经保存的问题',
+      conversationId: 'recovered-conversation',
+      idempotencyKey: '12345678-recovery-key',
+      documentId: null,
+      mode: 'guide',
+      useMemory: true,
+      turnCountBefore: 0,
+    }))
+  })
+  await page.route('/api/**', async route => {
+    const path = new URL(route.request().url()).pathname
+    if (path === '/api/knowledge-bases/capabilities') {
+      return route.fulfill({ json: { enabled: false, available: false } })
+    }
+    if (path === '/api/documents') return route.fulfill({ json: { documents: [] } })
+    // The recovery conversation is deliberately absent from the first history page.
+    if (path === '/api/tutor/threads') return route.fulfill({ json: { items: [] } })
+    if (path === '/api/tutor/threads/recovered-conversation') {
+      return route.fulfill({ json: {
+        document_id: null,
+        total: 1,
+        turns: [{
+          user_message: '已经保存的问题',
+          assistant_message: '已保存的回答',
+          request_key: '12345678-recovery-key',
+          sources: [],
+        }],
+      } })
+    }
+    if (path === '/api/tutor/stream') {
+      streamCalls += 1
+      return route.fulfill({ contentType: 'text/event-stream', body: 'data: {"type":"done"}\n\n' })
+    }
+    return route.fulfill({ json: { enabled: false, available: false } })
+  })
+
+  await page.goto('/tutor')
+  await expect(page.getByText('已保存的回答')).toBeVisible()
+  await expect(page.getByText('上次请求已保存，无需重试。')).toBeVisible()
+  await expect(page.getByRole('button', { name: '沿用原设置恢复' })).toHaveCount(0)
+  expect(streamCalls).toBe(0)
+  await expect.poll(() => page.evaluate(() => sessionStorage.getItem('study-loop.tutor.recovery.v1'))).toBeNull()
+})
+
+test('相同文字但请求标识不同不能误判为已保存', async ({ page }) => {
+  await page.addInitScript(() => {
+    sessionStorage.setItem('study-loop.tutor.recovery.v1', JSON.stringify({
+      version: 1,
+      message: '重复问题',
+      conversationId: 'same-text-conversation',
+      idempotencyKey: '12345678-pending-key',
+      documentId: null,
+      mode: 'guide',
+      useMemory: true,
+      turnCountBefore: 0,
+    }))
+  })
+  await page.route('/api/**', route => {
+    const path = new URL(route.request().url()).pathname
+    if (path === '/api/documents') return route.fulfill({ json: { documents: [] } })
+    if (path === '/api/tutor/threads') return route.fulfill({ json: { items: [] } })
+    if (path === '/api/tutor/threads/same-text-conversation') {
+      return route.fulfill({ json: {
+        document_id: null,
+        total: 1,
+        turns: [{
+          user_message: '重复问题',
+          assistant_message: '另一标签页的回答',
+          request_key: '12345678-other-tab-key',
+          sources: [],
+        }],
+      } })
+    }
+    return route.fulfill({ json: { enabled: false, available: false } })
+  })
+
+  await page.goto('/tutor')
+  await expect(page.getByText('有一条未确认保存的请求')).toBeVisible()
+  await expect(page.getByRole('button', { name: '沿用原设置恢复' })).toBeVisible()
+  await expect(page.getByText('上次请求已保存，无需重试。')).toHaveCount(0)
+  await expect.poll(() => page.evaluate(() => (
+    JSON.parse(sessionStorage.getItem('study-loop.tutor.recovery.v1')).idempotencyKey
+  ))).toBe('12345678-pending-key')
+})
+
+test('切换其他历史不会丢弃待恢复请求，只有明确放弃才清除', async ({ page }) => {
+  await page.addInitScript(() => {
+    sessionStorage.setItem('study-loop.tutor.recovery.v1', JSON.stringify({
+      version: 1,
+      message: '待恢复问题',
+      conversationId: 'pending-conversation',
+      idempotencyKey: '12345678-pending-key',
+      documentId: null,
+      mode: 'direct',
+      useMemory: false,
+    }))
+  })
+  await page.route('/api/**', route => {
+    const path = new URL(route.request().url()).pathname
+    if (path === '/api/documents') return route.fulfill({ json: { documents: [] } })
+    if (path === '/api/tutor/threads') return route.fulfill({ json: { items: [
+      { conversation_id: 'older-conversation', document_id: null, title: '旧对话' },
+    ] } })
+    if (path === '/api/tutor/threads/older-conversation') {
+      return route.fulfill({ json: { document_id: null, turns: [] } })
+    }
+    if (path === '/api/tutor/threads/pending-conversation') {
+      return route.fulfill({ status: 404, json: { detail: 'not saved' } })
+    }
+    if (path === '/api/tutor/stream') {
+      return route.fulfill({
+        contentType: 'text/event-stream',
+        body: 'data: {"type":"delta","text":"恢复完成"}\n\ndata: {"type":"done"}\n\n',
+      })
+    }
+    return route.fulfill({ json: { enabled: false, available: false } })
+  })
+
+  await page.goto('/tutor')
+  await page.getByLabel('给 AI 导师发消息').fill('只属于待恢复会话的新草稿')
+  await page.getByRole('button', { name: /旧对话/ }).click()
+  await expect(page.getByText('有一条未确认保存的请求')).toBeVisible()
+  await expect(page.getByLabel('给 AI 导师发消息')).toHaveValue('')
+  await page.getByRole('button', { name: '沿用原设置恢复' }).click()
+  await expect(page.getByText('恢复完成')).toBeVisible()
+  await expect(page.getByLabel('给 AI 导师发消息')).toHaveValue('只属于待恢复会话的新草稿')
+
+  // Create another pending item to verify that only an explicit abandon clears it.
+  await page.evaluate(() => {
+    sessionStorage.setItem('study-loop.tutor.recovery.v1', JSON.stringify({
+      version: 1,
+      message: '再次待恢复',
+      conversationId: 'pending-conversation',
+      idempotencyKey: '12345678-second-pending-key',
+      documentId: null,
+      mode: 'direct',
+      useMemory: false,
+    }))
+  })
+  await page.reload()
+  await page.getByRole('button', { name: '放弃待恢复请求' }).click()
+  await expect(page.getByText('有一条未确认保存的请求')).toHaveCount(0)
+  await expect.poll(() => page.evaluate(() => sessionStorage.getItem('study-loop.tutor.recovery.v1'))).toBeNull()
+})
+
+test('会话存储不可用仍能提问并明确提示恢复限制', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(window, 'sessionStorage', { get() { throw new Error('blocked') } })
+  })
+  const requests = await mockTutorApi(page)
+  await page.goto('/tutor')
+  await page.getByLabel('给 AI 导师发消息').fill('解释内存可见性')
+  await page.getByRole('button', { name: '发送', exact: true }).click()
+  await expect(page.getByText('volatile 解决的是可见性。')).toBeVisible()
+  await expect(page.getByText(/当前浏览器无法暂存请求/)).toBeVisible()
+  expect(requests).toHaveLength(1)
 })

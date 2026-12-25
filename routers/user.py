@@ -3,6 +3,8 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 
+from models.learning_goal import GoalPlan
+from services import practice
 from services.auth import require_own_subject, require_user_id
 from services.concept_identity import (
     ConceptIdentityError,
@@ -50,6 +52,7 @@ class PreferencePatchRequest(BaseModel):
     set_preferences: dict[str, Any] = Field(default_factory=dict)
     unset_keys: list[str] = Field(default_factory=list)
     expires_at: str | None = Field(default=None, max_length=64)
+    goal_plan: GoalPlan | None = None
 
 
 class WeakPointRef(BaseModel):
@@ -188,6 +191,7 @@ async def put_memory_preferences(
         set_preferences=req.set_preferences,
         unset_keys=req.unset_keys,
         expires_at=req.expires_at,
+        **({"goal_plan": req.goal_plan} if req.goal_plan is not None else {}),
         idempotency_key=key,
     )
 
@@ -267,7 +271,8 @@ async def get_next_step_plan(
     user_id = require_own_subject(user_id, subject)
     if document_id is not None:
         await _verify_owned_document(document_id, user_id)
-    return await build_next_step_plan(user_id, document_id=document_id)
+    materials = {document_id} if document_id else set(await practice.list_documents(user_id))
+    return await build_next_step_plan(user_id, document_id=document_id, eligible_documents=materials)
 
 
 @router.post("/{user_id}/memory/next-plan/skip")

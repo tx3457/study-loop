@@ -201,6 +201,54 @@ class TestTutorHistoryStore(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.store.tutor_sources("alice", "plain-source"), {})
         await self.store.fail_turn(decision.claim)
 
+    async def test_last_tutor_activity_is_latest_nonempty_committed_turn_for_subject(self):
+        self.assertIsNone(await self.store.last_tutor_activity("alice"))
+
+        await self.store.bind_tutor_thread("alice", "tutor-empty", None)
+        pending_digest = chat_request_digest("alice", "tutor-empty", "pending")
+        pending = await self.store.claim_turn(
+            "alice", "tutor-empty", "pending-activity", pending_digest
+        )
+        assert pending.claim is not None
+        self.assertIsNone(await self.store.last_tutor_activity("alice"))
+        await self.store.fail_turn(pending.claim)
+
+        await self.store.bind_tutor_thread("alice", "tutor-a", None)
+        first_key = await self._complete("alice", "tutor-a", "第一问", "第一答")
+        self.assertEqual(await self.store.last_tutor_activity("alice"), 1_000.0)
+
+        self.clock.advance(2)
+        replay = await self.store.claim_turn(
+            "alice",
+            "tutor-a",
+            first_key,
+            chat_request_digest("alice", "tutor-a", "第一问"),
+        )
+        self.assertTrue(replay.replayed)
+        self.assertEqual(await self.store.last_tutor_activity("alice"), 1_000.0)
+
+        self.clock.advance(7)
+        await self.store.bind_tutor_thread("bob", "tutor-b", None)
+        await self._complete("bob", "tutor-b", "Bob 问题", "Bob 回答")
+        self.assertEqual(await self.store.last_tutor_activity("alice"), 1_000.0)
+
+        self.clock.advance(5)
+        await self._complete("alice", "tutor-a", "第二问", "第二答")
+        self.assertEqual(await self.store.last_tutor_activity("alice"), 1_014.0)
+
+        self.clock.advance(3)
+        await self.store.bind_tutor_thread("alice", "tutor-blank", None)
+        await self._complete("alice", "tutor-blank", "   ", "不应计入")
+        self.assertEqual(await self.store.last_tutor_activity("alice"), 1_014.0)
+
+        self.clock.advance(3)
+        await self._complete("alice", "tutor-blank", "非空问题", "   ")
+        self.assertEqual(await self.store.last_tutor_activity("alice"), 1_014.0)
+
+        self.clock.advance(3)
+        await self._complete("alice", "plain-chat", "普通聊天", "普通回答")
+        self.assertEqual(await self.store.last_tutor_activity("alice"), 1_014.0)
+
 
 if __name__ == "__main__":
     unittest.main()

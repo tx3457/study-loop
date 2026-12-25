@@ -1,3 +1,4 @@
+import asyncio
 import logging
 
 from fastapi import APIRouter, Body, Depends, Header, HTTPException
@@ -34,6 +35,135 @@ from services.wrong_questions import (
 router = APIRouter(prefix="/wrong-questions")
 logger = logging.getLogger(__name__)
 _VARIANT_START_OPERATION = "wrong_questions.variant_practice.v1"
+
+
+class _VariantLeaseKeeper:
+    """Renew a variant-generation receipt and fence work after ownership loss."""
+
+    def __init__(self, store, lease: ReceiptLease) -> None:
+        self._store = store
+        self._lease = lease
+        lease_seconds = float(getattr(store, "_lease_seconds", 10 * 60))
+        self._interval_seconds = max(0.001, min(lease_seconds / 3.0, 30.0))
+        self._renew_lock = asyncio.Lock()
+        self._stop_event = asyncio.Event()
+        self._lost_event = asyncio.Event()
+        self._lost_error: Exception | None = None
+        self._heartbeat: asyncio.Task[None] | None = None
+
+    @property
+    def lease(self) -> ReceiptLease:
+        return self._lease
+
+    def _lose(self, exc: Exception) -> None:
+        if self._lost_error is None:
+            self._lost_error = exc
+        self._lost_event.set()
+
+    async def renew_now(self) -> ReceiptLease:
+        async with self._renew_lock:
+            if self._lost_error is not None:
+                raise self._lost_error
+            if self._stop_event.is_set():
+                return self._lease
+            try:
+                renewed = await self._store.renew(self._lease)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                unavailable = QuizSessionApiError(
+                    503,
+                    "quiz_session_store_unavailable",
+                    "错题重练会话存储暂时不可用",
+                )
+                self._lose(unavailable)
+                raise unavailable from exc
+            if renewed is None:
+                lost = IdempotencyConflictError("in_progress")
+                self._lose(lost)
+                raise lost
+            self._lease = renewed
+            return renewed
+
+    async def _heartbeat_loop(self) -> None:
+        while not self._stop_event.is_set() and self._lost_error is None:
+            try:
+                await asyncio.wait_for(
+                    self._stop_event.wait(),
+                    timeout=self._interval_seconds,
+                )
+                return
+            except asyncio.TimeoutError:
+                pass
+            try:
+                await self.renew_now()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return
+
+    async def start(self) -> None:
+        if self._heartbeat is None:
+            self._heartbeat = asyncio.create_task(self._heartbeat_loop())
+
+    async def stop(self) -> None:
+        self._stop_event.set()
+        heartbeat = self._heartbeat
+        self._heartbeat = None
+        if heartbeat is None:
+            return
+        if not heartbeat.done():
+            heartbeat.cancel()
+        try:
+            await heartbeat
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
+
+    async def run(self, awaitable):
+        """Cancel the guarded operation promptly when renewal loses ownership."""
+        if self._lost_error is not None:
+            if asyncio.iscoroutine(awaitable):
+                awaitable.close()
+            raise self._lost_error
+
+        operation = asyncio.ensure_future(awaitable)
+        lost_waiter = asyncio.create_task(self._lost_event.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {operation, lost_waiter},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if operation in done:
+                if self._lost_error is not None:
+                    if not operation.cancelled():
+                        operation.exception()
+                    raise self._lost_error
+                return operation.result()
+
+            operation.cancel()
+            try:
+                await operation
+            except BaseException:
+                pass
+            assert self._lost_error is not None
+            raise self._lost_error
+        except BaseException:
+            if not operation.done():
+                operation.cancel()
+                try:
+                    await operation
+                except BaseException:
+                    pass
+            raise
+        finally:
+            if not lost_waiter.done():
+                lost_waiter.cancel()
+            try:
+                await lost_waiter
+            except BaseException:
+                pass
 
 
 class RepracticeRequest(BaseModel):
@@ -191,6 +321,7 @@ async def repractice(
         if variant_lease is None:
             raise RuntimeError("variant idempotency claim returned without ownership data")
 
+    lease_keeper = None
     try:
         if variant_lease is not None:
             # A creator can commit and release its receipt between our first
@@ -201,14 +332,20 @@ async def repractice(
             existing = await _find_started_variant(key, request_payload)
             if existing is not None:
                 return _response(existing)
+            lease_keeper = _VariantLeaseKeeper(request_idempotency, variant_lease)
+            await lease_keeper.start()
 
         try:
-            session, provenance = await prepare_repractice_with_provenance(
+            generation = prepare_repractice_with_provenance(
                 document_id,
                 user_id=user_id,
                 due_target_id=due_target_id,
                 variant=variant,
             )
+            if lease_keeper is None:
+                session, provenance = await generation
+            else:
+                session, provenance = await lease_keeper.run(generation)
         except VariantReviewGenerationError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except ValueError as exc:
@@ -219,17 +356,27 @@ async def repractice(
             )
             raise HTTPException(status_code=404, detail=detail) from exc
 
+        if lease_keeper is not None:
+            # This is the final ownership fence before publishing the generated
+            # quiz. The quiz-session start row remains the sole replay authority;
+            # the receipt only prevents overlapping provider work.
+            await lease_keeper.renew_now()
+
         aggregate = QuizSessionAggregate(
             origin="wrong_question",
             session=session,
             question_provenance=provenance,
         )
         try:
-            creation = await quiz_sessions.create(
+            create = quiz_sessions.create(
                 aggregate,
                 start_key=key,
                 start_request=request_payload if key else None,
             )
+            if lease_keeper is None:
+                creation = await create
+            else:
+                creation = await lease_keeper.run(create)
             return _response(creation.record)
         except QuizSessionPayloadTooLargeError as exc:
             raise QuizSessionApiError(
@@ -258,6 +405,8 @@ async def repractice(
                 "quiz_session_corrupt",
                 "错题重练会话数据无效，请重新开始",
             ) from exc
+        except IdempotencyConflictError:
+            raise
         except Exception as exc:
             logger.error(
                 "durable wrong-practice session create failed: %s",
@@ -269,4 +418,7 @@ async def repractice(
                 "错题重练会话存储暂时不可用",
             ) from exc
     finally:
+        if lease_keeper is not None:
+            await lease_keeper.stop()
+            variant_lease = lease_keeper.lease
         await _release_variant_claim(variant_lease)

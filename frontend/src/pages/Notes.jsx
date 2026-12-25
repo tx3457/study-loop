@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import LessonText from '../components/LessonText'
+import LearningBackup from '../components/LearningBackup'
 import {
   deleteNote, notesAsMarkdown, readNotesState, saveNote,
   storageUsage, subscribeNotes, updateNote,
@@ -63,7 +64,7 @@ export default function Notes() {
     <div className="notes-page">
       <header className="notes-hero">
         <div>
-          <p className="notes-kicker">仅保存在本机</p>
+          <p className="notes-kicker">默认保存在本机</p>
           <h1>学习笔记</h1>
           <p>收集讲解，写下自己的理解，也可以交给导师逐题提问。</p>
         </div>
@@ -81,6 +82,8 @@ export default function Notes() {
       {state.corrupted && <p className="notes-alert" role="alert">{state.message} {state.backedUp ? '新保存会基于已恢复内容继续。' : '备份失败，已暂停写入。'}</p>}
       {usage.nearLimit && <p className="notes-alert" role="status">本地笔记接近浏览器容量上限，请先导出备份。</p>}
       {error && <p className="notes-alert danger" role="alert">{error}</p>}
+
+      <LearningBackup onLocalChange={refresh} />
 
       <section className="notes-grid">
         <form className="notes-compose" onSubmit={addNote}>

@@ -1,9 +1,7 @@
 import asyncio
-import difflib
 import hashlib
 import json
 import logging
-import re
 import uuid
 from datetime import date
 
@@ -15,12 +13,21 @@ from models.session import (
     QuestionProvenanceSidecar,
     QuestionView,
     QuizSession,
+    compute_variant_evidence_sha256,
+    compute_variant_question_sha256,
 )
 from models.wrong_questions import WrongEntry, WrongQuestionBank
 from services import memory as memory_service
 from services.concept_identity import get_concept_identity_state, resolve_confirmed_point
 from services.memory import _WRONG_QUESTION_SOURCE_PREFIX, list_errors
-from services.srs import is_low_confidence_stem_fallback, resolve_due_review_target
+from services.quiz_concepts import question_grounding_error
+from services.srs import (
+    get_variant_review_history,
+    is_low_confidence_stem_fallback,
+    resolve_due_review_target,
+    variant_observations_match,
+    variant_questions_near_duplicate,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -29,58 +36,9 @@ class VariantReviewGenerationError(RuntimeError):
     """The provider did not return a usable, source-grounded variant question."""
 
 
-_TEXT_PART_RE = re.compile(r"[a-z0-9]+|[\u3400-\u9fff]+", re.IGNORECASE)
-_CONTENT_STOP_TERMS = {
-    "什么", "哪个", "以下", "上述", "根据", "材料", "正确", "错误", "问题",
-    "which", "what", "according", "correct", "incorrect", "question", "answer",
-}
-
-
-def _compact_text(value: str) -> str:
-    return "".join(_TEXT_PART_RE.findall(value.casefold()))
-
-
 def _is_near_duplicate(original: str, candidate: str) -> bool:
     """Reject cosmetic rewrites while preserving genuinely new contexts."""
-    left = _compact_text(original)
-    right = _compact_text(candidate)
-    if not left or not right:
-        return True
-    if left == right:
-        return True
-    shorter, longer = sorted((left, right), key=len)
-    if len(shorter) >= 6 and shorter in longer and len(shorter) / len(longer) >= 0.55:
-        return True
-    return difflib.SequenceMatcher(a=left, b=right, autojunk=False).ratio() >= 0.78
-
-
-def _content_terms(value: str) -> set[str]:
-    terms: set[str] = set()
-    for part in _TEXT_PART_RE.findall(value.casefold()):
-        if part in _CONTENT_STOP_TERMS:
-            continue
-        if part.isascii():
-            if len(part) >= 2:
-                terms.add(part)
-            continue
-        if len(part) == 1:
-            continue
-        terms.update(part[index:index + 2] for index in range(len(part) - 1))
-    return terms - _CONTENT_STOP_TERMS
-
-
-def _question_has_content_link(
-    question: Question,
-    *,
-    target_point: str,
-    chunks: list[str],
-) -> bool:
-    """Require a lexical concept link without claiming semantic entailment."""
-    assessed_text = "\n".join(
-        [question.question, question.answer, *(question.options or [])]
-    )
-    evidence_text = "\n".join([target_point, *chunks])
-    return bool(_content_terms(assessed_text) & _content_terms(evidence_text))
+    return variant_questions_near_duplicate(original, candidate)
 
 
 def _is_stem_fallback_target(target_point: str, question: str) -> bool:
@@ -215,12 +173,15 @@ async def _entries_for_due_target(
 async def mark_variant_availability(user_id: str, rows: list[dict]) -> None:
     """Annotate due-review rows with conservative variant-generation availability.
 
-    Error history is scanned once, concept identity is loaded once, and current
-    document availability is checked once per distinct document. The method is
-    fail-closed and does not generate questions or call a model.
+    Source-bound rows use targeted event reads; only unbound concept rows scan
+    their own document history. Concept identity is loaded once, and current
+    document availability is checked only for rows with a credible variant source.
+    The method is fail-closed and does not generate questions or call a model.
     """
     for row in rows:
-        row["variant_available"] = False
+        if isinstance(row, dict):
+            row["variant_available"] = False
+            row["original_available"] = False
     candidates = [
         row
         for row in rows
@@ -233,12 +194,37 @@ async def mark_variant_availability(user_id: str, rows: list[dict]) -> None:
     if not candidates:
         return
 
+    source_ids = {
+        str(row["source_error_id"])
+        for row in candidates
+        if row.get("source_error_id") is not None
+    }
+    unbound_documents = {
+        str(row["document_id"])
+        for row in candidates
+        if row.get("source_error_id") is None
+    }
     try:
-        error_rows = await memory_service._run_store_io(
-            lambda: memory_service._search_all_items(
-                memory_service._bank_ns(user_id, "error_log")
-            ),
-            operation_name="find_variant_review_sources",
+        raw_by_id = (
+            await memory_service.get_bank_events(user_id, "error_log", sorted(source_ids))
+            if source_ids
+            else {}
+        )
+
+        async def load_document_errors(document_id: str):
+            found = await memory_service._run_store_io(
+                lambda doc=document_id: memory_service._search_all_items(
+                    memory_service._bank_ns(user_id, "error_log"),
+                    event_filter={"document_id": doc},
+                ),
+                operation_name="find_variant_review_sources",
+            )
+            return document_id, found
+
+        rows_by_document = dict(
+            await asyncio.gather(
+                *(load_document_errors(doc) for doc in sorted(unbound_documents))
+            )
         )
         concepts = await get_concept_identity_state(user_id)
     except Exception as exc:
@@ -248,13 +234,12 @@ async def mark_variant_availability(user_id: str, rows: list[dict]) -> None:
         )
         return
 
-    raw_by_id = {str(item.key): item.value for item in error_rows}
     raw_by_document: dict[str, list[tuple[str, dict]]] = {}
-    for item in error_rows:
-        raw = item.value
-        document_id = raw.get("document_id") if isinstance(raw, dict) else None
-        if isinstance(document_id, str):
-            raw_by_document.setdefault(document_id, []).append((str(item.key), raw))
+    for document_id, error_rows in rows_by_document.items():
+        for item in error_rows:
+            raw = item.value
+            if isinstance(raw, dict) and raw.get("document_id") == document_id:
+                raw_by_document.setdefault(document_id, []).append((str(item.key), raw))
 
     from services.vectorstore import ensure_document_available
 
@@ -265,23 +250,21 @@ async def mark_variant_availability(user_id: str, rows: list[dict]) -> None:
             return document_id, False
         return document_id, True
 
-    document_ids = sorted({str(row["document_id"]) for row in candidates})
-    availability = dict(
-        await asyncio.gather(*(document_is_current(doc) for doc in document_ids))
-    )
-
+    variant_sources: list[tuple[dict, WrongEntry]] = []
     for row in candidates:
         document_id = str(row["document_id"])
         target_point = str(row["point"]).strip()
-        if not availability.get(document_id):
-            continue
-
         source_error_id = row.get("source_error_id")
         source_entry: WrongEntry | None = None
         if source_error_id:
             error_id = str(source_error_id)
             raw = raw_by_id.get(error_id)
             if isinstance(raw, dict) and raw.get("document_id") == document_id:
+                original_entry = _valid_wrong_entry(
+                    {**raw, "error_id": raw.get("error_id") or error_id},
+                    document_id,
+                )
+                row["original_available"] = original_entry is not None
                 gap = (raw.get("knowledge_gap") or "").strip()
                 question = raw.get("question") or ""
                 if (
@@ -329,13 +312,24 @@ async def mark_variant_availability(user_id: str, rows: list[dict]) -> None:
                     document_id,
                 )
                 if source_entry is not None:
+                    row["original_available"] = True
                     break
 
         if source_entry is None or _is_stem_fallback_target(
             target_point, source_entry.question
         ):
             continue
-        row["variant_available"] = True
+        variant_sources.append((row, source_entry))
+
+    document_ids = sorted(
+        {str(row["document_id"]) for row, _entry in variant_sources}
+    )
+    availability = dict(
+        await asyncio.gather(*(document_is_current(doc) for doc in document_ids))
+    )
+    for row, _entry in variant_sources:
+        if availability.get(str(row["document_id"])):
+            row["variant_available"] = True
 
 
 async def get_wrong_questions(
@@ -500,12 +494,46 @@ async def _build_variant_session(
     )
     if not source_is_retrieved or not question.explanation.strip():
         raise VariantReviewGenerationError("变式复测题缺少原文依据")
-    if not _question_has_content_link(
-        question,
-        target_point=target_point,
-        chunks=[chunk for chunk in chunks if isinstance(chunk, str)],
-    ):
-        raise VariantReviewGenerationError("变式复测题与目标知识点或原文缺少内容关联")
+    grounding_error = question_grounding_error(question, target_point)
+    if grounding_error is not None:
+        raise VariantReviewGenerationError("变式复测" + grounding_error)
+
+    try:
+        from services.quiz_sessions import quiz_sessions
+
+        concepts, review_history, session_history = await asyncio.gather(
+            get_concept_identity_state(user_id),
+            get_variant_review_history(user_id),
+            quiz_sessions.list_variant_history(
+                user_id=user_id,
+                document_id=document_id,
+            ),
+        )
+        variant_history = [*review_history, *session_history]
+    except Exception as exc:
+        raise VariantReviewGenerationError(
+            "无法核验历史变式，稍后可重试"
+        ) from exc
+    _target_identity, evidence_target_point = resolve_confirmed_point(
+        concepts,
+        document_id=document_id,
+        point=target_point,
+    )
+    candidate = {
+        "document_id": document_id,
+        "point": evidence_target_point,
+        "variant_source_error_id": entry.entry_id,
+        "variant_question_key": question.question,
+    }
+    for previous in variant_history:
+        if variant_observations_match(
+            previous,
+            candidate,
+            concept_state=concepts,
+        ):
+            raise VariantReviewGenerationError(
+                "模型返回了该原题或知识点已经使用过的历史变式，请稍后重试"
+            )
 
     session = QuizSession(
         session_id=str(uuid.uuid4()),
@@ -524,7 +552,14 @@ async def _build_variant_session(
                 question_index=0,
                 kind="variant_review",
                 source_error_id=entry.entry_id,
-                target_point=target_point,
+                target_point=evidence_target_point,
+                variant_question_sha256=compute_variant_question_sha256(question),
+                variant_evidence_sha256=compute_variant_evidence_sha256(
+                    target_point=evidence_target_point,
+                    question=question,
+                    source_excerpt=normalized_source,
+                ),
+                variant_source_excerpt=normalized_source,
             )
         ],
     )

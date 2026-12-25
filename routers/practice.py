@@ -4,6 +4,7 @@
 """
 
 import logging
+from datetime import datetime
 
 from chromadb.errors import ChromaError
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -18,6 +19,7 @@ from models.practice import (
     TodayView,
 )
 from services.auth import require_user_id
+from services.chat_history import chat_history_store
 from services.learning_strategy import build_next_step_plan
 from services.memory_summaries import get_or_rebuild_global_summary
 from services.practice import (
@@ -56,16 +58,22 @@ async def today(
         raise _storage_unavailable(error) from error
     # A failed recommendation must not block offline cards or trigger any model call.
     try:
-        plan = await build_next_step_plan(user_id)
+        materials = {deck["document_id"] for deck in summary["decks"]}
+        plan = await build_next_step_plan(user_id, eligible_documents=materials, local_day=summary["date"])
         if not plan["personalization_paused"]:
-            materials = {deck["document_id"] for deck in summary["decks"]}
             recent = (await get_or_rebuild_global_summary(user_id)).get("recent_window", [])
+            last_tutor = ""
+            try:
+                stamp = await chat_history_store.last_tutor_activity(user_id)
+                if stamp is not None:
+                    last_tutor = datetime.fromtimestamp(stamp).date().isoformat()
+            except Exception as exc:
+                logger.warning("tutor activity unavailable error_type=%s", type(exc).__name__)
+            plan["last_tutor_activity"] = last_tutor or None
             plan["last_studied"] = max(
-                [summary.get("last_practice", "")]
+                [summary.get("last_practice", ""), last_tutor]
                 + [row["date"] for row in recent if row.get("date") and row.get("document_id") in materials]
             )
-            plan["items"] = [item for item in plan["items"]
-                             if not item["document_id"] or item["document_id"] in materials]
             summary["learning_plan"] = plan
     except Exception as exc:
         logger.warning("daily plan unavailable error_type=%s", type(exc).__name__)

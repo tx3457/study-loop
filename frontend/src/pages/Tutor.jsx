@@ -9,6 +9,11 @@ import {
   streamTutor,
 } from '../api/client'
 import { saveNote } from '../state/notes'
+import {
+  clearTutorRecovery,
+  readTutorRecovery,
+  writeTutorRecovery,
+} from '../state/tutorRecovery'
 import './Tutor.css'
 
 const MODE_OPTIONS = [
@@ -84,12 +89,15 @@ export default function Tutor() {
   const location = useLocation()
   const navigate = useNavigate()
   const [initial] = useState(readPreferences)
+  const [initialRecovery] = useState(readTutorRecovery)
   const locationState = useRef(location.state && typeof location.state === 'object'
     ? location.state
     : {}).current
   const hasLocationIntent = ['prompt', 'documentId', 'mode', 'conversationId'].some(key => key in locationState)
   const [threads, setThreads] = useState([])
-  const [activeId, setActiveId] = useState(hasLocationIntent ? locationState.conversationId || null : initial.activeId)
+  const [activeId, setActiveId] = useState(hasLocationIntent
+    ? locationState.conversationId || null
+    : (initialRecovery?.conversationId || initial.activeId))
   const [messages, setMessages] = useState([])
   const [documents, setDocuments] = useState([])
   const [conversationDocument, setConversationDocument] = useState(null)
@@ -107,6 +115,7 @@ export default function Tutor() {
       ? locationState.prompt.slice(0, 16000)
       : (hasLocationIntent ? '' : initial.draft),
   )
+  const draftsRef = useRef(new Map([[activeId || '', draft]]))
   const [historyOpen, setHistoryOpen] = useState(false)
   const [threadSearch, setThreadSearch] = useState('')
   const [loadingThreads, setLoadingThreads] = useState(true)
@@ -114,6 +123,8 @@ export default function Tutor() {
   const [sending, setSending] = useState(false)
   const [error, setError] = useState(null)
   const [retry, setRetry] = useState(null)
+  const [pendingRecovery, setPendingRecovery] = useState(initialRecovery)
+  const [recoveryNotice, setRecoveryNotice] = useState(null)
   const [savedMessage, setSavedMessage] = useState(null)
   const mountedRef = useRef(false)
   const threadRequestRef = useRef(0)
@@ -121,6 +132,12 @@ export default function Tutor() {
   const streamRequestRef = useRef(0)
   const streamControllerRef = useRef(null)
   const conversationControllerRef = useRef(null)
+  const recoveryControllerRef = useRef(null)
+  const recoveryRequestRef = useRef(0)
+  const initialRecoveryKeyRef = useRef(initialRecovery?.idempotencyKey || null)
+  const recoveryCheckCompleteRef = useRef(false)
+  const pendingRecoveryRef = useRef(initialRecovery)
+  const activeIdRef = useRef(activeId)
   const recoveredConversationRef = useRef(new Set())
   const conversationPane = useRef(null)
 
@@ -137,7 +154,13 @@ export default function Tutor() {
       if (!mountedRef.current || requestId !== threadRequestRef.current) return
       const next = Array.isArray(result?.items) ? result.items : []
       setThreads(next)
-      if (preserveSelection && activeId && !next.some(item => item.conversation_id === activeId)) {
+      if (
+        preserveSelection
+        && activeId
+        && pendingRecoveryRef.current?.conversationId !== activeId
+        && !recoveredConversationRef.current.has(activeId)
+        && !next.some(item => item.conversation_id === activeId)
+      ) {
         setActiveId(null)
         setMessages([])
       }
@@ -169,11 +192,73 @@ export default function Tutor() {
       controller.abort()
       streamControllerRef.current?.abort()
       conversationControllerRef.current?.abort()
+      recoveryControllerRef.current?.abort()
       threadRequestRef.current += 1
       conversationRequestRef.current += 1
+      recoveryRequestRef.current += 1
       streamRequestRef.current += 1
     }
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    activeIdRef.current = activeId
+  }, [activeId])
+
+  useEffect(() => {
+    pendingRecoveryRef.current = pendingRecovery
+  }, [pendingRecovery])
+
+  useEffect(() => {
+    if (
+      !pendingRecovery
+      || recoveryCheckCompleteRef.current
+      || initialRecoveryKeyRef.current !== pendingRecovery.idempotencyKey
+    ) return
+    const recovery = pendingRecovery
+    const controller = new AbortController()
+    recoveryControllerRef.current?.abort()
+    recoveryControllerRef.current = controller
+    const requestId = ++recoveryRequestRef.current
+    getTutorTurns(recovery.conversationId, { signal: controller.signal })
+      .then(result => {
+        if (!mountedRef.current || requestId !== recoveryRequestRef.current) return
+        recoveryCheckCompleteRef.current = true
+        const turns = Array.isArray(result?.turns) ? result.turns : []
+        const saved = turns.find(turn => turn.request_key === recovery.idempotencyKey)
+        if (
+          !Number.isInteger(recovery.turnCountBefore)
+          || result?.total <= recovery.turnCountBefore
+          || saved?.user_message !== recovery.message
+          || !saved?.assistant_message
+        ) return
+        clearTutorRecovery(recovery.idempotencyKey)
+        recoveredConversationRef.current.add(recovery.conversationId)
+        pendingRecoveryRef.current = null
+        setPendingRecovery(null)
+        setRetry(current => current?.idempotencyKey === recovery.idempotencyKey ? null : current)
+        setRecoveryNotice('上次请求已保存，无需重试。')
+        if (
+          activeIdRef.current
+          && activeIdRef.current !== recovery.conversationId
+        ) return
+        setActiveId(recovery.conversationId)
+        setConversationDocument(result?.document_id ?? recovery.documentId)
+        setDocumentId(result?.document_id ?? recovery.documentId ?? '')
+        setMessages(turns.flatMap(turn => [
+          { role: 'user', text: turn.user_message },
+          { role: 'assistant', text: turn.assistant_message, sources: turn.sources || [] },
+        ]))
+      })
+      .catch(loadError => {
+        if (loadError?.name === 'AbortError') return
+        recoveryCheckCompleteRef.current = true
+        // A missing/unreachable history entry remains pending for explicit recovery.
+      })
+      .finally(() => {
+        if (requestId === recoveryRequestRef.current) recoveryControllerRef.current = null
+      })
+    return () => controller.abort()
+  }, [pendingRecovery?.idempotencyKey]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     try {
@@ -234,10 +319,15 @@ export default function Tutor() {
     if (pane && messages.length) pane.scrollTop = pane.scrollHeight
   }, [messages])
 
+  const moveDraftTo = nextConversationId => {
+    draftsRef.current.set(activeId || '', draft)
+    setDraft(draftsRef.current.get(nextConversationId || '') || '')
+  }
+
   const openThread = async thread => {
     setHistoryOpen(false)
     if (thread.conversation_id === activeId && messages.length) return
-    setDraft('')
+    moveDraftTo(thread.conversation_id)
     streamControllerRef.current?.abort()
     conversationControllerRef.current?.abort()
     streamRequestRef.current += 1
@@ -253,6 +343,7 @@ export default function Tutor() {
     setError(null)
     setRetry(null)
     setSavedMessage(null)
+    setRecoveryNotice(null)
     setLoadingConversation(true)
     try {
       const result = await getTutorTurns(thread.conversation_id, { signal: controller.signal })
@@ -278,29 +369,47 @@ export default function Tutor() {
     conversationControllerRef.current?.abort()
     conversationRequestRef.current += 1
     streamRequestRef.current += 1
+    moveDraftTo(null)
     setActiveId(null)
     setConversationDocument(null)
     setMessages([])
     setDocumentId('')
-    setDraft('')
     setError(null)
     setRetry(null)
     setSavedMessage(null)
+    setRecoveryNotice(null)
     setSending(false)
   }
 
-  const send = async retryRequest => {
+  const send = async (retryRequest, { replaceFailedTurn = false } = {}) => {
     const text = (retryRequest?.message ?? draft).trim()
     if (!text || sending || loadingConversation || (activeId && loadingThreads)) return
-    if (selectedDocument && !documents.includes(selectedDocument)) {
+    if (!retryRequest && pendingRecovery) {
+      setError('请先恢复或明确放弃上一条未确认请求；当前草稿会保留。')
+      return
+    }
+    const requestDocument = retryRequest ? retryRequest.documentId : selectedDocument
+    if (requestDocument && !documents.includes(requestDocument)) {
       setError('当前学习材料不可用，请新建对话或重新选择材料。')
       return
     }
     const conversationId = retryRequest?.conversationId || activeId || createIdempotencyKey()
     const idempotencyKey = retryRequest?.idempotencyKey || createIdempotencyKey()
-    const requestDocument = retryRequest ? retryRequest.documentId : selectedDocument
     const requestMode = retryRequest?.mode || mode
     const requestMemory = retryRequest?.useMemory ?? useMemory
+    const sameRequest = {
+      message: text,
+      conversationId,
+      idempotencyKey,
+      documentId: requestDocument,
+      mode: requestMode,
+      useMemory: requestMemory,
+      turnCountBefore: retryRequest?.turnCountBefore
+        ?? messages.filter(message => message.role === 'user').length,
+    }
+    const stored = writeTutorRecovery(sameRequest)
+    pendingRecoveryRef.current = sameRequest
+    setPendingRecovery(sameRequest)
     const requestId = ++streamRequestRef.current
     const controller = new AbortController()
     streamControllerRef.current = controller
@@ -309,21 +418,18 @@ export default function Tutor() {
     setSending(true)
     setError(null)
     setRetry(null)
+    setRecoveryNotice(stored ? null : '当前浏览器无法暂存请求。刷新前仍可重试，刷新后请在历史中核对。')
     setSavedMessage(null)
-    setDraft('')
+    if (!retryRequest) setDraft('')
+    const sameConversation = activeId === conversationId
+    if (!sameConversation) moveDraftTo(conversationId)
     setMessages(previous => [
-      ...(retryRequest ? previous.slice(0, -2) : previous),
+      ...(replaceFailedTurn
+        ? previous.slice(0, -2)
+        : (sameConversation ? previous : [])),
       { role: 'user', text },
       { role: 'assistant', text: '', sources: [], streaming: true },
     ])
-    const sameRequest = {
-      message: text,
-      conversationId,
-      idempotencyKey,
-      documentId: requestDocument,
-      mode: requestMode,
-      useMemory: requestMemory,
-    }
     try {
       const answer = await streamTutor({
         conversation_id: conversationId,
@@ -355,6 +461,11 @@ export default function Tutor() {
           ? { ...message, text: answer || message.text, streaming: false }
           : message
       )))
+      clearTutorRecovery(idempotencyKey)
+      pendingRecoveryRef.current = null
+      setPendingRecovery(current => (
+        current?.idempotencyKey === idempotencyKey ? null : current
+      ))
       await loadThreads({ preserveSelection: false })
     } catch (sendError) {
       if (requestId !== streamRequestRef.current) return
@@ -375,6 +486,18 @@ export default function Tutor() {
         streamControllerRef.current = null
       }
     }
+  }
+
+  const abandonRecovery = () => {
+    if (!pendingRecovery || sending) return
+    clearTutorRecovery(pendingRecovery.idempotencyKey)
+    setRetry(current => (
+      current?.idempotencyKey === pendingRecovery.idempotencyKey ? null : current
+    ))
+    pendingRecoveryRef.current = null
+    setPendingRecovery(null)
+    setError(null)
+    setRecoveryNotice('已放弃待恢复请求，当前草稿仍保留。')
   }
 
   const visibleThreads = useMemo(() => {
@@ -506,17 +629,42 @@ export default function Tutor() {
         </section>
 
         <section className="tutor-composer" aria-label="发送消息">
+          {recoveryNotice && <p className="tutor-recovery-notice" role="status">{recoveryNotice}</p>}
+          {!sending && pendingRecovery && pendingRecovery.idempotencyKey !== retry?.idempotencyKey && (
+            <div className="tutor-recovery" role="status">
+              <div>
+                <strong>有一条未确认保存的请求</strong>
+                <p>{pendingRecovery.message}</p>
+                <small>
+                  恢复将沿用原设置：{MODE_OPTIONS.find(([value]) => value === pendingRecovery.mode)?.[1]}
+                  {' · '}{pendingRecovery.documentId || '不绑定材料'}
+                  {' · '}{pendingRecovery.useMemory ? '参考学习记忆' : '不参考学习记忆'}
+                </small>
+              </div>
+              <div>
+                <button type="button" onClick={() => void send(pendingRecovery)}>沿用原设置恢复</button>
+                <button type="button" className="tutor-recovery-abandon" onClick={abandonRecovery}>放弃待恢复请求</button>
+              </div>
+            </div>
+          )}
           {error && (
             <div className="tutor-error" role="alert">
               <span>{error}</span>
               {retry && retry.conversationId === activeId && (
-                <button type="button" onClick={() => void send(retry)}>使用原请求重试</button>
+                <>
+                  <button type="button" onClick={() => void send(retry, { replaceFailedTurn: true })}>使用原请求重试</button>
+                  <button type="button" onClick={abandonRecovery}>放弃待恢复请求</button>
+                </>
               )}
             </div>
           )}
           <textarea
             value={draft}
-            onChange={event => setDraft(event.target.value.slice(0, 16000))}
+            onChange={event => {
+              const nextDraft = event.target.value.slice(0, 16000)
+              draftsRef.current.set(activeId || '', nextDraft)
+              setDraft(nextDraft)
+            }}
             onKeyDown={event => {
               if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
                 event.preventDefault()
@@ -539,7 +687,7 @@ export default function Tutor() {
                   停止生成
                 </button>
               ) : (
-                <button type="button" className="tutor-send" onClick={() => void send()} disabled={!draft.trim() || loadingConversation || Boolean(activeId && loadingThreads)}>
+                <button type="button" className="tutor-send" onClick={() => void send()} disabled={!draft.trim() || loadingConversation || Boolean(activeId && loadingThreads) || Boolean(pendingRecovery)}>
                   发送
                 </button>
               )}

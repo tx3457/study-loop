@@ -276,6 +276,25 @@
 }
 .tutor-error button { min-height: 30px; padding: 4px 9px; color: white; background: var(--accent-danger-strong); }
 
+.tutor-recovery,
+.tutor-recovery-notice {
+  margin-bottom: 8px;
+  padding: 10px 12px;
+  border: 1px solid #d9bd72;
+  border-radius: var(--radius-sm);
+  color: #4d3b0d;
+  background: #fff8df;
+  font-size: 12px;
+}
+.tutor-recovery { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
+.tutor-recovery > div:first-child { min-width: 0; }
+.tutor-recovery p { max-width: 70ch; margin: 3px 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tutor-recovery small { color: #715a1c; }
+.tutor-recovery > div:last-child { display: flex; flex-shrink: 0; gap: 6px; }
+.tutor-recovery button { min-height: 32px; padding: 5px 9px; border: 0; border-radius: var(--radius-sm); color: white; background: #80620e; cursor: pointer; }
+.tutor-recovery button.tutor-recovery-abandon { color: #715a1c; border: 1px solid #d9bd72; background: transparent; }
+.tutor-recovery-notice { margin-block: 0 8px; color: #315d3a; border-color: #bbd8c0; background: #effaf1; }
+
 .tutor-history-toggle { display: none; }
 .tutor-toolbar > div:first-child, .tutor-settings label { min-width: 0; }
 .tutor-toolbar h2, .tutor-thread span, .tutor-sources { overflow-wrap: anywhere; }
@@ -327,4 +346,6 @@
   .tutor-composer-foot > span { display: none; }
 
   .tutor-error { flex-wrap: wrap; gap: 6px; }
+  .tutor-recovery { align-items: stretch; flex-direction: column; }
+  .tutor-recovery > div:last-child { flex-wrap: wrap; }
 }

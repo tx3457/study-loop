@@ -22,7 +22,7 @@ import './Dashboard.css'
 /* ═══════════════════════════════════════════════════════════════════
    Dashboard — 学习评估仪表盘
 
-   - SVG 雷达图：各学习材料掌握度
+   - SVG 雷达图：各学习材料近期测验表现
    - SVG 折线图：学习趋势（正确率随时间变化）
    - 薄弱知识点列表
    - 错题本（选择文档查看）
@@ -312,6 +312,17 @@ export default function Dashboard() {
     launchWrongQuestionPractice(item.document_id, item.target_id)
   }
 
+  const openDueDiagnosis = (item) => {
+    if (!item?.document_id || !item?.point) return
+    navigate('/tutor', {
+      state: {
+        documentId: item.document_id,
+        prompt: `原题记录当前不可用。请诊断我对「${item.point}」的理解，并用一道新情境题检查；不要假设我已经掌握。`,
+        mode: 'diagnose',
+      },
+    })
+  }
+
   const handleRetryPractice = () => {
     if (lastPracticeTarget?.documentId) {
       launchWrongQuestionPractice(
@@ -372,6 +383,28 @@ export default function Dashboard() {
   const reviewsAvailable = sourceStatus.reviews === 'available'
   const mastery = profileAvailable ? profile?.topic_mastery || {} : {}
   const masteryEntries = Object.entries(mastery)
+  const documentScoreSamples = sessions.reduce((counts, session) => {
+    const documentId = session?.document_id
+    if (typeof documentId !== 'string' || !documentId.trim()) return counts
+    let sampleCount = 0
+    if (
+      session.type === 'archive'
+      && typeof session.avg_correct_rate === 'number'
+      && Number.isFinite(session.avg_correct_rate)
+    ) {
+      sampleCount = Array.isArray(session.session_ids) && session.session_ids.length > 0
+        ? session.session_ids.length
+        : Math.max(Number.isInteger(session.session_count) ? session.session_count : 0, 0)
+    } else if (
+      session.type !== 'archive'
+      && typeof session.correct_rate === 'number'
+      && Number.isFinite(session.correct_rate)
+    ) {
+      sampleCount = 1
+    }
+    if (sampleCount > 0) counts[documentId] = (counts[documentId] || 0) + sampleCount
+    return counts
+  }, {})
   const weakPoints = profileAvailable ? profile?.weak_points || [] : []
   // 归档代表多次历史学习：平均分按 session_count 加权，趋势中保留一个聚合点，
   // 避免归档后 Dashboard 只展示最近几次记录。
@@ -422,7 +455,7 @@ export default function Dashboard() {
     <div className="dash-page">
       <header className="page-header">
         <h1 className="page-title">学习报告</h1>
-        <p className="page-desc">基于学习记忆的分析：材料掌握度、薄弱知识点、学习趋势与错题回顾。</p>
+        <p className="page-desc">基于学习记忆的分析：近期测验表现、薄弱知识点、学习趋势与错题回顾。</p>
       </header>
 
       {partialError && !error && (
@@ -502,7 +535,7 @@ export default function Dashboard() {
                       {item.overdue_days > 0 ? `逾期 ${item.overdue_days} 天` : '今天到期'}
                       {item.streak > 0 && ` · 连续答对 ${item.streak} 次`}
                     </span>
-                    {item.document_id && item.target_id && (
+                    {item.document_id && item.target_id && item.original_available !== false && (
                       <button
                         type="button"
                         className="state-action review-practice"
@@ -511,12 +544,24 @@ export default function Dashboard() {
                         开始复测
                       </button>
                     )}
+                    {item.document_id && item.target_id && item.original_available === false && (
+                      <span className="review-unavailable">
+                        原题不可用{item.variant_available === true ? '，可改做变式题' : '，可请导师诊断'}
+                      </span>
+                    )}
                     {item.document_id && item.target_id && item.variant_available === true && (
                       <button
                         type="button"
                         className="state-action review-practice"
                         onClick={() => launchWrongQuestionPractice(item.document_id, item.target_id, null, true)}
                       >变式复测</button>
+                    )}
+                    {item.document_id && item.target_id && item.original_available === false && (
+                      <button
+                        type="button"
+                        className="state-action review-practice"
+                        onClick={() => openDueDiagnosis(item)}
+                      >找导师诊断</button>
                     )}
                   </li>
                 ))}
@@ -571,13 +616,26 @@ export default function Dashboard() {
           {/* ── 雷达图 + 薄弱知识点 ──────────────────────────────── */}
           <div className="dash-row">
             <div className="dash-card radar-card">
-              <h2 className="card-title">材料掌握度</h2>
+              <h2 className="card-title">材料近期测验表现</h2>
+              <p className="card-desc">按每次测验成绩平滑更新，不等同于知识点已掌握。</p>
               {!profileAvailable ? (
                 <p className="card-empty">学习画像暂不可用</p>
               ) : masteryEntries.length > 0 ? (
-                <RadarChart data={masteryEntries} />
+                <>
+                  <RadarChart data={masteryEntries} />
+                  <ul className="score-sample-list" aria-label="各材料成绩样本数">
+                    {masteryEntries.map(([documentId]) => (
+                      <li key={documentId}>
+                        <span>{documentId}</span>
+                        <strong>{documentScoreSamples[documentId]
+                          ? `${documentScoreSamples[documentId]} 次已记录测验`
+                          : '分材料样本数暂不可核验'}</strong>
+                      </li>
+                    ))}
+                  </ul>
+                </>
               ) : (
-                <p className="card-empty">暂无掌握度数据</p>
+                <p className="card-empty">暂无近期测验表现数据</p>
               )}
             </div>
 

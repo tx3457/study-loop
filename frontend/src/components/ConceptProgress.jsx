@@ -10,6 +10,42 @@ const STATUS_LABELS = {
   paused: '文档已停用',
 }
 
+const LEARNING_STATUS_LABELS = {
+  unverified: '未验证',
+  needs_reinforcement: '需巩固',
+  initial_understanding: '初步理解',
+  cross_day_passed: '跨日通过',
+  cross_day_variant_passed: '跨日变式通过',
+}
+
+function learningStatus(item) {
+  if (LEARNING_STATUS_LABELS[item.learning_status]) return item.learning_status
+  if (item.evidence_status === 'cross_day_variant_verified') return 'cross_day_variant_passed'
+  if (item.evidence_status === 'no_verified_observations') return 'unverified'
+  if (item.latest_observation_passed === false) return 'needs_reinforcement'
+  if (item.cross_day_pass_count > 0) return 'cross_day_passed'
+  if (item.evidence_session_count > 0) return 'initial_understanding'
+  return 'unverified'
+}
+
+function evidenceCopy(status, item) {
+  if (status === 'cross_day_variant_passed') {
+    return `已有 ${item.cross_day_variant_pass_count} 次跨日变式通过；这是当前最强的可核验证据。`
+  }
+  if (status === 'cross_day_passed') {
+    return '已有跨日通过记录，但还没有跨日变式通过，不能据此判断已能迁移。'
+  }
+  if (status === 'initial_understanding') {
+    return '已有通过记录，但仍是首日证据；同题或同日新题答对不等于跨日迁移。'
+  }
+  if (status === 'needs_reinforcement') {
+    return item.latest_observation_passed === false
+      ? '最近一次检查未通过，状态已回退为需巩固。'
+      : '已有检查但尚无通过记录，需要继续巩固。'
+  }
+  return '暂无可核验的作答明细，不能判断是否理解。'
+}
+
 function formatDay(value) {
   if (!value) return '日期未知'
   const date = new Date(`${String(value).slice(0, 10)}T00:00:00`)
@@ -55,11 +91,13 @@ export default function ConceptProgress({ progress, loading, refreshDueReviews }
   }
 
   const openDiagnosis = (item) => {
+    const status = learningStatus(item)
     navigate('/tutor', {
       state: {
         documentId: item.document_id || '',
         prompt: [
           `请帮我诊断「${item.point}」目前还缺少什么验证，再用一道新情境题检查。`,
+          `当前保守状态：${LEARNING_STATUS_LABELS[status]}。`,
           `学习档案共有 ${item.evidence_session_count} 次可核验的会话，跨日变式通过 ${item.cross_day_variant_pass_count} 次。`,
           '请根据这些记录提问，不要把同日原题答对当作已经掌握。',
         ].join('\n'),
@@ -94,6 +132,7 @@ export default function ConceptProgress({ progress, loading, refreshDueReviews }
           const paused = item.status === 'paused'
           const ignored = item.status === 'ignored'
           const disabled = busyTarget != null || controlRevision == null
+          const verification = learningStatus(item)
           return (
             <article className={`concept-progress__item is-${item.status}`} key={item.target_id}>
               <div className="concept-progress__title-row">
@@ -107,18 +146,14 @@ export default function ConceptProgress({ progress, loading, refreshDueReviews }
               </div>
 
               <dl className="concept-progress__metrics">
+                <div><dt>验证状态</dt><dd>{LEARNING_STATUS_LABELS[verification]}</dd></div>
                 <div><dt>下次到期</dt><dd>{formatDay(item.due)}</dd></div>
-                <div><dt>连续正确</dt><dd>{item.consecutive_correct} 次</dd></div>
                 <div><dt>跨日通过</dt><dd>{item.cross_day_pass_count} 次</dd></div>
                 <div><dt>变式通过</dt><dd>{item.variant_pass_count} 次</dd></div>
               </dl>
 
-              <p className={`concept-progress__evidence-state is-${item.evidence_status}`}>
-                {item.evidence_status === 'cross_day_variant_verified'
-                  ? `已有 ${item.cross_day_variant_pass_count} 次跨日变式通过证据`
-                  : item.evidence_status === 'no_verified_observations'
-                    ? '暂无可核验的作答明细'
-                    : '仍需跨日新题验证，当前证据不足以判定掌握'}
+              <p className={`concept-progress__evidence-state is-${verification}`}>
+                {evidenceCopy(verification, item)}
               </p>
 
               {item.recent_evidence?.length > 0 && (

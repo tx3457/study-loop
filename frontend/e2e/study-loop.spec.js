@@ -5374,7 +5374,7 @@ test('dashboard keeps available data visible when one source fails', async ({ pa
   await expect(page.getByLabel('错题文档')).toBeDisabled()
   await expect(page.getByText('不应残留的旧错题')).toHaveCount(0)
   await expect(page.getByText('文档列表暂不可用，暂时无法查看错题')).toBeVisible()
-  await expect(page.getByRole('heading', { name: '材料掌握度' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: '材料近期测验表现' })).toBeVisible()
 
   failDocuments = false
   invalidProfile = true

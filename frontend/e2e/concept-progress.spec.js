@@ -25,8 +25,16 @@ test('知识点档案区分证据、刷新控制状态并预填导师诊断', as
     if (request.method() === 'GET' && path === '/user/default_user/reviews/due') {
       return route.fulfill({
         json: {
-          items: [],
-          total: 0,
+          items: [{
+            target_id: 'concept-chain-rule',
+            point: '链式法则',
+            document_id: '高等数学.pdf',
+            overdue_days: 0,
+            streak: 1,
+            original_available: false,
+            variant_available: true,
+          }],
+          total: 1,
           concept_progress: {
             total: 1,
             control_revision: controlRevision,
@@ -43,6 +51,8 @@ test('知识点档案区分证据、刷新控制状态并预填导师诊断', as
               variant_pass_count: 1,
               cross_day_variant_pass_count: 1,
               evidence_status: 'cross_day_variant_verified',
+              learning_status: 'cross_day_variant_passed',
+              latest_observation_passed: true,
               action_ref: { document_id: '高等数学.pdf', point: '链式法则' },
               recent_evidence: [
                 { session_id: 's2', review_date: '2026-12-25', timing: 'cross_day', evidence_kind: 'variant', passed: true },
@@ -83,8 +93,13 @@ test('知识点档案区分证据、刷新控制状态并预填导师诊断', as
   })
 
   await page.goto('/dashboard')
+  await expect(page.getByText('原题不可用，可改做变式题')).toBeVisible()
+  await expect(page.getByRole('button', { name: '开始复测' })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: '变式复测' })).toBeVisible()
+  await expect(page.getByRole('button', { name: '找导师诊断' })).toBeVisible()
   const panel = page.getByRole('region', { name: '知识点学习档案' })
-  await expect(panel).toContainText('已有 1 次跨日变式通过证据')
+  await expect(panel).toContainText('跨日变式通过')
+  await expect(panel).toContainText('已有 1 次跨日变式通过')
   await panel.getByText('最近证据（2 次会话）').click()
   await expect(panel).toContainText('跨日')
   await expect(panel).toContainText('变式新题')
@@ -105,4 +120,5 @@ test('知识点档案区分证据、刷新控制状态并预填导师诊断', as
   await expect(page.getByLabel('教学方式')).toHaveValue('diagnose')
   await expect(page.getByLabel('学习材料')).toHaveValue('高等数学.pdf')
   await expect(page.getByLabel('给 AI 导师发消息')).toHaveValue(/链式法则/)
+  await expect(page.getByLabel('给 AI 导师发消息')).toHaveValue(/当前保守状态：跨日变式通过/)
 })

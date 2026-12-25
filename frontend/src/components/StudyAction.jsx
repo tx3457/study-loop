@@ -10,7 +10,7 @@ export default function StudyAction({ item, minutes, criteria }) {
   const navigate = useNavigate()
   const [error, setError] = useState('')
   const documentId = item.document_id || null
-  const due = documentId && item.kind === 'due_review' && item.due_target_id
+  const due = documentId && item.kind === 'due_review' && item.due_target_id && item.original_available !== false
   const goal = item.kind === 'learning_goal'
   const prompt = [
     minutes && '今天我有 ' + minutes + ' 分钟。',
@@ -58,6 +58,7 @@ export default function StudyAction({ item, minutes, criteria }) {
           专项练习
         </Link>
       )}
+      {item.kind === 'due_review' && item.original_available === false && <small>暂无可重练原题</small>}
       {error && <p role="alert">{error} <Link to="/quiz">前往答题页</Link></p>}
     </div>
   )

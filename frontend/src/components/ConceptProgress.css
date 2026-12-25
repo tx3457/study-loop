@@ -77,10 +77,22 @@
   font-size: 0.82rem;
 }
 
-.concept-progress__evidence-state.is-cross_day_variant_verified {
+.concept-progress__evidence-state.is-cross_day_variant_passed {
   border-color: #2d8a68;
   color: #176b4d;
   background: #effaf5;
+}
+
+.concept-progress__evidence-state.is-unverified {
+  border-color: #98a2b3;
+  color: #475467;
+  background: #f8f9fb;
+}
+
+.concept-progress__evidence-state.is-needs_reinforcement {
+  border-color: #d92d20;
+  color: #912018;
+  background: #fff4f2;
 }
 
 .concept-progress__recent summary { cursor: pointer; font-size: 0.82rem; font-weight: 650; }

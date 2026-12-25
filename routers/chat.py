@@ -10,6 +10,7 @@ from services.auth import require_user_id
 from services.chat_history import (
     PREFIX_CHAIN_DIGEST_PREFIX,
     ChatHistoryConflictError,
+    ChatHistoryStore,
     ChatSummaryCheckpoint,
     ChatTurnLeaseKeeper,
     ChatTurnRecord,
@@ -81,6 +82,7 @@ async def _load_committed_turn_range(
     *,
     after_turn: int,
     through_turn: int,
+    store: ChatHistoryStore | None = None,
 ) -> tuple[list[ChatTurnRecord], int]:
     """Load only committed turns in ``(after_turn, through_turn]`` in bounded pages."""
     turns: list[ChatTurnRecord] = []
@@ -89,7 +91,7 @@ async def _load_committed_turn_range(
     raw_revision = 0
     while cursor < target:
         remaining = target - cursor
-        page = await chat_history_store.read_raw(
+        page = await (store or chat_history_store).read_raw(
             subject,
             conversation_id,
             after_turn=cursor,
@@ -116,6 +118,7 @@ async def _maintain_summary_checkpoint(
     keep_recent_turns: int,
     uncovered_turns: Sequence[ChatTurnRecord] | None = None,
     on_after_summarize: Callable[[], Awaitable[object]] | None = None,
+    store: ChatHistoryStore | None = None,
 ) -> bool:
     """Run at most one bounded rolling summary and persist via CAS."""
     if expected_raw_revision <= 0:
@@ -159,6 +162,7 @@ async def _maintain_summary_checkpoint(
                 conversation_id,
                 after_turn=prior_covered,
                 through_turn=target_end,
+                store=store,
             )
             if (
                 actual_raw_rev != expected_raw_revision
@@ -177,6 +181,7 @@ async def _maintain_summary_checkpoint(
             conversation_id,
             after_turn=0,
             through_turn=target_end,
+            store=store,
         )
         if (
             actual_raw_rev != expected_raw_revision
@@ -206,7 +211,7 @@ async def _maintain_summary_checkpoint(
         model_id=structured_policy.model,
         is_legacy=False,
     )
-    return await chat_history_store.put_summary_checkpoint(
+    return await (store or chat_history_store).put_summary_checkpoint(
         subject=subject,
         conversation_id=conversation_id,
         expected_raw_revision=expected_raw_revision,

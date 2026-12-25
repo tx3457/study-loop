@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 
 import services.memory as memory
+from models.learning_goal import GoalPlan
 from services.injection import scan_untrusted_content
 from services.memory_weak_points import (
     ACTION_WEAK_POINT_MAX_CHARS,
@@ -911,6 +912,7 @@ async def update_declared_preferences(
     set_preferences: dict[str, Any] | None = None,
     unset_keys: list[str] | None = None,
     expires_at: str | None = None,
+    goal_plan: GoalPlan | None = None,
     idempotency_key: str | None = None,
 ) -> dict[str, Any]:
     """Apply a validated, CAS-guarded preference patch to ``declared_preferences``."""
@@ -921,6 +923,9 @@ async def update_declared_preferences(
     validated_set: dict[str, str] = {}
     for key, val in (set_preferences or {}).items():
         validated_set[key] = _validate_preference_value(key, val)
+
+    if goal_plan is not None and "learning_goal" not in validated_set:
+        raise LearnerMemoryValidationError("计划必须与学习目标一起保存")
 
     validated_unset: list[str] = []
     for key in unset_keys or []:
@@ -946,6 +951,7 @@ async def update_declared_preferences(
             "document_id": clean_doc,
             "set_preferences": validated_set,
             "unset_keys": sorted(validated_unset),
+            **({"goal_plan": goal_plan.model_dump()} if goal_plan is not None else {}),
             "expires_at": clean_expires,
         }
     )
@@ -1006,6 +1012,7 @@ async def update_declared_preferences(
             for k in validated_unset:
                 scope_entries.pop(k, None)
             for k, v in validated_set.items():
+                previous = scope_entries.get(k) or {}
                 scope_entries[k] = {
                     "scope": clean_scope,
                     "document_id": clean_doc,
@@ -1016,6 +1023,17 @@ async def update_declared_preferences(
                     "updated_at": now_iso,
                     "expires_at": clean_expires,
                 }
+                if k == "learning_goal":
+                    same = previous.get("value") == v and not _is_expired(previous.get("expires_at"), now=now)
+                    old = (previous.get("goal_plan") or {}) if same else {}
+                    plan = goal_plan.model_dump() if goal_plan else (old or GoalPlan().model_dump())
+                    scope_entries[k]["goal_plan"] = {
+                        **plan,
+                        "goal_id": old.get("goal_id") or f"goal_{new_rev}",
+                        "created_at": old.get("created_at") or now_iso,
+                        "completed_at": (old.get("completed_at") or now_iso)
+                        if plan["status"] == "completed" else None,
+                    }
 
             if scope_entries:
                 scopes[scope_key] = scope_entries

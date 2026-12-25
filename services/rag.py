@@ -3,6 +3,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from models.quiz import QuizResponse
+from services.quiz_concepts import verify_quiz_concept_targets
 from services.llm import (
     llm_parse,
     structured_client as client,
@@ -32,6 +33,7 @@ SYSTEM_PROMPT = """
 - 题目必须基于原文内容，不得编造
 - explanation 需引用原文依据
 - source 填写题目对应的原文片段
+- concept_targets 为每道题填写一个简短知识点；target_point 必须逐字出现在该题 source 中
 """
 
 
@@ -107,7 +109,7 @@ async def generate_question_from_chunks(
     quiz = question.choices[0].message.parsed
     for q in quiz.questions:
         q.type = type  # 注入题型，供 grader 判断是否需要语义批改
-    return quiz
+    return verify_quiz_concept_targets(quiz, chunks)
 
 
 async def generate_question(

@@ -436,7 +436,9 @@ export default function Today({ standalone = false, subscribe = null, DailyPlan 
 
     return (
       <section className="today-card today-action today-action-done" aria-labelledby="today-action-title">
-        <h2 id="today-action-title" className="today-action-title">今天的题都做完了</h2>
+        <h2 id="today-action-title" className="today-action-title">
+          {DailyPlan && plan?.items?.length ? '今天的碎片题卡已完成' : '今天的题都做完了'}
+        </h2>
         <p className="today-action-desc">
           {buildingDecks.length > 0
             ? '新题正在准备中，稍后回来就能继续。'
@@ -554,7 +556,7 @@ export default function Today({ standalone = false, subscribe = null, DailyPlan 
 
       <header className="page-header">
         <h1 className="page-title">今日</h1>
-        <p className="page-desc">每次几分钟，按遗忘曲线复习材料里的要点。</p>
+        <p className="page-desc">{DailyPlan && plan ? '从今天的目标和到期复习开始，也可以用碎片时间练几张题卡。' : '每次几分钟，按遗忘曲线复习材料里的要点。'}</p>
       </header>
 
       {loadState === 'offline' && (
@@ -673,12 +675,12 @@ export default function Today({ standalone = false, subscribe = null, DailyPlan 
           <section className="today-card today-progress" aria-labelledby="today-progress-title">
             <div className="today-progress-head">
               <h2 id="today-progress-title" className="today-eyebrow">
-                {staleDate ? `${monthDay(staleDate)}的进度` : '今日进度'}
+                {staleDate ? `${monthDay(staleDate)}的进度` : DailyPlan && plan ? '今日题卡进度' : '今日进度'}
               </h2>
               {outbox.delayed && (
                 <span className="today-sync">{outbox.pending} 条作答待{syncWord}</span>
               )}
-              <span className="today-streak">连续学习 {today.streak_days} 天</span>
+              <span className="today-streak">{DailyPlan && plan ? '连续练卡' : '连续学习'} {today.streak_days} 天</span>
             </div>
             {staleDate && (
               <p className="today-stale">这是 {monthDay(staleDate)}的数据，今天的进度还没取到。</p>

@@ -158,7 +158,7 @@ export default function NextStepPlanPanel({ documentId = null, refreshKey = '' }
                     {item.document_id && !documentId ? `文档：${item.document_id} · ` : ''}
                     {item.evidence_summary}
                   </div>
-                  <StudyAction item={item} />
+                  <StudyAction item={item} criteria={plan.goal_plan?.criteria} />
                 </div>
                 <button
                   type="button"

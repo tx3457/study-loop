@@ -42,6 +42,7 @@ from services.quiz_sessions import (
     StoredQuizSession,
     quiz_sessions,
 )
+from services.quiz_concepts import prepared_provenance
 from services.report import generate_report_for_quiz
 from services.session import (
     InvalidQuizResponseError,
@@ -781,6 +782,7 @@ async def start(
     aggregate = QuizSessionAggregate(
         session=session,
         learning_path_source=req.learning_path_source,
+        question_provenance=prepared_provenance(session),
     )
     try:
         decision = await quiz_sessions.create(

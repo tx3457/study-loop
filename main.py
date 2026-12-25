@@ -13,6 +13,7 @@ from routers.documents import router as document_router
 from routers.knowledge import router as knowledge_router
 from routers.quiz import router as quiz_router
 from routers.learning_path import router as learning_path_router
+from routers.learning_backup import router as learning_backup_router
 from routers.session import router as session_router
 from routers.wrong_questions import router as wrong_questions_router
 from routers.practice import router as practice_router
@@ -267,6 +268,7 @@ app.include_router(document_router, dependencies=_AUTHENTICATED)
 app.include_router(knowledge_router, dependencies=_AUTHENTICATED)
 app.include_router(quiz_router, dependencies=_AUTHENTICATED)
 app.include_router(learning_path_router, dependencies=_AUTHENTICATED)
+app.include_router(learning_backup_router, dependencies=_AUTHENTICATED)
 app.include_router(session_router, dependencies=_AUTHENTICATED)
 app.include_router(wrong_questions_router, dependencies=_AUTHENTICATED)
 app.include_router(practice_router, dependencies=_AUTHENTICATED)

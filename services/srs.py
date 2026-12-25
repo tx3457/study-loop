@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import copy
+import difflib
 import hashlib
 import json
 import re
@@ -13,7 +14,7 @@ from typing import Any, Literal
 
 from models.grader import GradingReport
 from models.quiz import Question
-from models.session import QuestionProvenanceSidecar
+from models.session import QuestionProvenanceSidecar, variant_attestation_matches
 from services.memory import (
     mutate_bank_state,
     persist_memory_snapshot,
@@ -30,6 +31,7 @@ REVIEW_RULE_VERSION = 1
 _SCHEDULE_KEY_VERSION = 2
 DUE_TARGET_ID_PATTERN = r"^due_[0-9a-f]{32}$"
 _DUE_TARGET_ID_RE = re.compile(DUE_TARGET_ID_PATTERN)
+_VARIANT_KEY_RE = re.compile(r"[a-z0-9]+|[\u3400-\u9fff]+", re.IGNORECASE)
 
 
 def due_target_id(schedule_key: str) -> str:
@@ -116,6 +118,93 @@ def is_low_confidence_stem_fallback(gap: str | None, question_text: str | None) 
     return len(stem) > 40 and clean_gap == stem[:40].strip()
 
 
+def variant_question_key(question_text: str) -> str:
+    """Stable punctuation-insensitive key used to deduplicate variant evidence."""
+    return "".join(_VARIANT_KEY_RE.findall((question_text or "").casefold()))
+
+
+def variant_evidence_id(document_id: str, question_text: str) -> str:
+    canonical = json.dumps(
+        [document_id, variant_question_key(question_text)],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def variant_questions_near_duplicate(left: str, right: str) -> bool:
+    """Compare normalized stems without deciding whether their evidence scopes match."""
+    left_key = variant_question_key(left)
+    right_key = variant_question_key(right)
+    if not left_key or not right_key:
+        return True
+    if left_key == right_key:
+        return True
+    shorter, longer = sorted((left_key, right_key), key=len)
+    if len(shorter) >= 6 and shorter in longer and len(shorter) / len(longer) >= 0.55:
+        return True
+    return (
+        difflib.SequenceMatcher(a=left_key, b=right_key, autojunk=False).ratio()
+        >= 0.78
+    )
+
+
+def variant_observations_match(
+    left: dict[str, Any],
+    right: dict[str, Any],
+    *,
+    concept_state: dict[str, Any] | None = None,
+) -> bool:
+    """Match near-duplicate variants only inside one document and evidence scope."""
+    document_id = left.get("document_id")
+    if not document_id or document_id != right.get("document_id"):
+        return False
+
+    left_source = str(left.get("variant_source_error_id") or "")
+    right_source = str(right.get("variant_source_error_id") or "")
+    same_source = bool(left_source and right_source and left_source == right_source)
+
+    left_point = str(left.get("point") or "").strip()
+    right_point = str(right.get("point") or "").strip()
+    same_point = False
+    if left_point and right_point:
+        if concept_state is not None:
+            from services.concept_identity import resolve_confirmed_point
+
+            left_identity = resolve_confirmed_point(
+                concept_state,
+                document_id=str(document_id),
+                point=left_point,
+            )
+            right_identity = resolve_confirmed_point(
+                concept_state,
+                document_id=str(document_id),
+                point=right_point,
+            )
+            if left_identity[0] is not None or right_identity[0] is not None:
+                same_point = (
+                    left_identity[0] is not None
+                    and left_identity[0] == right_identity[0]
+                )
+            else:
+                same_point = (
+                    " ".join(left_point.casefold().split())
+                    == " ".join(right_point.casefold().split())
+                )
+        else:
+            same_point = (
+                " ".join(left_point.casefold().split())
+                == " ".join(right_point.casefold().split())
+            )
+
+    if not (same_source or same_point):
+        return False
+    return variant_questions_near_duplicate(
+        str(left.get("variant_question_key") or ""),
+        str(right.get("variant_question_key") or ""),
+    )
+
+
 def _parse_iso_date(raw: str | None) -> date:
     if isinstance(raw, str) and len(raw) >= 10:
         try:
@@ -183,6 +272,8 @@ def build_session_review_observations(
         question_index: int,
         is_correct: bool,
         evidence_kind: Literal["original", "variant"] = "original",
+        variant_source_error_id: str | None = None,
+        variant_question: str | None = None,
     ) -> None:
         bucket = grouped.get(schedule_key)
         if bucket is None:
@@ -197,6 +288,16 @@ def build_session_review_observations(
                 "has_wrong": not bool(is_correct),
                 "evidence_kind": evidence_kind,
             }
+            if evidence_kind == "variant" and variant_question:
+                grouped[schedule_key].update(
+                    {
+                        "variant_source_error_id": variant_source_error_id,
+                        "variant_question_key": variant_question_key(variant_question),
+                        "variant_evidence_id": variant_evidence_id(
+                            document_id, variant_question
+                        ),
+                    }
+                )
         else:
             bucket["min_question_index"] = min(bucket["min_question_index"], question_index)
             bucket["all_correct"] = bucket["all_correct"] and bool(is_correct)
@@ -236,6 +337,8 @@ def build_session_review_observations(
                 )
                 if (
                     not target_point
+                    or question is None
+                    or not variant_attestation_matches(prov, question)
                     or is_low_confidence_stem_fallback(target_point, orig_stem)
                     or normalized_target == normalized_stem_fallback
                 ):
@@ -252,6 +355,8 @@ def build_session_review_observations(
                     question_index=grade.index,
                     is_correct=bool(grade.is_correct),
                     evidence_kind="variant",
+                    variant_source_error_id=error_id,
+                    variant_question=question.question,
                 )
                 continue
             if orig_gap and not is_low_confidence_stem_fallback(orig_gap, orig_stem):
@@ -342,8 +447,7 @@ def build_session_review_observations(
     ):
         passed = bool(bucket["all_correct"] and not bucket["has_wrong"])
         quality = _quality_correct(report.score) if passed else _QUALITY_WRONG
-        observations.append(
-            {
+        observation = {
                 "schedule_key": bucket["schedule_key"],
                 "kind": bucket["kind"],
                 "point": bucket["point"],
@@ -358,7 +462,15 @@ def build_session_review_observations(
                 "quality": quality,
                 "evidence_kind": bucket["evidence_kind"],
             }
-        )
+        if bucket["evidence_kind"] == "variant":
+            observation.update(
+                {
+                    "variant_source_error_id": bucket["variant_source_error_id"],
+                    "variant_question_key": bucket["variant_question_key"],
+                    "variant_evidence_id": bucket["variant_evidence_id"],
+                }
+            )
+        observations.append(observation)
     return observations, unprovable_count
 
 
@@ -455,9 +567,33 @@ async def apply_session_review_observations(
         obs_by_key: dict[str, dict[str, dict[str, Any]]] = copy.deepcopy(
             state.get("_observations") or {}
         )
+        has_variant_observation = any(
+            obs.get("evidence_kind") == "variant" for obs in observations
+        )
+        historical_variants = (
+            [
+                existing
+                for point_observations in obs_by_key.values()
+                if isinstance(point_observations, dict)
+                for existing in point_observations.values()
+                if isinstance(existing, dict)
+                and existing.get("evidence_kind") == "variant"
+                and existing.get("variant_question_key")
+            ]
+            if has_variant_observation
+            else []
+        )
 
         latest_date = str(state.get("last_updated") or "")
         for obs in observations:
+            if (
+                obs.get("evidence_kind") == "variant"
+                and any(
+                    variant_observations_match(existing, obs)
+                    for existing in historical_variants
+                )
+            ):
+                continue
             v2_key = str(obs["schedule_key"])
             if v2_key not in baselines:
                 legacy_keys = _find_legacy_matching_keys(
@@ -480,6 +616,8 @@ async def apply_session_review_observations(
 
             point_obs = obs_by_key.setdefault(v2_key, {})
             point_obs[session_id] = copy.deepcopy(obs)
+            if obs.get("evidence_kind") == "variant":
+                historical_variants.append(obs)
             items[v2_key] = recompute_schedule_item(
                 baselines[v2_key],
                 list(point_obs.values()),
@@ -501,6 +639,24 @@ async def apply_session_review_observations(
     if persist:
         await persist_memory_snapshot()
     return updated
+
+
+async def get_variant_review_history(user_id: str) -> list[dict[str, Any]]:
+    """Return durable, attested variant observations for generation-time deduplication."""
+    state = await read_bank_state(user_id, _REVIEW_BANK) or {}
+    observations_by_key = state.get("_observations")
+    if not isinstance(observations_by_key, dict):
+        return []
+    return [
+        copy.deepcopy(observation)
+        for point_observations in observations_by_key.values()
+        if isinstance(point_observations, dict)
+        for observation in point_observations.values()
+        if isinstance(observation, dict)
+        and observation.get("evidence_kind") == "variant"
+        and observation.get("variant_evidence_id")
+        and observation.get("variant_question_key")
+    ]
 
 
 def _apply(items: dict, document_id: str | None, point: str, quality: int, today: date) -> None:
@@ -658,7 +814,9 @@ async def get_due_reviews(user_id: str, document_id: str | None = None,
 
 async def get_due_review_items(user_id: str, document_id: str | None = None,
                                today: date | None = None,
-                               limit: int = 20) -> list[dict]:
+                               limit: int = 20,
+                               *,
+                               eligible_documents: set[str] | None = None) -> list[dict]:
     """到期复习项的完整视图,供界面使用。
 
     get_due_reviews 只返回知识点名——够模型用,不够界面用:界面还要说明逾期多久、
@@ -690,6 +848,8 @@ async def get_due_review_items(user_id: str, document_id: str | None = None,
             continue
         item_doc = it.get("document_id")
         if document_id is not None and item_doc not in (document_id, None):
+            continue
+        if eligible_documents is not None and item_doc not in eligible_documents:
             continue
         if item_doc is not None and is_document_personalization_paused(controls, item_doc):
             continue

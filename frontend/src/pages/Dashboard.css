@@ -200,6 +200,35 @@
   fill: var(--accent-blue);
 }
 
+.score-sample-list {
+  display: grid;
+  gap: 6px;
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.score-sample-list li {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.score-sample-list span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.score-sample-list strong {
+  flex: none;
+  color: var(--text-secondary-strong);
+  font-weight: 600;
+}
+
 /* ── Weak Points ──────────────────────────────────────────────────── */
 
 .weak-list {
@@ -556,6 +585,11 @@
   color: var(--text-tertiary);
   font-size: 12px;
   white-space: nowrap;
+}
+
+.review-unavailable {
+  color: var(--accent-danger-strong);
+  font-size: 12px;
 }
 
 @media (max-width: 768px) {

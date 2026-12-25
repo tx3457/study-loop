@@ -16,6 +16,8 @@ from models.quiz import Question
 from models.session import (
     AnswerResult,
     LearningPathQuizSource,
+    QuestionProvenanceEntry,
+    QuestionProvenanceSidecar,
     QuizSession,
     QuizSessionAggregate,
 )
@@ -486,6 +488,79 @@ class TestQuizSessionStore(unittest.IsolatedAsyncioTestCase):
             connection.commit()
         with self.assertRaises(QuizSessionCorruptError):
             await self.store.inspect("s-1")
+
+    async def test_variant_history_ignores_other_scope_corruption_but_fails_current_scope(self):
+        def variant_aggregate(
+            session_id: str,
+            *,
+            user_id: str,
+            document_id: str,
+        ) -> QuizSessionAggregate:
+            session = QuizSession(
+                session_id=session_id,
+                document_id=document_id,
+                user_id=user_id,
+                questions=[_question(session_id)],
+                user_answers=[],
+                status="active",
+            )
+            provenance = QuestionProvenanceSidecar.build(
+                subject=user_id,
+                document_id=document_id,
+                origin="wrong_question",
+                entries=[
+                    QuestionProvenanceEntry(
+                        question_index=0,
+                        kind="variant_review",
+                        source_error_id=f"{session_id}:source",
+                        target_point="RRF ranking fusion",
+                    )
+                ],
+            )
+            return QuizSessionAggregate(
+                origin="wrong_question",
+                session=session,
+                question_provenance=provenance,
+            )
+
+        await self.store.create(
+            variant_aggregate("mine", user_id="user-1", document_id="notes.md")
+        )
+        await self.store.create(
+            variant_aggregate("other", user_id="user-2", document_id="other.md")
+        )
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            connection.execute(
+                "UPDATE studyloop_quiz_sessions SET payload_json = ? WHERE session_id = ?",
+                (
+                    '{"origin":"wrong_question","session":{"user_id":"user-2",'
+                    '"document_id":"other.md"},BROKEN',
+                    "other",
+                ),
+            )
+            connection.commit()
+
+        history = await self.store.list_variant_history(
+            user_id="user-1",
+            document_id="notes.md",
+        )
+        self.assertEqual([item["variant_source_error_id"] for item in history], ["mine:source"])
+
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            connection.execute(
+                "UPDATE studyloop_quiz_sessions SET payload_json = ? WHERE session_id = ?",
+                (
+                    '{"origin":"wrong_question","session":{"user_id":"user-1",'
+                    '"document_id":"notes.md"},BROKEN',
+                    "mine",
+                ),
+            )
+            connection.commit()
+        with self.assertRaises(QuizSessionCorruptError):
+            await self.store.list_variant_history(
+                user_id="user-1",
+                document_id="notes.md",
+            )
 
     async def test_payload_size_is_checked_before_database_write(self):
         tiny = QuizSessionStore(

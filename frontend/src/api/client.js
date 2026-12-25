@@ -471,6 +471,7 @@ export async function updateMemoryPreferences(
     set_preferences = {},
     unset_keys = [],
     expires_at = null,
+    goal_plan,
     idempotency_key,
   },
   userId = 'default_user',
@@ -488,6 +489,7 @@ export async function updateMemoryPreferences(
       set_preferences,
       unset_keys,
       expires_at,
+      ...(goal_plan ? { goal_plan } : {}),
     }),
   })
 }
@@ -1010,4 +1012,24 @@ export async function streamTutor(payload, { signal, idempotencyKey, onDelta, on
     if (!terminal) await reader.cancel().catch(() => {})
     reader.releaseLock()
   }
+}
+
+/** 用户主动读取服务器上的私人学习备份；页面加载不会调用。 */
+export async function getLearningBackup({ signal } = {}) {
+  return request('/learning-backup', { signal })
+}
+
+/** 用 compare-and-swap 上传本机笔记与课程分组快照。 */
+export async function putLearningBackup(expectedRevision, snapshot) {
+  return request('/learning-backup', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ expected_revision: expectedRevision, snapshot }),
+  })
+}
+
+/** 按已查看的版本号删除服务器学习备份。 */
+export async function deleteLearningBackup(expectedRevision) {
+  const query = new URLSearchParams({ expected_revision: String(expectedRevision) })
+  return request(`/learning-backup?${query}`, { method: 'DELETE' })
 }

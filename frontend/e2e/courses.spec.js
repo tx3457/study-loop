@@ -16,9 +16,14 @@ async function mockCourseApi(page, state = {}) {
       { conversation_id: 'other-thread', document_id: '其他.pdf', title: '不应出现' },
       { conversation_id: 'global-thread', document_id: null, title: '通用对话' },
     ] } })
-    if (path === '/user/default_user/profile') return route.fulfill({ json: {
+    if (path === '/user/default_user/profile') return route.fulfill({ json: state.profile || {
       topic_mastery: { '微积分.pdf': 0.72, '其他.pdf': 0.99 }, weak_points: [], total_sessions: 3,
     } })
+    if (path === '/user/default_user/sessions') return route.fulfill({ json: state.sessions || [
+      { session_id: 'calc-1', document_id: '微积分.pdf', correct_rate: 0.5 },
+      { session_id: 'calc-2', document_id: '微积分.pdf', correct_rate: 1.0 },
+      { session_id: 'other-1', document_id: '其他.pdf', correct_rate: 1.0 },
+    ] })
     return route.fulfill({ status: 500, json: { detail: `unexpected ${request.method()} ${path}` } })
   })
   return requests
@@ -42,7 +47,9 @@ test('课程分组只保存在本机并按 document_id 精确汇总', async ({ p
   await page.getByRole('button', { name: '保存课程' }).click()
 
   await expect(page.getByRole('heading', { name: '大一数学' })).toBeVisible()
-  await expect(page.getByText('掌握度 72%')).toBeVisible()
+  await expect(page.getByText('近期测验表现').locator('..')).toContainText('72%')
+  await expect(page.getByText('可核验成绩样本：2 次已记录测验。')).toBeVisible()
+  await expect(page.getByText(/掌握度 72%/)).toHaveCount(0)
   await expect(page.getByText('相关对话').locator('..')).toContainText('1 个')
   await expect(page.getByText('相关笔记').locator('..')).toContainText('1 条')
   await expect(page.getByRole('link', { name: '极限复习' })).toBeVisible()
@@ -76,6 +83,22 @@ test('资料缺失保留绑定，阅读与测验入口保持单材料边界', as
   await expect(page.getByLabel('教学方式')).toHaveValue('read')
   await expect(page.getByLabel('学习材料')).toHaveValue('微积分.pdf')
   await expect(page.getByLabel('给 AI 导师发消息')).toHaveValue(/只根据这份材料引导我/)
+})
+
+test('单次满分只标为近期测验表现且不臆测分材料样本数', async ({ page }) => {
+  await page.addInitScript(({ key, courses }) => localStorage.setItem(key, JSON.stringify(courses)), {
+    key: COURSE_KEY,
+    courses: [{ id: 'new-course', name: '新课程', goal: '', documentIds: ['微积分.pdf'] }],
+  })
+  await mockCourseApi(page, {
+    profile: { topic_mastery: { '微积分.pdf': 1 }, weak_points: [], total_sessions: 1 },
+    sessions: [],
+  })
+  await page.goto('/courses')
+
+  await expect(page.getByText('近期测验表现').locator('..')).toContainText('100%')
+  await expect(page.getByText('当前接口未提供可核验的分材料样本数。')).toBeVisible()
+  await expect(page.getByText(/掌握度 100%/)).toHaveCount(0)
 })
 
 test('修改或移除分组不会请求删除源资料', async ({ page }) => {

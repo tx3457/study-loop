@@ -224,6 +224,22 @@ class QuizSessionStore:
             return None
         return await self._run_thread(self._inspect_sync, session_id, self._clock())
 
+    async def list_variant_history(
+        self,
+        *,
+        user_id: str,
+        document_id: str,
+    ) -> list[dict[str, str]]:
+        """Read unexpired generated variants for restart-safe duplicate detection."""
+        if not user_id or not document_id:
+            return []
+        return await self._run_thread(
+            self._list_variant_history_sync,
+            user_id,
+            document_id,
+            self._clock(),
+        )
+
     async def claim(self, session_id: str, operation: str) -> QuizSessionClaim:
         if not session_id:
             return QuizSessionClaim(claimed=False, reason="missing")
@@ -648,6 +664,66 @@ class QuizSessionStore:
         with self._transaction() as connection:
             row = self._select_by_id(connection, session_id)
         return None if row is None else self._row_to_record(row, now)
+
+    def _list_variant_history_sync(
+        self,
+        user_id: str,
+        document_id: str,
+        now: float,
+    ) -> list[dict[str, str]]:
+        self._ensure_schema()
+        p = self._placeholder
+
+        def like_fragment(field: str, value: str) -> str:
+            quoted = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+            fragment = f'"{field}":{quoted}'
+            return "%" + fragment.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
+
+        with self._transaction() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT session_id, schema_version, payload_json, status, revision,
+                       immutable_hash, created_at, updated_at, expires_at,
+                       claim_token, claim_expires_at, start_request_hash
+                FROM {_TABLE}
+                WHERE expires_at > {p}
+                  AND payload_json LIKE {p} ESCAPE '!'
+                  AND payload_json LIKE {p} ESCAPE '!'
+                  AND payload_json LIKE {p} ESCAPE '!'
+                ORDER BY updated_at DESC, session_id DESC
+                """,
+                (
+                    now,
+                    like_fragment("origin", "wrong_question"),
+                    like_fragment("user_id", user_id),
+                    like_fragment("document_id", document_id),
+                ),
+            ).fetchall()
+
+        history: list[dict[str, str]] = []
+        for row in rows:
+            aggregate = self._row_to_record(row, now).aggregate
+            provenance = aggregate.question_provenance
+            if (
+                aggregate.origin != "wrong_question"
+                or aggregate.session.user_id != user_id
+                or aggregate.session.document_id != document_id
+                or provenance is None
+            ):
+                continue
+            for entry in provenance.entries:
+                if entry.kind != "variant_review":
+                    continue
+                question = aggregate.session.questions[entry.question_index]
+                history.append(
+                    {
+                        "document_id": document_id,
+                        "point": entry.target_point or "",
+                        "variant_source_error_id": entry.source_error_id or "",
+                        "variant_question_key": question.question,
+                    }
+                )
+        return history
 
     def _claim_sync(
         self,

@@ -1320,6 +1320,30 @@ class ChatHistoryStore:
             offset,
         )
 
+    def _last_tutor_activity_sync(self, subject: str) -> float | None:
+        p = self._p()
+        with self._transaction(write=False) as conn:
+            row = conn.execute(
+                f"""
+                SELECT MAX(turn.created_at)
+                FROM {_TURNS_TABLE} AS turn
+                JOIN {_TUTOR_THREADS_TABLE} AS tutor
+                  ON tutor.subject = turn.subject
+                 AND tutor.conversation_id = turn.conversation_id
+                WHERE turn.subject = {p}
+                  AND TRIM(turn.user_message) <> ''
+                  AND TRIM(turn.assistant_message) <> ''
+                """,
+                (subject,),
+            ).fetchone()
+        if row is None or row[0] is None:
+            return None
+        return float(row[0])
+
+    async def last_tutor_activity(self, subject: str) -> float | None:
+        """Return the latest non-empty committed tutor-turn timestamp for one subject."""
+        return await self._run_thread(self._last_tutor_activity_sync, subject)
+
     def _read_turns_after(
         self,
         conn,

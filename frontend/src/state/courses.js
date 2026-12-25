@@ -1,5 +1,7 @@
-const STORAGE_KEY = 'study-loop.courses.v1'
-const EVENT = 'study-loop:courses-changed'
+export const COURSES_STORAGE_KEY = 'study-loop.courses.v1'
+export const COURSES_CHANGED_EVENT = 'study-loop:courses-changed'
+const STORAGE_KEY = COURSES_STORAGE_KEY
+const EVENT = COURSES_CHANGED_EVENT
 
 function store() {
   try { return globalThis.localStorage || null } catch { return null }

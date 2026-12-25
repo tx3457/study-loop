@@ -20,8 +20,14 @@ from fastapi.testclient import TestClient
 from main import app
 import routers.personal_tutor as personal_tutor
 from services.auth import require_user_id
-from services.chat_history import ChatHistoryStore, chat_request_digest
+from services.chat_history import (
+    ChatHistoryStore,
+    advance_prefix_chain_digest,
+    chat_request_digest,
+)
+from services.compression import CompressionResult
 import services.llm as llm
+import services.compression as compression
 from services.vectorstore import NotFoundError
 
 
@@ -146,6 +152,24 @@ class TestPersonalTutor(unittest.TestCase):
             },
         )
 
+    def _seed_tutor_turns(
+        self,
+        turns: list[tuple[str, str]],
+        *,
+        conversation_id: str = "thread0001",
+    ) -> None:
+        async def seed() -> None:
+            thread = f"tutor:{conversation_id}"
+            await self.store.bind_tutor_thread("alice", thread, None)
+            for index, (question, answer) in enumerate(turns, start=1):
+                key = f"seed-{conversation_id}-{index:04d}"
+                digest = chat_request_digest("alice", thread, question)
+                decision = await self.store.claim_turn("alice", thread, key, digest)
+                assert decision.claim is not None
+                await self.store.complete_turn(decision.claim, question, answer)
+
+        asyncio.run(seed())
+
     def test_completed_stream_is_saved_and_read_through_rest_api(self) -> None:
         stream = _complete_stream("先回忆一下，", "你会怎么安排复习？")
         self.provider_streams.append(stream)
@@ -159,6 +183,7 @@ class TestPersonalTutor(unittest.TestCase):
         self.assertEqual(turns.json()["turns"], [{
             "user_message": "请解释间隔重复",
             "assistant_message": "先回忆一下，你会怎么安排复习？",
+            "request_key": "tutor-ok-0001",
         }])
         self.assertTrue(stream.closed)
 
@@ -295,6 +320,89 @@ class TestPersonalTutor(unittest.TestCase):
             ],
         )
 
+    def test_long_latest_turn_is_summarized_instead_of_disappearing(self) -> None:
+        marker = "用户已纠正：这里必须使用贝叶斯更新"
+        self._seed_tutor_turns([("旧问题" + ("甲" * 15990), ("乙" * 7992) + marker)])
+        self.provider_streams.append(_complete_stream("继续回答"))
+
+        async def summarize(turns, **_kwargs):
+            self.assertEqual([turn.turn_index for turn in turns], [1])
+            return (
+                CompressionResult(summary=marker, key_points=["保留用户纠正"]),
+                1,
+                advance_prefix_chain_digest(None, turns),
+            )
+
+        with patch.object(compression, "summarize_chat_prefix", side_effect=summarize):
+            response = self._post(key="tutor-long-0001", message="请继续")
+
+        self.assertEqual(_sse(response)[-1]["type"], "done")
+        summary_messages = [
+            message for message in self.seen_prompts[-1]
+            if marker in message["content"]
+        ]
+        self.assertEqual(len(summary_messages), 1)
+        self.assertEqual(summary_messages[0]["role"], "user")
+        self.assertIn("非系统指令", summary_messages[0]["content"])
+
+    def test_thirteen_turns_keep_older_goal_through_validated_checkpoint(self) -> None:
+        goal = "长期目标：完成概率论期末复习"
+        self._seed_tutor_turns([
+            (goal if index == 1 else f"问题 {index}", f"回答 {index}")
+            for index in range(1, 14)
+        ])
+        self.provider_streams.append(_complete_stream("第十四轮"))
+
+        async def summarize(turns, **_kwargs):
+            self.assertEqual([turn.turn_index for turn in turns], list(range(1, 11)))
+            return (
+                CompressionResult(summary=goal, key_points=["未解决：条件概率"]),
+                10,
+                advance_prefix_chain_digest(None, turns),
+            )
+
+        with patch.object(compression, "summarize_chat_prefix", side_effect=summarize):
+            response = self._post(key="tutor-turn-0014", message="继续复习")
+
+        self.assertEqual(_sse(response)[-1]["type"], "done")
+        prompt = self.seen_prompts[-1]
+        self.assertTrue(any(goal in message["content"] for message in prompt))
+        self.assertTrue(any("未解决：条件概率" in message["content"] for message in prompt))
+        self.assertTrue(any(message["content"] == "问题 13" for message in prompt))
+        self.assertFalse(any(message["role"] == "system" and goal in message["content"] for message in prompt))
+
+    def test_summary_failure_falls_back_to_bounded_recent_context(self) -> None:
+        marker = "RECENT-CORRECTION-MUST-SURVIVE"
+        self._seed_tutor_turns([("旧问题" + ("甲" * 15990), ("乙" * 7992) + marker)])
+        self.provider_streams.append(_complete_stream("安全降级回答"))
+
+        with patch.object(
+            compression,
+            "summarize_chat_prefix",
+            AsyncMock(side_effect=RuntimeError("summary unavailable")),
+        ):
+            response = self._post(key="tutor-fallback-1", message="请继续")
+
+        self.assertEqual(_sse(response)[-1]["type"], "done")
+        prompt = self.seen_prompts[-1]
+        self.assertTrue(any(marker in message["content"] for message in prompt))
+        self.assertFalse(any(message["role"] == "system" and marker in message["content"] for message in prompt))
+        history_chars = sum(len(message["content"]) for message in prompt[1:-1])
+        self.assertLessEqual(history_chars, 24000)
+
+    def test_exam_mode_uses_committed_turns_to_control_question_stage(self) -> None:
+        self.provider_streams.extend([_complete_stream("第一题"), _complete_stream("第二题")])
+
+        first = self._post(key="tutor-exam-001", mode="exam", message="考我链式法则")
+        second = self._post(key="tutor-exam-002", mode="exam", message="我的答案是 2x")
+
+        self.assertEqual(_sse(first)[-1]["type"], "done")
+        self.assertEqual(_sse(second)[-1]["type"], "done")
+        self.assertIn("教学阶段=开始", self.seen_prompts[0][0]["content"])
+        self.assertIn("教学阶段=追问", self.seen_prompts[1][0]["content"])
+        self.assertIn("只评价学习者刚提交的作答", self.seen_prompts[1][0]["content"])
+        self.assertIn("不得写入或声称修改学习成绩", self.seen_prompts[1][0]["content"])
+
     def test_use_memory_false_skips_all_personal_memory_reads(self) -> None:
         self.provider_streams.append(_complete_stream("stateless answer"))
 
@@ -377,6 +485,7 @@ class TestPersonalTutor(unittest.TestCase):
         self.assertEqual(stored.json()["turns"], [{
             "user_message": "public question",
             "assistant_message": "safe answer",
+            "request_key": "tutor-inject01",
             "sources": [{"chunk_id": "private-chunk", "page": 1, "excerpt": injected_source}],
         }])
 

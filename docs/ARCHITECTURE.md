@@ -62,11 +62,28 @@ documented separately in [Evaluation](EVALUATION.md).
 
 The Web tutor uses `/tutor/threads`, `/tutor/threads/{id}` and `/tutor/stream`. The experimental supervisor under `/agent/tutor/*` remains independent. A conversation is scoped by authenticated subject and an immutable optional document. New turns verify document access. The server reserves the `tutor:` prefix and binds the request key to the exact question, mode, document and memory flag. Only the terminal `done` event confirms a durable turn. Retries use the original key.
 
-A prompt includes up to 12 recent complete exchanges within 24,000 characters, plus the current message. Optional learning memory is added as background data. Free-text goals and notes enter through an editable user handoff. Up to three retrieved excerpts (1,200 characters each) are shown separately and saved with the answer for history and replay. They are not automatically included as prior turns. Text written in a chat does not update the graded record.
+The Web client keeps the pending message, request key, teaching mode, document and memory flag in tab-scoped session storage when available. On reload it checks committed turns for the original key and message. It never automatically resends the request. A manual retry reuses the original settings. A separately edited draft is preserved.
 
-Today combines the existing card summary and an optional next-step plan. The browser selects work within its time budget, shortens a return after three missed days and prioritizes a feasible goal in the seven days before its deadline. Clicking a task opens a tutor draft, a quiz setup or a targeted review. A suggestion alone does not change a score.
+The model receives up to 12 recent exchanges and a rolling summary within a 24,000-character history budget, plus the current message. The plain-chat checkpoint mechanism validates the covered prefix and revisions. If summarization fails, recent history is bounded locally, including an excerpt of an oversized latest turn. The original transcript remains intact. Optional learning memory is added as background data. Free-text goals and notes enter through an editable user handoff. Up to three retrieved excerpts (1,200 characters each) are shown separately and saved with the answer for history and replay. They are not automatically included as prior turns. Text written in a chat does not update the graded record.
 
-A targeted review can request `variant: true` with a due target and an idempotency key. Generating the question uses a model. The stored quiz is authoritative on replay. A new question must pass source, lexical and near-duplicate checks. These checks cannot establish semantic equivalence or guarantee that a learner worked unaided. The review ledger records variant attempts separately and leaves the original error intact. The progress projection deduplicates observations by session and confirmed concept, counts seven calendar days of checks, and shows at most 100 rows with the latest five observations per row.
+Today combines the existing card summary and an optional next-step plan. The preference revision guards the goal and its optional `goal_plan` together. A replacement goal starts with fresh metadata. A missed deadline or self-reported completion removes the goal from active tasks until rescheduled or reopened. The browser selects work within its time budget, shortens a return after three missed days and prioritizes a feasible goal in the seven days before its deadline. Completed tutor exchanges count toward the last activity date. Only graded evidence changes the review schedule.
+
+Confirmed notes and course groups stay in browser storage until the learner exports them or explicitly uploads a snapshot. `GET /learning-backup` returns the latest revision and optional snapshot. PUT and DELETE compare `expected_revision` and reject conflicting changes with HTTP 409. The server stores one v1 snapshot per authenticated subject, up to 3.5 MiB of compact UTF-8 JSON. The default deployment has one shared subject. The snapshot is excluded from model context. Local merge preserves existing IDs.
+
+Standard quiz generation can propose a concept per question. Only claims grounded in a retrieved excerpt and checked against the question, answer and explanation enter server-side provenance. A targeted review can request `variant: true` with a due target and an idempotency key. Generating the question uses a model. The stored quiz is authoritative on replay. A new question must pass source, lexical and near-duplicate checks. These checks cannot establish semantic equivalence or guarantee that a learner worked unaided. The review ledger records variant attempts separately and leaves the original error intact. The progress projection deduplicates observations by session and confirmed concept, counts seven calendar days of checks, and shows at most 100 rows with the latest five observations per row.
+
+### Delayed retest evaluation
+
+Run `python scripts/evaluate_retention.py attempts.json --cutoff 2026-12-25` with a local JSON array of de-identified attempts. Use stable pseudonyms for learners and question forms. Scope each concept identifier to its material. Each row needs a calendar date and two explicit booleans.
+
+```json
+[
+  {"learner":"u1","concept":"doc1/c1","day":"2026-12-01","form":"f1","correct":false,"hinted":true},
+  {"learner":"u1","concept":"doc1/c1","day":"2026-12-08","form":"f2","correct":true,"hinted":false}
+]
+```
+
+The first recorded attempt starts the clock for a learner and concept. Only pairs with a complete nine-day follow-up window are eligible. The cutoff defaults to the latest input date. Coverage divides pairs tested on days 7–9 by eligible pairs. Accuracy divides passes by tested pairs. A zero denominator yields `null`. The first day with an unseen, unhinted form counts once. Forms seen earlier or hinted that day are excluded. All qualifying answers on that day must be correct because the input has no within-day order. This is an observational metric. The script prints aggregates only and never infers hint usage from chat or quiz history.
 
 ## Tool loop
 

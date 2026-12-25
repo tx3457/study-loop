@@ -113,6 +113,168 @@ class TestVariantGenerationIdempotency(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls, 1)
         self.assertEqual(created.total, 1)
 
+    async def test_heartbeat_keeps_short_claim_from_starting_second_generation(self):
+        short_store = IdempotencyStore(
+            sqlite_path=str(Path(self.tempdir.name) / "short-receipts.sqlite3"),
+            lease_seconds=0.09,
+        )
+        entered_generation = asyncio.Event()
+        release_generation = asyncio.Event()
+        calls = 0
+
+        async def generate(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            entered_generation.set()
+            await release_generation.wait()
+            return _generated_result(self.user_id)
+
+        key = "variant-short-lease-key"
+        with (
+            patch.object(router, "quiz_sessions", self.quiz_store),
+            patch.object(router, "request_idempotency", short_store),
+            patch.object(router, "prepare_repractice_with_provenance", generate),
+        ):
+            first = asyncio.create_task(self._call(key))
+            await asyncio.wait_for(entered_generation.wait(), timeout=2)
+            await asyncio.sleep(0.15)
+            with self.assertRaises(IdempotencyConflictError) as caught:
+                await asyncio.wait_for(self._call(key), timeout=2)
+            release_generation.set()
+            created = await asyncio.wait_for(first, timeout=2)
+
+        self.assertEqual(caught.exception.reason, "in_progress")
+        self.assertEqual(calls, 1)
+        self.assertEqual(created.total, 1)
+
+    async def test_heartbeat_ownership_loss_cancels_generation_without_commit(self):
+        short_store = IdempotencyStore(
+            sqlite_path=str(Path(self.tempdir.name) / "lost-receipts.sqlite3"),
+            lease_seconds=0.09,
+        )
+        entered_generation = asyncio.Event()
+        generation_cancelled = asyncio.Event()
+
+        async def generate(*args, **kwargs):
+            entered_generation.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                generation_cancelled.set()
+                raise
+
+        create = AsyncMock(side_effect=AssertionError("stale owner must not commit"))
+        with (
+            patch.object(router, "quiz_sessions", self.quiz_store),
+            patch.object(router, "request_idempotency", short_store),
+            patch.object(short_store, "renew", AsyncMock(return_value=None)),
+            patch.object(router, "prepare_repractice_with_provenance", generate),
+            patch.object(self.quiz_store, "create", create),
+        ):
+            call = asyncio.create_task(self._call("variant-lost-owner-key"))
+            await asyncio.wait_for(entered_generation.wait(), timeout=2)
+            with self.assertRaises(IdempotencyConflictError) as caught:
+                await asyncio.wait_for(call, timeout=2)
+
+        self.assertEqual(caught.exception.reason, "in_progress")
+        self.assertTrue(generation_cancelled.is_set())
+        create.assert_not_awaited()
+
+    async def test_precommit_ownership_check_fences_stale_result(self):
+        prepare = AsyncMock(return_value=_generated_result(self.user_id))
+        renew = AsyncMock(return_value=None)
+        create = AsyncMock(side_effect=AssertionError("stale owner must not commit"))
+        with (
+            patch.object(router, "quiz_sessions", self.quiz_store),
+            patch.object(router, "request_idempotency", self.receipt_store),
+            patch.object(self.receipt_store, "renew", renew),
+            patch.object(router, "prepare_repractice_with_provenance", prepare),
+            patch.object(self.quiz_store, "create", create),
+        ):
+            with self.assertRaises(IdempotencyConflictError) as caught:
+                await self._call("variant-precommit-fence-key")
+
+        self.assertEqual(caught.exception.reason, "in_progress")
+        renew.assert_awaited()
+        create.assert_not_awaited()
+
+    async def test_heartbeat_error_cancels_generation_and_releases_for_retry(self):
+        short_store = IdempotencyStore(
+            sqlite_path=str(Path(self.tempdir.name) / "renew-error-receipts.sqlite3"),
+            lease_seconds=0.09,
+        )
+        entered_generation = asyncio.Event()
+        generation_cancelled = asyncio.Event()
+
+        async def blocked_generation(*args, **kwargs):
+            entered_generation.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                generation_cancelled.set()
+                raise
+
+        key = "variant-renew-error-key"
+        with (
+            patch.object(router, "quiz_sessions", self.quiz_store),
+            patch.object(router, "request_idempotency", short_store),
+        ):
+            with (
+                patch.object(short_store, "renew", AsyncMock(side_effect=RuntimeError("db down"))),
+                patch.object(
+                    router,
+                    "prepare_repractice_with_provenance",
+                    blocked_generation,
+                ),
+            ):
+                call = asyncio.create_task(self._call(key))
+                await asyncio.wait_for(entered_generation.wait(), timeout=2)
+                with self.assertRaises(router.QuizSessionApiError) as caught:
+                    await asyncio.wait_for(call, timeout=2)
+
+            with patch.object(
+                router,
+                "prepare_repractice_with_provenance",
+                AsyncMock(return_value=_generated_result(self.user_id)),
+            ):
+                retried = await asyncio.wait_for(self._call(key), timeout=2)
+
+        self.assertEqual(caught.exception.code, "quiz_session_store_unavailable")
+        self.assertTrue(generation_cancelled.is_set())
+        self.assertEqual(retried.total, 1)
+
+    async def test_external_cancellation_releases_claim_and_heartbeat_task(self):
+        short_store = IdempotencyStore(
+            sqlite_path=str(Path(self.tempdir.name) / "cancel-receipts.sqlite3"),
+            lease_seconds=0.09,
+        )
+        entered_generation = asyncio.Event()
+        release_generation = asyncio.Event()
+        before_tasks = set(asyncio.all_tasks())
+
+        async def generate(*args, **kwargs):
+            entered_generation.set()
+            await release_generation.wait()
+            return _generated_result(self.user_id)
+
+        key = "variant-cancel-cleanup-key"
+        with (
+            patch.object(router, "quiz_sessions", self.quiz_store),
+            patch.object(router, "request_idempotency", short_store),
+            patch.object(router, "prepare_repractice_with_provenance", generate),
+        ):
+            call = asyncio.create_task(self._call(key))
+            await asyncio.wait_for(entered_generation.wait(), timeout=2)
+            call.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(call, timeout=2)
+
+            release_generation.set()
+            retried = await asyncio.wait_for(self._call(key), timeout=2)
+
+        self.assertEqual(retried.total, 1)
+        self.assertEqual(set(asyncio.all_tasks()), before_tasks)
+
     async def test_variant_requires_idempotency_key(self):
         prepare = AsyncMock(side_effect=AssertionError("model must not be called"))
         with patch.object(router, "prepare_repractice_with_provenance", prepare):

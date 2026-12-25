@@ -26,6 +26,13 @@ class QuestionProvenanceEntry(BaseModel):
     kind: Literal["wrong_question", "concept_target", "variant_review"]
     source_error_id: str | None = Field(default=None, min_length=1, max_length=256)
     target_point: str | None = Field(default=None, min_length=1, max_length=512)
+    variant_question_sha256: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$"
+    )
+    variant_evidence_sha256: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$"
+    )
+    variant_source_excerpt: str | None = Field(default=None, min_length=1, max_length=4000)
 
     @model_validator(mode="after")
     def validate_entry(self):
@@ -44,7 +51,82 @@ class QuestionProvenanceEntry(BaseModel):
                 raise ValueError("variant_review provenance requires source_error_id")
             if not self.target_point or not self.target_point.strip():
                 raise ValueError("variant_review provenance requires target_point")
+            attestation = (
+                self.variant_question_sha256,
+                self.variant_evidence_sha256,
+                self.variant_source_excerpt,
+            )
+            if any(value is not None for value in attestation) and not all(
+                value is not None for value in attestation
+            ):
+                raise ValueError("variant review attestation must be complete")
+        if self.kind != "variant_review" and any(
+            value is not None
+            for value in (
+                self.variant_question_sha256,
+                self.variant_evidence_sha256,
+                self.variant_source_excerpt,
+            )
+        ):
+            raise ValueError("only variant_review provenance may carry attestation")
         return self
+
+
+def compute_variant_question_sha256(question: Question) -> str:
+    """Bind durable variant provenance to the exact server-held question."""
+    canonical = json.dumps(
+        question.model_dump(mode="json"),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def compute_variant_evidence_sha256(
+    *,
+    target_point: str,
+    question: Question,
+    source_excerpt: str,
+) -> str:
+    """Bind the accepted target, answer, explanation, and selected source excerpt."""
+    canonical = json.dumps(
+        {
+            "target_point": " ".join(target_point.split()),
+            "question_sha256": compute_variant_question_sha256(question),
+            "source_excerpt": " ".join(source_excerpt.split()),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def variant_attestation_matches(
+    entry: QuestionProvenanceEntry,
+    question: Question,
+) -> bool:
+    """Return whether a legacy-compatible provenance entry carries valid strong evidence."""
+    if (
+        entry.kind != "variant_review"
+        or not entry.target_point
+        or not entry.variant_question_sha256
+        or not entry.variant_evidence_sha256
+        or not entry.variant_source_excerpt
+    ):
+        return False
+    return (
+        entry.variant_question_sha256 == compute_variant_question_sha256(question)
+        and entry.variant_evidence_sha256
+        == compute_variant_evidence_sha256(
+            target_point=entry.target_point,
+            question=question,
+            source_excerpt=entry.variant_source_excerpt,
+        )
+    )
 
 
 def compute_question_provenance_sha256(
@@ -62,7 +144,16 @@ def compute_question_provenance_sha256(
             "document_id": document_id,
             "origin": origin,
             "entries": [
-                entry.model_dump(mode="json")
+                {
+                    key: value
+                    for key, value in entry.model_dump(mode="json").items()
+                    if value is not None
+                    or key not in {
+                        "variant_question_sha256",
+                        "variant_evidence_sha256",
+                        "variant_source_excerpt",
+                    }
+                }
                 for entry in sorted(entries, key=lambda item: item.question_index)
             ],
         },

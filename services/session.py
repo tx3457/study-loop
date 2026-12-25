@@ -25,6 +25,11 @@ from models.session import (
     SessionStartRequest,
 )
 from services.rag import generate_question
+from services.quiz_concepts import (
+    bind_prepared_provenance,
+    build_standard_quiz_provenance,
+    target_by_question_index,
+)
 from services.srs import get_due_reviews
 from services.vectorstore import ensure_document_available as _ensure_document_available
 
@@ -326,6 +331,10 @@ async def prepare_session(req: SessionStartRequest) -> QuizSession:
         user_answers=[],
         status="active",
     )
+    bind_prepared_provenance(
+        session,
+        build_standard_quiz_provenance(session=session, quiz=quiz_response),
+    )
     return session
 
 
@@ -425,10 +434,15 @@ async def write_objective_profile(
 
     与 adapt_writer 走同一套 commit_learning_memory，
     保证两条轨道（/session/* 与 /agent/stream grade）的记忆口径一致。
-    本轨道为字符串比较批改，无 LLM 提炼的 knowledge_gap，错题以题干截断兜底。
+    本轨道为字符串比较批改；有服务端核验的 concept_target 时按知识点归因，
+    否则错题继续以题干截断兜底。
     """
     grades = []
     correct_count = 0
+    verified_targets = target_by_question_index(
+        question_provenance,
+        session=session,
+    )
     for i, (q, ua) in enumerate(zip(session.questions, session.user_answers)):
         is_correct = answers_match(q, ua)
         correct_count += is_correct
@@ -440,7 +454,11 @@ async def write_objective_profile(
                 correct_answer=q.answer,
                 is_correct=is_correct,
                 ai_feedback=None if is_correct else q.explanation,
-                knowledge_gap=None if is_correct else q.question[:40],
+                knowledge_gap=(
+                    None
+                    if is_correct
+                    else verified_targets.get(i, q.question[:40])
+                ),
             )
         )
     total = len(session.questions)

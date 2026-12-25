@@ -43,6 +43,7 @@
 .course-material dl div { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; }
 .course-material dt { color: var(--text-secondary); }
 .course-material dd { color: var(--text-primary); font-weight: 650; }
+.course-score-note { margin: -4px 0 13px; color: var(--text-secondary); font-size: 12px; line-height: 1.5; }
 .related-threads { display: grid; gap: 5px; margin: -3px 0 13px; }
 .related-threads a { overflow: hidden; color: var(--accent-blue-strong); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 .missing-copy { margin-top: 12px; color: var(--accent-danger-strong); font-size: 12px; }

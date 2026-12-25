@@ -609,10 +609,63 @@ async def skip_plan_item(
     return entry
 
 
+def _deferred_errors(state: dict, controls: dict, errors: list[dict]) -> set[str]:
+    """A verified variant can defer its source error until due without resolving it."""
+    outstanding = {
+        err["error_id"]: (err.get("document_id"),
+                          _confirmed_concept(controls, err.get("document_id"), err.get("knowledge_gap")))
+        for err in errors if isinstance(err, dict) and err.get("error_id")
+    }
+    targets = set(outstanding.values())
+    today = srs._today().isoformat()
+    waiting = {
+        (item.get("document_id"), item.get("point"))
+        for _, item in srs._effective_schedule_items(state, controls.get("_concept_state"))
+        if item.get("due", "") > today and item.get("n", 0) > 0
+    } & targets
+    if not waiting:
+        return set()
+
+    latest_failure = {}
+    verified = {}
+    for group in (state.get("_observations") or {}).values():
+        if not isinstance(group, dict):
+            continue
+        for obs in group.values():
+            if not isinstance(obs, dict):
+                continue
+            doc = obs.get("document_id")
+            target = (doc, _confirmed_concept(controls, doc, obs.get("point")))
+            if target not in waiting:
+                continue
+            when = lp._parse_iso(obs.get("observed_at"))
+            if when is None:
+                continue
+            if obs.get("passed") is False:
+                latest_failure[target] = max(when, latest_failure.get(target, when))
+            error_id = obs.get("variant_source_error_id")
+            if (obs.get("passed") is True and obs.get("evidence_kind") == "variant"
+                    and obs.get("variant_evidence_id") and outstanding.get(error_id) == target):
+                verified[error_id] = max(when, verified.get(error_id, when))
+
+    deferred = set()
+    for err in errors:
+        error_id = err.get("error_id")
+        if error_id not in verified:
+            continue
+        recorded = lp._parse_iso(err.get("timestamp") or err.get("date"))
+        failed = latest_failure.get(outstanding[error_id])
+        if recorded and verified[error_id] > recorded and (not failed or verified[error_id] > failed):
+            deferred.add(error_id)
+    return deferred
+
+
 async def build_next_step_plan(
     user_id: str,
     *,
     document_id: str | None = None,
+    eligible_documents: set[str] | None = None,
+    local_day: str | None = None,
 ) -> dict[str, Any]:
     """Build read-only explainable next-step plan (<= 3 items), strictly honoring Stage F controls."""
     controls, controls_unavailable = await lp.get_memory_controls_fail_closed(user_id)
@@ -640,8 +693,9 @@ async def build_next_step_plan(
     # Priority 1: Due & reviewable SRS items
     from services.wrong_questions import mark_variant_availability
 
-    due_items = await srs.get_due_review_items(user_id, document_id, limit=20)
-    await mark_variant_availability(user_id, due_items)
+    material_filter = {"eligible_documents": eligible_documents} if eligible_documents is not None else {}
+    due_items = await srs.get_due_review_items(user_id, document_id, limit=20, **material_filter)
+    selected_due = []
     for row in due_items:
         pt = _norm_text(row.get("point"))
         doc = row.get("document_id") or document_id
@@ -650,7 +704,15 @@ async def build_next_step_plan(
         item_id = _make_plan_item_id("due_review", doc, pt)
         if item_id in skipped_ids or (doc, pt) in seen_targets:
             continue
+        selected_due.append(row)
         seen_targets.add((doc, pt))
+        if len(selected_due) == MAX_NEXT_PLAN_ITEMS:
+            break
+    await mark_variant_availability(user_id, selected_due)
+    for row in selected_due:
+        pt = _norm_text(row["point"])
+        doc = row.get("document_id") or document_id
+        item_id = _make_plan_item_id("due_review", doc, pt)
         overdue = int(row.get("overdue_days", 0) or 0)
         candidates.append(
             {
@@ -659,6 +721,7 @@ async def build_next_step_plan(
                 "kind": "due_review",
                 "due_target_id": row.get("target_id"),
                 "variant_available": row.get("variant_available") is True,
+                "original_available": row.get("original_available") is True,
                 "document_id": doc,
                 "target": pt,
                 "evidence_summary": (
@@ -674,10 +737,17 @@ async def build_next_step_plan(
         )
 
     # Priority 2: Unresolved errors from error_log
-    all_errors = await memory.list_errors(user_id, document_id=document_id, limit=100)
+    all_errors = [] if len(candidates) >= MAX_NEXT_PLAN_ITEMS else await memory.list_errors(
+        user_id, document_id=document_id, limit=100, **material_filter
+    )
+    deferred = _deferred_errors(
+        await memory.read_bank_state(user_id, srs._REVIEW_BANK) or {}, controls, all_errors
+    ) if all_errors else set()
     err_counts: dict[tuple[str | None, str], int] = {}
     for err in all_errors:
         if not isinstance(err, dict) or err.get("resolved") or err.get("resolved_at"):
+            continue
+        if err.get("error_id") in deferred:
             continue
         doc = err.get("document_id") or document_id
         pt = _confirmed_concept(controls, doc, err.get("knowledge_gap"))
@@ -708,11 +778,18 @@ async def build_next_step_plan(
     # Priority 3: Active explicit learning_goal from Stage F
     resolved_prefs = await lp.resolve_effective_preferences(user_id, document_id=document_id)
     goal_info = (resolved_prefs.get("effective") or {}).get("learning_goal") or {}
+    goal_plan = None
     if goal_info.get("source") == "explicit" and _norm_text(goal_info.get("value")):
+        entries = resolved_prefs.get("explicit_" + goal_info["scope"]) or {}
+        goal_plan = (entries.get("learning_goal") or {}).get("goal_plan")
+        if goal_plan and goal_plan.get("status") == "active" and goal_plan.get("deadline"):
+            if goal_plan["deadline"] < (local_day or srs._today().isoformat()):
+                goal_plan = {**goal_plan, "status": "overdue"}
         goal_text = _norm_text(goal_info["value"])
         goal_doc = goal_info.get("document_id") or document_id
         item_id = _make_plan_item_id("learning_goal", goal_doc, goal_text)
-        if goal_doc not in paused_docs and item_id not in skipped_ids:
+        active = not goal_plan or goal_plan["status"] == "active"
+        if active and goal_doc not in paused_docs and item_id not in skipped_ids:
             candidates.append(
                 {
                     "item_id": item_id,
@@ -723,7 +800,7 @@ async def build_next_step_plan(
                     "evidence_summary": "你显式设置的短期学习目标",
                     "status": "ready",
                     "cancel_condition": "用户跳过、清除学习目标、达到过期时间或暂停文档个性化",
-                    "expires_at": goal_info.get("expires_at") or default_expires,
+                    "expires_at": goal_info.get("expires_at"),
                     "rule_version": STRATEGY_RULE_VERSION,
                 }
             )
@@ -736,5 +813,6 @@ async def build_next_step_plan(
         "items": candidates[:MAX_NEXT_PLAN_ITEMS],
         "goal": next((item for item in candidates if item["kind"] == "learning_goal"), None),
         "preference_revision": resolved_prefs.get("revision"),
+        "goal_plan": goal_plan,
         "current_goal": goal_info.get("value") if goal_info.get("source") == "explicit" else None,
     }

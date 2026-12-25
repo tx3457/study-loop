@@ -1,6 +1,8 @@
-const STORAGE_KEY = 'study_notebook_confirmed_notes_v1'
+export const NOTES_STORAGE_KEY = 'study_notebook_confirmed_notes_v1'
 const BACKUP_KEY = 'study_notebook_corrupted_backup_v1'
-const EVENT = 'study-loop:notes-changed'
+export const NOTES_CHANGED_EVENT = 'study-loop:notes-changed'
+const STORAGE_KEY = NOTES_STORAGE_KEY
+const EVENT = NOTES_CHANGED_EVENT
 const SOFT_LIMIT = 3.5 * 1024 * 1024
 
 export class NoteStorageError extends Error {

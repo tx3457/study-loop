@@ -1398,7 +1398,10 @@ async def append_decision(user_id: str, decision: dict) -> None:
     await append_bank_event(user_id, "decision_log", key, decision)
 
 
-async def list_errors(user_id: str, document_id: str | None = None, limit: int = 50) -> list[dict]:
+async def list_errors(
+    user_id: str, document_id: str | None = None, limit: int = 50, *,
+    eligible_documents: set[str] | None = None,
+) -> list[dict]:
     """未解决错题：在存储层按文档过滤，分页读取后再按时间排序。"""
     if limit <= 0:
         return []
@@ -1421,6 +1424,8 @@ async def list_errors(user_id: str, document_id: str | None = None, limit: int =
         }
         for result in results
         if not result.value.get("resolved_at")
+        and (eligible_documents is None or not result.value.get("document_id")
+             or result.value["document_id"] in eligible_documents)
     ]
 
     items.sort(

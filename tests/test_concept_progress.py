@@ -38,6 +38,101 @@ def _observation(
 
 
 class TestConceptProgress(unittest.IsolatedAsyncioTestCase):
+    def test_progress_uses_conservative_evidence_levels_and_latest_failure_rolls_back(self):
+        document_id = "evidence-levels.pdf"
+
+        def item(point: str) -> dict:
+            return {
+                "point": point,
+                "document_id": document_id,
+                "due": "2026-12-08",
+                "last": "2026-12-03",
+                "n": 1,
+            }
+
+        def observations(key: str, point: str, rows: list[tuple[str, str, bool, str]]) -> dict:
+            return {
+                session_id: _observation(
+                    key=key,
+                    point=point,
+                    document_id=document_id,
+                    session_id=session_id,
+                    day=day,
+                    passed=passed,
+                    evidence_kind=evidence_kind,
+                )
+                for session_id, day, passed, evidence_kind in rows
+            }
+
+        points = {
+            name: encode_schedule_key(document_id, name)
+            for name in (
+                "未验证概念",
+                "待巩固概念",
+                "初步理解概念",
+                "跨日通过概念",
+                "跨日变式概念",
+                "失败回退概念",
+            )
+        }
+        state = {
+            "items": {key: item(point) for point, key in points.items()},
+            "_observations": {
+                points["待巩固概念"]: observations(
+                    points["待巩固概念"],
+                    "待巩固概念",
+                    [("needs-1", "2026-12-01", False, "original")],
+                ),
+                # A same-day variant is still only initial evidence; it is not
+                # cross-day transfer merely because it used a new wording.
+                points["初步理解概念"]: observations(
+                    points["初步理解概念"],
+                    "初步理解概念",
+                    [("initial-1", "2026-12-01", True, "variant")],
+                ),
+                points["跨日通过概念"]: observations(
+                    points["跨日通过概念"],
+                    "跨日通过概念",
+                    [
+                        ("cross-1", "2026-12-01", False, "original"),
+                        ("cross-2", "2026-12-02", True, "original"),
+                    ],
+                ),
+                points["跨日变式概念"]: observations(
+                    points["跨日变式概念"],
+                    "跨日变式概念",
+                    [
+                        ("transfer-1", "2026-12-01", True, "original"),
+                        ("transfer-2", "2026-12-02", True, "variant"),
+                    ],
+                ),
+                points["失败回退概念"]: observations(
+                    points["失败回退概念"],
+                    "失败回退概念",
+                    [
+                        ("rollback-1", "2026-12-01", True, "original"),
+                        ("rollback-2", "2026-12-02", True, "variant"),
+                        ("rollback-3", "2026-12-03", False, "variant"),
+                    ],
+                ),
+            },
+        }
+
+        rows = build_concept_progress(state, {}, today=date(2026, 12, 7))
+        by_point = {row["point"]: row for row in rows}
+        assert {
+            point: row["learning_status"] for point, row in by_point.items()
+        } == {
+            "未验证概念": "unverified",
+            "待巩固概念": "needs_reinforcement",
+            "初步理解概念": "initial_understanding",
+            "跨日通过概念": "cross_day_passed",
+            "跨日变式概念": "cross_day_variant_passed",
+            "失败回退概念": "needs_reinforcement",
+        }
+        assert by_point["失败回退概念"]["latest_observation_passed"] is False
+        assert by_point["初步理解概念"]["cross_day_variant_pass_count"] == 0
+
     async def test_progress_merges_aliases_dedupes_sessions_and_labels_strong_evidence(self):
         user_id, document_id = "progress-alias-user", "algorithms.pdf"
         await concept_identity.register_confirmed_alias(
@@ -119,6 +214,8 @@ class TestConceptProgress(unittest.IsolatedAsyncioTestCase):
         assert row["variant_pass_count"] == 1
         assert row["cross_day_pass_count"] == 1
         assert row["cross_day_variant_pass_count"] == 1
+        assert row["learning_status"] == "cross_day_variant_passed"
+        assert row["latest_observation_passed"] is True
         assert row["evidence_status"] == "cross_day_variant_verified"
         assert row["recent_evidence"][0] == {
             "session_id": "cross-day-variant",
