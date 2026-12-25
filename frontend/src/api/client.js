@@ -5,6 +5,8 @@
  * Docker 环境：VITE_API_URL=/api → 由 Nginx 反代到后端
  */
 
+import { mergeTutorThreads } from '../state/tutorCoaching'
+
 const BASE_URL = import.meta.env.VITE_API_URL || '/api'
 const REQUEST_ID_PATTERN = /^req_[0-9a-f]{32}$/
 const TRACE_ID_PATTERN = /^trc_[0-9a-f]{32}$/
@@ -943,16 +945,59 @@ export async function streamAgent(params, onEvent) {
   }
 }
 
-export async function getTutorThreads({ signal, offset = 0 } = {}) {
+export function getTutorTasks({ threadId, active = false, signal } = {}) {
+  const params = new URLSearchParams()
+  if (threadId) params.set('thread_id', threadId)
+  if (active) params.set('active', 'true')
+  return request('/tutor/tasks?' + params, { signal })
+}
+
+function taskCommand(taskId, operation, body, { idempotencyKey, signal } = {}) {
+  const suffix = taskId ? '/' + encodeURIComponent(taskId) + '/' + operation : ''
+  return request('/tutor/tasks' + suffix, {
+    method: 'POST',
+    signal,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
+    },
+    body: JSON.stringify(body),
+  })
+}
+
+export const startTutorTask = (body, options) => taskCommand(null, null, body, options)
+export const reconcileTutorTask = (id, options) => taskCommand(id, 'reconcile', {}, options)
+export const hideTutorTask = id => taskCommand(id, 'hide', {})
+export const continueTutorTask = (id, body, options) => taskCommand(id, 'continue', body, options)
+export const cancelTutorTask = (id, body) => taskCommand(id, 'cancel', body)
+export const tutorTaskHint = (id, body, options) => taskCommand(id, 'hints', body, options)
+
+export function getTutorNextStep({ threadId, documentId, signal }) {
+  const params = new URLSearchParams({ thread_id: threadId, document_id: documentId, use_memory: 'true' })
+  return request('/tutor/next-step?' + params, { signal, cache: 'no-store' })
+}
+
+export async function getTutorThreads({ signal, offset = 0, includeTasks = false } = {}) {
   const items = new Map()
+  const tasks = new Map()
+  let learningTools = []
   while (true) {
-    const page = await request('/tutor/threads' + (offset ? '?offset=' + offset : ''), { signal })
-    const count = items.size
+    const params = new URLSearchParams()
+    if (includeTasks) params.set('include_tasks', 'true')
+    if (includeTasks && !offset) params.set('include_tools', 'true')
+    if (offset) params.set('offset', offset)
+    const page = await request('/tutor/threads' + (params.size ? '?' + params : ''), { signal })
+    if (!offset && Array.isArray(page.learning_tools)) learningTools = page.learning_tools
+    const count = items.size + tasks.size
+    const taskThreads = includeTasks && Array.isArray(page.task_threads) ? page.task_threads : []
     for (const thread of page.items) items.set(thread.conversation_id, thread)
-    if (page.items.length < 50 || items.size === count) break
-    offset += page.items.length
+    for (const task of taskThreads) tasks.set(task.thread_id, task)
+    if (Math.max(page.items.length, taskThreads.length) < 50 || items.size + tasks.size === count) break
+    offset += 50
   }
-  return { items: [...items.values()] }
+  return includeTasks
+    ? { items: mergeTutorThreads([...items.values()], tasks.values()), learningTools }
+    : { items: [...items.values()] }
 }
 
 export async function getTutorTurns(conversationId, { signal } = {}) {
@@ -968,7 +1013,7 @@ export async function getTutorTurns(conversationId, { signal } = {}) {
 }
 
 // A streamed reply is only durable after the server has confirmed the commit.
-export async function streamTutor(payload, { signal, idempotencyKey, onDelta, onSources }) {
+export async function streamTutor(payload, { signal, idempotencyKey, onDelta, onSources, onLearningTools }) {
   const res = await fetch(BASE_URL + '/tutor/stream', withAuth({
     method: 'POST', signal,
     headers: { 'Content-Type': 'application/json', 'Idempotency-Key': idempotencyKey },
@@ -1002,6 +1047,8 @@ export async function streamTutor(payload, { signal, idempotencyKey, onDelta, on
           onDelta?.(event.text)
         } else if (event.type === 'sources') {
           onSources?.(event.items)
+        } else if (event.type === 'learning_tools' && Array.isArray(event.items)) {
+          onLearningTools?.(event.items)
         } else if (event.type === 'error' || event.type === 'done') {
           // Let the server finish cleanup and close the HTTP response normally.
           terminal = event
@@ -1032,4 +1079,80 @@ export async function putLearningBackup(expectedRevision, snapshot) {
 export async function deleteLearningBackup(expectedRevision) {
   const query = new URLSearchParams({ expected_revision: String(expectedRevision) })
   return request(`/learning-backup?${query}`, { method: 'DELETE' })
+}
+
+/* ═══════════════════════════════════════════════════════════════════
+   Correctable learning knowledge model
+   ═══════════════════════════════════════════════════════════════════ */
+
+export async function getLearningKnowledge({
+  documentId = null,
+  goalId = null,
+  scopeVersion = null,
+  limit = 20,
+  signal,
+} = {}) {
+  const query = new URLSearchParams({ limit: String(limit) })
+  if (documentId) query.set('document_id', documentId)
+  if (goalId) query.set('goal_id', goalId)
+  if (scopeVersion != null) query.set('scope_version', String(scopeVersion))
+  return request(`/learning/knowledge?${query}`, { signal })
+}
+
+const knowledgeJson = (method, body) => ({
+  method,
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(body),
+})
+
+export const createLearningKnowledgeGoal = body =>
+  request('/learning/knowledge/goals', knowledgeJson('POST', body))
+
+export const setEvidenceDispute = (id, body) =>
+  request(`/learning/knowledge/evidence/${encodeURIComponent(id)}/attribution`, knowledgeJson('POST', body))
+
+export const confirmKnowledgePrerequisite = (id, revision) =>
+  request(
+    `/learning/knowledge/prerequisites/${encodeURIComponent(id)}/confirm`,
+    knowledgeJson('POST', { expected_revision: revision }),
+  )
+
+export const updateLearningKnowledgeGoalScope = (goalId, body) =>
+  request(
+    `/learning/knowledge/goals/${encodeURIComponent(goalId)}/scope`,
+    knowledgeJson('PUT', body),
+  )
+
+export const actOnLearningKnowledgeInference = (inferenceId, action, expectedRevision) =>
+  request(
+    `/learning/knowledge/inferences/${encodeURIComponent(inferenceId)}/${action}`,
+    knowledgeJson('POST', { expected_revision: expectedRevision }),
+  )
+
+export const decideLearningKnowledgePrerequisite = (suggestionId, decision, expectedRevision) =>
+  request(
+    `/learning/knowledge/prerequisite-suggestions/${encodeURIComponent(suggestionId)}/decision`,
+    knowledgeJson('POST', { expected_revision: expectedRevision, decision }),
+  )
+
+export const createLearningKnowledgePrerequisite = body =>
+  request('/learning/knowledge/prerequisites', knowledgeJson('POST', body))
+
+export const deleteLearningKnowledgePrerequisite = (prerequisiteId, expectedRevision) => {
+  const query = new URLSearchParams({ expected_revision: String(expectedRevision) })
+  return request(
+    `/learning/knowledge/prerequisites/${encodeURIComponent(prerequisiteId)}?${query}`,
+    { method: 'DELETE' },
+  )
+}
+
+export const createLearningKnowledgeMapping = body =>
+  request('/learning/knowledge/mappings', knowledgeJson('POST', body))
+
+export const deleteLearningKnowledgeMapping = (mappingId, expectedRevision) => {
+  const query = new URLSearchParams({ expected_revision: String(expectedRevision) })
+  return request(
+    `/learning/knowledge/mappings/${encodeURIComponent(mappingId)}?${query}`,
+    { method: 'DELETE' },
+  )
 }

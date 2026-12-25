@@ -80,6 +80,7 @@ class AutonomousSession:
     context_policy_version: Optional[str] = None
     context_route_fingerprint: Optional[str] = None
     memory_control_version: Optional[int] = None
+    retrieval_only: bool = False
 
 
 class StepRecord(BaseModel):
@@ -348,6 +349,7 @@ class _AutonomousSessionPayload(BaseModel):
         default=None, pattern=r"^[0-9a-f]{64}$"
     )
     memory_control_version: Optional[int] = Field(default=None, ge=0)
+    retrieval_only: bool = Field(default=False, strict=True)
 
     @model_validator(mode="after")
     def validate_pause_boundary(self):
@@ -746,8 +748,11 @@ def session_to_payload(session: AutonomousSession) -> dict:
         context_policy_version=session.context_policy_version,
         context_route_fingerprint=session.context_route_fingerprint,
         memory_control_version=session.memory_control_version,
+        retrieval_only=session.retrieval_only,
     )
     data = payload.model_dump(mode="json")
+    if not data["retrieval_only"]:
+        del data["retrieval_only"]
     # 未受污染时不写这个键：旧版本按 extra="forbid" 读快照，回滚后这些
     # 会话仍能续跑；受污染的快照被旧版本拒绝，宁可作废也不丢掉写入禁令。
     if not data["untrusted_content"]:
@@ -849,4 +854,5 @@ def session_from_payload(
         context_policy_version=snapshot.context_policy_version,
         context_route_fingerprint=snapshot.context_route_fingerprint,
         memory_control_version=snapshot.memory_control_version,
+        retrieval_only=snapshot.retrieval_only,
     )

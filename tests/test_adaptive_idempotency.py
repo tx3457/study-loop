@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 
 from main import app
 from models.adaptive import NextStepDecision
-from models.grader import QuestionGrade
+from models.grader import GradingReport, QuestionGrade
 from models.learning_path import LearningPath
 from models.quiz import Question, QuizResponse
 import routers.adaptive as adaptive_router
@@ -193,14 +193,16 @@ class TestAdaptiveDurableRoutes(unittest.TestCase):
         self.assertEqual(response.status_code, 503, response.text)
         self.assertEqual(self.generate.await_count, 1)
 
-    def test_opening_finish_completes_without_generating_a_quiz(self) -> None:
+    def test_opening_finish_is_replaced_by_diagnostic_quiz(self) -> None:
         self.decide.return_value = _decision("finish")
         start = self._start()
 
-        self.assertTrue(start["done"])
-        self.assertEqual(start["terminate_reason"], "agent_finish")
-        self.assertEqual(start["questions"], [])
-        self.assertEqual(self.generate.await_count, 0)
+        self.assertFalse(start["done"])
+        self.assertEqual(start["terminate_reason"], "")
+        self.assertEqual(start["decision"]["action"], "continue")
+        self.assertIn("诊断", start["decision"]["reason"])
+        self.assertEqual(len(start["questions"]), 1)
+        self.assertEqual(self.generate.await_count, 1)
 
     def test_opening_switch_to_plan_returns_a_terminal_path(self) -> None:
         fake_path = _path()
@@ -316,6 +318,76 @@ class TestAdaptiveDurableRoutes(unittest.TestCase):
         self.assertEqual(self.memory.await_count, 1)
         self.assertEqual(self.append.await_count, 1)
         self.assertEqual(self.decide.await_count, 2)
+
+    def test_failed_round_finish_replays_one_remediation_then_can_finish(self) -> None:
+        self.decide.side_effect = [
+            _decision(),
+            _decision("finish"),
+            _decision("finish"),
+        ]
+        start = self._start()
+
+        async def failed_grade(session, *, checkpoint=None):
+            question = session.questions[0]
+            grade = QuestionGrade(
+                index=0,
+                question=question.question,
+                user_answer=session.user_answers[0],
+                correct_answer=question.answer,
+                is_correct=False,
+                ai_feedback="Merge sort stability depends on retaining equal-item order.",
+                knowledge_gap="stable ordering",
+            )
+            report = GradingReport(
+                session_id=session.session_id,
+                total=1,
+                correct=0,
+                score=0.0,
+                grades=[grade],
+            )
+            session.question_grades[0] = grade
+            session.grading_report = report.model_copy(deep=True)
+            if checkpoint is not None:
+                await checkpoint()
+            return report
+
+        first_payload = self._submit_payload(start)
+        first_headers = {"Idempotency-Key": "adaptive-bounded-remediation-1"}
+        with patch.object(
+            adaptive_router,
+            "grade_quiz_session",
+            side_effect=failed_grade,
+        ):
+            first = self.client.post(
+                "/agent/adaptive/submit",
+                json=first_payload,
+                headers=first_headers,
+            )
+            replay = self.client.post(
+                "/agent/adaptive/submit",
+                json=first_payload,
+                headers=first_headers,
+            )
+            second = self.client.post(
+                "/agent/adaptive/submit",
+                json={
+                    "adaptive_session_id": start["adaptive_session_id"],
+                    "turn": first.json()["turn"],
+                    "revision": first.json()["revision"],
+                    "answers": ["B"],
+                },
+                headers={"Idempotency-Key": "adaptive-bounded-remediation-2"},
+            )
+
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertFalse(first.json()["done"])
+        self.assertEqual(first.json()["decision"]["action"], "remediate")
+        self.assertEqual(first.json()["decision"]["target_weak_points"], ["stable ordering"])
+        self.assertEqual(replay.json(), first.json())
+        self.assertEqual(second.status_code, 200, second.text)
+        self.assertTrue(second.json()["done"])
+        self.assertEqual(second.json()["terminate_reason"], "agent_finish")
+        self.assertEqual(self.decide.await_count, 3)
 
     def test_receipt_race_returns_settled_storage_metadata(self) -> None:
         self.decide.side_effect = [_decision(), _decision("finish")]

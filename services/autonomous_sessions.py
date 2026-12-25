@@ -259,6 +259,18 @@ class AutonomousSessionStore:
             self._exists_without_reaping_sync, conversation_id
         )
 
+    async def peek_owned(self, conversation_id: str, owner_id: str) -> SessionInspection | None:
+        """Read the saved state without claiming, purging or resolving a stale lease."""
+        return await self._run_thread(self._peek_owned_sync, conversation_id, owner_id)
+
+    def _peek_owned_sync(self, conversation_id, owner_id):
+        self._ensure_schema()
+        with self._transaction() as connection:
+            row = self._select_row(connection, conversation_id)
+        if row is None or not owner_id or not self._row_owned(row, owner_id):
+            return None
+        return self._row_to_inspection(row[:10])
+
     async def owned(self, conversation_id: str, owner_id: str) -> bool:
         """Check owner authority without exposing payload or changing row state."""
         if not conversation_id or not owner_id:

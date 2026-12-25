@@ -7,11 +7,11 @@ import Practice from './pages/Practice'
 import Documents from './pages/Documents'
 import LearningPath from './pages/LearningPath'
 import Quiz from './pages/Quiz'
-import Dashboard from './pages/Dashboard'
 import Autonomous from './pages/Autonomous'
 import Adaptive from './pages/Adaptive'
 
 const Courses = lazy(() => import('./pages/Courses'))
+const Dashboard = lazy(() => import('./pages/Dashboard'))
 const Tutor = lazy(() => import('./pages/Tutor'))
 const Notes = lazy(() => import('./pages/Notes'))
 const KnowledgeBases = lazy(() => import('./pages/KnowledgeBases'))

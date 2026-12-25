@@ -789,6 +789,23 @@ async def build_next_step_plan(
         goal_doc = goal_info.get("document_id") or document_id
         item_id = _make_plan_item_id("learning_goal", goal_doc, goal_text)
         active = not goal_plan or goal_plan["status"] == "active"
+        binding = {}
+        if active and goal_plan and goal_plan.get("goal_id"):
+            from services.learning_knowledge import KnowledgeNotFoundError, get_goal_scope
+
+            try:
+                scope = await get_goal_scope(user_id, goal_plan["goal_id"])
+            except KnowledgeNotFoundError:
+                # An explicitly saved goal may not have a knowledge checklist yet.
+                scope = None
+            if scope:
+                bound_doc = scope["document_id"]
+                active = (
+                    (not goal_doc or goal_doc == bound_doc)
+                    and (eligible_documents is None or bound_doc in eligible_documents)
+                )
+                goal_doc = bound_doc
+                binding = {"goal_id": scope["goal_id"], "scope_version": scope["scope_version"]}
         if active and goal_doc not in paused_docs and item_id not in skipped_ids:
             candidates.append(
                 {
@@ -797,6 +814,7 @@ async def build_next_step_plan(
                     "kind": "learning_goal",
                     "document_id": goal_doc,
                     "target": goal_text,
+                    **binding,
                     "evidence_summary": "你显式设置的短期学习目标",
                     "status": "ready",
                     "cancel_condition": "用户跳过、清除学习目标、达到过期时间或暂停文档个性化",

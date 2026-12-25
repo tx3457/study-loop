@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import time
 
 from chromadb.errors import ChromaError, NotFoundError
 from fastapi import Depends, APIRouter, Header, HTTPException
@@ -146,6 +147,25 @@ async def _inspect_live(session_id: str) -> StoredQuizSession:
             "quiz_session_store_unavailable",
             "答题会话存储暂时不可用",
         ) from exc
+
+
+async def _persist_answer_learning_evidence(
+    record: StoredQuizSession,
+    question_index: int,
+) -> None:
+    """Best-effort durable copy with idempotent repair on answer replay."""
+    try:
+        from services.learning_evidence import persist_answer_evidence
+
+        await persist_answer_evidence(record, question_index)
+    except Exception as exc:
+        # The Quiz answer is already committed.  Do not turn an auxiliary
+        # ledger outage into a second answer attempt; the same idempotency-key
+        # replay calls this helper again and repairs the missing row.
+        logger.error(
+            "question learning evidence persistence failed: %s",
+            type(exc).__name__,
+        )
 
 
 async def _claim_live(session_id: str, operation: str):
@@ -722,6 +742,12 @@ async def start(
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     subject: str = Depends(require_user_id),
 ):
+    return await start_quiz(req, idempotency_key, subject)
+
+
+async def start_quiz(req: SessionStartRequest, idempotency_key: str | None,
+                     subject: str, *, task: dict | None = None):
+    """The internal task binding can only be supplied by the tutor dispatcher."""
     # 请求体里自报的 user_id 不作数：身份只来自 Authorization 头解析出的主体。
     req.user_id = subject
     key = normalize_idempotency_key(idempotency_key)
@@ -747,9 +773,30 @@ async def start(
     if existing is not None:
         return _start_response(_require_live(existing))
 
+    if task is not None:
+        from services.quiz_concepts import current_material_version
+
+        version = await current_material_version(subject, req.document_id)
     try:
         prepared_request = await _bind_learning_path_start(req)
-        session = await prepare_session(prepared_request)
+        if task is not None and task.get("variant_of_task_id") is not None:
+            from services.tutor_variants import (
+                TutorVariantConflictError,
+                TutorVariantGenerationError,
+                prepare_tutor_variant,
+            )
+
+            try:
+                session = await prepare_tutor_variant(prepared_request, task)
+            except (TutorVariantConflictError, TutorVariantGenerationError) as exc:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"{exc}，可改做普通练习",
+                ) from exc
+        elif task is not None and not task["context_memory_allowed"]:
+            session = await prepare_session(prepared_request, context_memory_allowed=False)
+        else:
+            session = await prepare_session(prepared_request)
         if req.learning_path_source is not None:
             # A long provider call must not create a new session for a stage
             # that became unavailable while questions were being generated.
@@ -779,11 +826,37 @@ async def start(
             return _start_response(_require_live(existing))
         raise
 
+    evidence = {}
+    if task is not None:
+        from services.learning_evidence import build_learning_evidence
+
+        if version and version != await current_material_version(subject, req.document_id):
+            raise HTTPException(409, "出题期间材料发生变化，请重新确认练习")
+        evidence["learning_evidence"] = build_learning_evidence(session, {**task, "document_version": version})
     aggregate = QuizSessionAggregate(
         session=session,
         learning_path_source=req.learning_path_source,
         question_provenance=prepared_provenance(session),
+        **evidence,
     )
+    if task is not None and task.get("variant_of_task_id") is not None:
+        from services.tutor_variants import (
+            TutorVariantConflictError,
+            validate_variant_reference,
+        )
+
+        try:
+            await validate_variant_reference(subject, task)
+        except TutorVariantConflictError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail=f"{exc}，可改做普通练习",
+            ) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=409,
+                detail="提交前无法复核变式来源，可改做普通练习",
+            ) from exc
     try:
         decision = await quiz_sessions.create(
             aggregate,
@@ -855,6 +928,7 @@ async def answer(
         key_hash, request_hash = _answer_request_hashes(key, session_id, req)
         replay = _replay_bound_answer(current, key_hash, request_hash, req)
         if replay is not None:
+            await _persist_answer_learning_evidence(current, req.question_index)
             current = await _persist_objective_memory(session_id, current)
             current = await _persist_stage_completion(session_id, current)
             return _replay_bound_answer(current, key_hash, request_hash, req) or replay
@@ -874,6 +948,9 @@ async def answer(
                 replay_record = claim.record
                 await _release_claim(session_id, claim.token)
                 claim = None
+                await _persist_answer_learning_evidence(
+                    replay_record, req.question_index
+                )
                 repaired = await _persist_objective_memory(session_id, replay_record)
                 repaired = await _persist_stage_completion(session_id, repaired)
                 return (
@@ -887,9 +964,14 @@ async def answer(
         )
         aggregate.last_answer_index = req.question_index
         aggregate.last_answer_result = response.model_copy(deep=True)
+        if aggregate.learning_evidence is not None:
+            evidence_state = aggregate.learning_evidence.questions[req.question_index]
+            if evidence_state.accepted_at is None:
+                evidence_state.accepted_at = time.time()
         if key_hash is not None and request_hash is not None:
             aggregate.answer_request_hashes[key_hash] = request_hash
         committed = await _complete_claim(session_id, claim.token, aggregate)
+        await _persist_answer_learning_evidence(committed, req.question_index)
 
         if response.is_last and not any(
             question.type == "short_answer" for question in aggregate.session.questions

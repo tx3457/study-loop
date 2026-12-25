@@ -56,10 +56,20 @@ class AgentV2ToolHandlerContractTests(unittest.IsolatedAsyncioTestCase):
             await tools._plan_next_step(last_result={"score": 0.9})
         )
 
-        self.assertEqual(result["action"], "advance")
+        self.assertEqual(result["action"], "retest")
         schema = tool_registry.get("plan_next_step").parameters_schema
         self.assertEqual(schema["required"], ["last_result"])
         self.assertEqual(schema["properties"]["profile"]["default"], {})
+
+    async def test_plan_treats_failure_as_remediation_not_mastery(self):
+        result = json.loads(await tools._plan_next_step(last_result={
+            "score": 0.95,
+            "is_correct": False,
+            "verified": True,
+        }))
+
+        self.assertEqual(result["action"], "remediate")
+        self.assertNotEqual(result["action"], "advance")
 
     async def test_profile_update_keeps_durable_snapshot_flush(self):
         from langgraph.store.memory import InMemoryStore

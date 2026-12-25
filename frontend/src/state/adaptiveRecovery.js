@@ -4,6 +4,7 @@ import {
   boundedText,
   optionalText,
   isIdempotencyKey,
+  tutorTaskLink,
   isObject,
 } from './recoveryValidation.js'
 
@@ -445,6 +446,7 @@ export function normalizeAdaptiveRecovery(value) {
     intent,
     start_idempotency_key: value.start_idempotency_key.trim(),
     session,
+    ...tutorTaskLink(value.tutor_task, session?.adaptive_session_id),
     snapshot,
     pending_submit: pendingSubmit,
   }

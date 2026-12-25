@@ -283,19 +283,25 @@ async def resolve_quiz_generation_options(
     }
 
 
-async def prepare_session(req: SessionStartRequest) -> QuizSession:
+async def prepare_session(req: SessionStartRequest, *, context_memory_allowed: bool = True) -> QuizSession:
     """Generate and validate a QuizSession without choosing a storage backend."""
     await _ensure_document_available(req.document_id, owner_id=req.user_id)
 
     intent = req.normalized_start_intent()
-    options = await resolve_quiz_generation_options(
-        req.user_id,
-        req.document_id,
-        difficulty=str(intent["difficulty"]),
-        question_type=str(intent["type"]),
-        difficulty_explicit=bool(intent["difficulty_explicit"]),
-        type_explicit=bool(intent["type_explicit"]),
-    )
+    if context_memory_allowed:
+        options = await resolve_quiz_generation_options(
+            req.user_id,
+            req.document_id,
+            difficulty=str(intent["difficulty"]),
+            question_type=str(intent["type"]),
+            difficulty_explicit=bool(intent["difficulty_explicit"]),
+            type_explicit=bool(intent["type_explicit"]),
+        )
+    else:
+        # Opt-out applies to weak points, difficulty and preference lookups alike.
+        options = dict(difficulty=req.difficulty, question_type=req.type,
+                       difficulty_score=_DIFFICULTY_SCORE[req.difficulty],
+                       weak_points=[], prompt_safe_hints={})
     effective_difficulty = str(options["difficulty"])
     effective_type = str(options["question_type"])
     difficulty_score = float(options["difficulty_score"])

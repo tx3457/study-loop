@@ -38,6 +38,7 @@ from services.memory import (
 )
 from services.rag import generate_question
 from services.session import adaptive_generation_params
+from services.tutor_decisions import decide_attempt_next_step
 from services.tool_registry import (
     EffectMode,
     Tool,
@@ -861,18 +862,21 @@ async def _grade_answer(
     """
     ans_norm = _norm_answer(answer)
     correct_norm = _norm_answer(correct_answer)
-    if question_type in {"choice", "true_false"}:
-        is_correct = ans_norm == correct_norm
-    else:
-        is_correct = bool(
-            ans_norm
-            and correct_norm
-            and (
-                ans_norm == correct_norm
-                or (len(correct_norm) >= 4 and correct_norm in ans_norm)
-                or (len(ans_norm) >= 4 and ans_norm in correct_norm)
-            )
-        )
+    is_correct = ans_norm == correct_norm
+    partial = question_type == "short_answer" and not is_correct and (
+        ans_norm in correct_norm or correct_norm in ans_norm
+    )
+    if not ans_norm or not correct_norm or partial:
+        # A substring may omit a condition or negate the reference. The
+        # tool-loop error contract prevents binding this as a grade event.
+        return json.dumps({
+            "error": "needs_review", "evaluation_status": "needs_review",
+            "score": None, "is_correct": None, "knowledge_gap": None,
+            "feedback": (
+                "回答与参考内容仅部分重合。请说明关键条件和推理步骤，再核对结论。"
+                if ans_norm and correct_norm else "缺少回答或参考内容，暂时无法判断。"
+            ),
+        }, ensure_ascii=False)
 
     gap = None if is_correct else f"需要复习：{(evidence or explanation or question)[:80]}"
     payload = {
@@ -881,7 +885,7 @@ async def _grade_answer(
         "correct_answer": correct_answer,
         "is_correct": is_correct,
         "score": 1.0 if is_correct else 0.0,
-        "feedback": "回答正确，可以进入下一步。" if is_correct else (
+        "feedback": "本题回答正确。可以尝试用自己的话说明理由。" if is_correct else (
             f"答案还不准确。参考答案：{correct_answer}。"
             + (f" 依据：{explanation}" if explanation else "")
         ),
@@ -940,11 +944,24 @@ async def _plan_next_step(
             "personalization_paused": True,
         }, ensure_ascii=False)
 
-    # Priority: explicit valid score -> explicit bool is_correct -> matched-scope mastery.
     # Never substitute global average_correct_rate or turn missing score into 0.0.
     score = valid_unit_score(result.get("score"))
-    if score is None and isinstance(result.get("is_correct"), bool):
-        score = 1.0 if result["is_correct"] else 0.0
+    attempt_correct = result.get("is_correct") if isinstance(result.get("is_correct"), bool) else None
+    if attempt_correct is False:
+        # A definite failed attempt dominates a conflicting scalar score.
+        score = 0.0
+    elif score is None and attempt_correct is True:
+        score = 1.0
+    # The binder may populate score from profile mastery. That alone says
+    # nothing about the outcome of any particular question.
+    fingerprint = result.get("question_fingerprint")
+    if not isinstance(fingerprint, str) or not fingerprint.strip():
+        fingerprint = None
+    if attempt_correct is None and score == 1.0 and (
+        fingerprint or result.get("hint_status") in ("requested", "shown")
+        or result.get("novelty_status") == "previously_seen"
+    ):
+        attempt_correct = True
     if score is None:
         score = valid_unit_score(profile_data.get("mastery"))
 
@@ -971,9 +988,23 @@ async def _plan_next_step(
             "based_on_score": None,
         }, ensure_ascii=False)
 
-    if score >= 0.8:
-        action = "advance"
-        recommendation = "提高一个难度，做 2-3 道迁移应用题。"
+    attempt = {
+        "correct": attempt_correct,
+        "hint_status": result.get("hint_status"),
+        "novelty_status": result.get("novelty_status"),
+        "exposure_status": result.get("exposure_status"),
+        "question_fingerprint": fingerprint,
+        "business_date": result.get("business_date"),
+    }
+    # The public Agent tool deliberately never passes verified=True: a model
+    # cannot turn a single score or self-authored history fields into mastery.
+    evidence_move = decide_attempt_next_step(attempt)
+
+    if evidence_move and evidence_move[0] in {"recall", "retest"}:
+        action, recommendation = evidence_move
+    elif score >= 0.8:
+        action = "retest"
+        recommendation = "目前的分数较高，先独立做一道新题，再判断是否适合进阶。"
     elif score >= 0.5:
         action = "practice"
         focus = "、".join(str(p) for p in weak_points[:2]) or "刚才题目的关键概念"

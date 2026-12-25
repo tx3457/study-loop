@@ -68,6 +68,13 @@ async function mockApi(page, handler) {
       ) {
         response = { body: null }
       }
+      if (
+        !response
+        && request.method() === 'GET'
+        && path === '/learning/knowledge'
+      ) {
+        response = { body: { goals: [], recent_evidence: [], revision: 0 } }
+      }
       // An empty library checks provider configuration once, and the Dashboard
       // reads the review queue. Their neutral baseline is "configured" and "nothing
       // due"; tests about either behavior override it in their own handler.

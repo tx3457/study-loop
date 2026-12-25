@@ -8,7 +8,8 @@ async function mockDay(page, { originalAvailable = true } = {}) {
   const saved = []
   await page.route('/api/**', async route => {
     const request = route.request()
-    const path = new URL(request.url()).pathname.slice(4)
+    const url = new URL(request.url())
+    const path = url.pathname.slice(4)
     const goal = saved.at(-1)?.set_preferences.learning_goal
     const goalPlan = saved.at(-1)?.goal_plan
     const active = goal && goalPlan?.status !== 'completed'
@@ -29,6 +30,9 @@ async function mockDay(page, { originalAvailable = true } = {}) {
     }
     if (path === '/documents') return route.fulfill({ json: { documents: [doc] } })
     if (path === '/tutor/threads') return route.fulfill({ json: { items: [] } })
+    if (request.method() === 'GET' && path === '/tutor/tasks' && url.searchParams.get('active') === 'true') {
+      return route.fulfill({ json: { items: [] } })
+    }
     if (path.endsWith('/practice') && request.method() === 'POST') {
       launches.push(request.postDataJSON())
       return route.fulfill({ json: {

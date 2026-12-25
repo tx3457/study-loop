@@ -49,7 +49,14 @@ export default function StudyAction({ item, minutes, criteria }) {
           )}
         </>
       ) : (
-        <Link to="/tutor" state={{ documentId, prompt, mode: goal ? 'guide' : 'diagnose' }}>
+        <Link to="/tutor" state={{
+          documentId,
+          prompt,
+          mode: goal ? 'guide' : 'diagnose',
+          action: goal ? 'practice' : null,
+          goalId: item.goal_id || null,
+          scopeVersion: Number.isInteger(item.scope_version) ? item.scope_version : null,
+        }}>
           {goal ? '跟导师学' : '诊断错因'}
         </Link>
       )}

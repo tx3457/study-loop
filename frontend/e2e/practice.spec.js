@@ -150,6 +150,14 @@ async function mockApi(page, handler) {
       if (!response && request.method() === 'GET' && path === '/knowledge-bases/capabilities') {
         response = { body: { enabled: false, available: false, web_search_available: false } }
       }
+      if (
+        !response
+        && request.method() === 'GET'
+        && path === '/tutor/tasks'
+        && url.searchParams.get('active') === 'true'
+      ) {
+        response = { body: { items: [] } }
+      }
       if (!response && request.method() === 'GET' && path === '/learning-paths/current') {
         response = { body: null }
       }

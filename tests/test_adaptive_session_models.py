@@ -7,6 +7,7 @@ from models.adaptive import AdaptiveTurn, NextStepDecision
 from models.adaptive_session import (
     MAX_SUBMIT_RECEIPTS,
     AdaptivePendingSubmit,
+    AdaptiveQuizProvenance,
     AdaptiveQuestionFeedback,
     AdaptiveSessionAggregate,
     AdaptiveStartRequest,
@@ -17,7 +18,12 @@ from models.adaptive_session import (
 )
 from models.grader import GradingReport, QuestionGrade
 from models.quiz import Question
-from models.session import QuestionView, QuizSession
+from models.session import (
+    QuestionProvenanceEntry,
+    QuestionProvenanceSidecar,
+    QuestionView,
+    QuizSession,
+)
 
 
 KEY_HASH = "a" * 64
@@ -347,6 +353,50 @@ def test_valid_quiz_aggregate_round_trips_with_private_quiz() -> None:
     assert restored == value
     assert restored.current_quiz is not None
     assert restored.current_quiz.questions[0].answer == "B"
+
+
+def test_adaptive_quiz_provenance_is_private_durable_and_question_bound() -> None:
+    value = aggregate()
+    provenance = QuestionProvenanceSidecar.build(
+        subject=value.user_id,
+        document_id=value.document_id,
+        origin="standard",
+        entries=[
+            QuestionProvenanceEntry(
+                question_index=0,
+                kind="concept_target",
+                target_point="动态规划",
+            )
+        ],
+    )
+    assert value.current_quiz is not None
+    value.current_quiz_provenance = AdaptiveQuizProvenance.build(
+        quiz=value.current_quiz,
+        question_provenance=provenance,
+    )
+
+    restored = AdaptiveSessionAggregate.validate_for_persistence(value)
+    assert restored.current_quiz_provenance is not None
+    assert restored.current_quiz_provenance.question_provenance == provenance
+    public = AdaptiveTurnResponse(
+        **restored.current_artifact.model_dump(mode="json"),
+        revision=1,
+        expires_at=1.0,
+    )
+    assert "current_quiz_provenance" not in public.model_dump(mode="json")
+
+    restored.current_quiz.questions[0].question = "被篡改的题面"
+    with pytest.raises(ValidationError, match="provenance.*quiz"):
+        AdaptiveSessionAggregate.model_validate(restored)
+
+
+def test_legacy_adaptive_snapshot_without_provenance_and_memory_flag_remains_readable() -> None:
+    payload = aggregate().model_dump(mode="json")
+    payload.pop("context_memory_allowed", None)
+    payload.pop("current_quiz_provenance", None)
+    restored = AdaptiveSessionAggregate.model_validate(payload)
+    assert restored.context_memory_allowed is True
+    assert restored.current_quiz_provenance is None
 
 
 @pytest.mark.parametrize(

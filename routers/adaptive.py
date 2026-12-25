@@ -21,6 +21,7 @@ from models.adaptive import AdaptiveTurn, NextStepDecision
 from models.adaptive_session import (
     AdaptivePendingSubmit,
     AdaptiveQuestionFeedback,
+    AdaptiveQuizProvenance,
     AdaptiveSessionAggregate,
     AdaptiveStartRequest,
     AdaptiveSubmitReceipt,
@@ -32,7 +33,7 @@ from models.grader import GradingReport
 from models.learning_path import LearningPath
 from models.session import QuestionView, QuizSession
 from services.auth import require_user_id
-from services.adaptive_loop import decide_next_step, generate_lesson, should_terminate
+from services.adaptive_loop import MAX_TURNS, decide_next_step, generate_lesson, should_terminate
 from services.adaptive_sessions import (
     AdaptiveSessionAlreadyExistsError,
     AdaptiveSessionCapacityError,
@@ -64,6 +65,7 @@ from services.memory import (
     get_weak_points,
 )
 from services.quiz_sessions import QuizSessionApiError
+from services.quiz_concepts import build_standard_quiz_provenance
 from services.rag import generate_question
 from services.session import (
     InvalidQuizResponseError,
@@ -408,19 +410,19 @@ def _build_summary(
     decision: NextStepDecision,
 ) -> str:
     reason_map = {
-        "agent_finish": "agent 判定可结束",
-        "mastery_reached": "掌握度达标",
-        "max_turns": "达到最大轮次",
+        "agent_finish": "导师建议本次练习到这里",
+        "mastery_reached": "旧版材料分数达标",
+        "max_turns": "达到本次最大轮次",
         "switch_to_plan": "转入系统学习路径",
     }
     trajectory = " → ".join(
         f"T{turn.turn}({turn.score:.2f})" if turn.score is not None else f"T{turn.turn}(-)"
         for turn in history
     )
-    mastery_text = f"{mastery:.2f}" if mastery is not None else "未知"
+    mastery_text = f"{mastery:.2f}" if mastery is not None else "未参考"
     return (
         f"结束原因:{reason_map.get(term_reason, term_reason)}。"
-        f"共 {len(history)} 轮,最终掌握度 {mastery_text}。"
+        f"共 {len(history)} 轮,材料近期表现(仅供参考) {mastery_text}。"
         f"得分轨迹:{trajectory}。最后评估:{decision.reason}"
     )
 
@@ -729,7 +731,7 @@ async def _generate_quiz(
     turn: int,
     controls: dict[str, Any] | None = None,
     paused: bool = False,
-) -> QuizSession:
+) -> tuple[QuizSession, AdaptiveQuizProvenance | None]:
     target_weak_points = (
         []
         if paused
@@ -757,7 +759,7 @@ async def _generate_quiz(
     if not isinstance(questions, list):
         raise InvalidQuizResponseError("模型题目响应结构无效")
     validate_provider_questions(questions, decision.question_type)
-    return QuizSession(
+    quiz = QuizSession(
         session_id=_quiz_id(session_id, turn),
         document_id=document_id,
         user_id=user_id,
@@ -765,6 +767,80 @@ async def _generate_quiz(
         user_answers=[],
         status="active",
     )
+    question_provenance = build_standard_quiz_provenance(
+        session=quiz,
+        quiz=generated,
+    )
+    bound_provenance = (
+        AdaptiveQuizProvenance.build(
+            quiz=quiz,
+            question_provenance=question_provenance,
+        )
+        if question_provenance is not None
+        else None
+    )
+    return quiz, bound_provenance
+
+
+def _require_diagnostic(decision: NextStepDecision, *, after_teach: bool) -> NextStepDecision:
+    """A target without a graded attempt cannot be completed by model opinion."""
+
+    if decision.action != "finish":
+        return decision
+    diagnostic = decision.model_copy(deep=True)
+    diagnostic.action = "continue"
+    # Do not carry over a model's unsupported claim of mastery.
+    diagnostic.reason = (
+        "刚才的讲解告一段落，用一道题验证一下理解。"
+        if after_teach else "这个目标还没有作答记录，先做一次诊断。"
+    )
+    if after_teach:
+        diagnostic.count = 1
+    return diagnostic
+
+
+def _offer_bounded_remediation(
+    decision: NextStepDecision,
+    *,
+    report: GradingReport | None,
+    history: list[AdaptiveTurn],
+    turn: int,
+    paused: bool,
+) -> NextStepDecision:
+    """Replace an unsupported finish with at most one targeted practice turn."""
+
+    if (
+        decision.action != "finish"
+        or report is None
+        or paused
+        or turn >= MAX_TURNS
+        or any(item.action == "remediate" for item in history)
+    ):
+        return decision
+
+    wrong = [grade for grade in report.grades if not grade.is_correct]
+    gaps = [
+        grade.knowledge_gap.strip()
+        for grade in wrong
+        if grade.knowledge_gap and grade.knowledge_gap.strip()
+    ]
+    concentrated_error = len(gaps) > len(set(gaps))
+    if not wrong or (report.score >= 0.5 and not concentrated_error):
+        return decision
+
+    targeted = decision.model_copy(deep=True)
+    targeted.action = "remediate"
+    targeted.difficulty = "easy"
+    targeted.difficulty_score = min(targeted.difficulty_score, 0.35)
+    targeted.count = max(1, min(3, len(wrong)))
+    targeted.target_weak_points = list(dict.fromkeys(gaps))[:3]
+    if targeted.target_weak_points:
+        targeted.topic = targeted.target_weak_points[0]
+    targeted.reason = (
+        "有几道题卡在同一个知识点上。先换个简单的例子，把这一步练清楚。"
+        if concentrated_error else "这轮有一半以上的题没答对。先降低难度，练一练刚才出错的地方。"
+    )
+    return targeted
 
 
 async def _generate_lesson(
@@ -809,6 +885,7 @@ async def _opening_state(
     control_state = await read_controlled_learning_state(
         req.user_id,
         req.document_id,
+        controls_only=not req.context_memory_allowed,
         get_mastery_fn=get_mastery,
         get_weak_points_fn=get_weak_points,
     )
@@ -829,6 +906,7 @@ async def _opening_state(
         document_id=req.document_id,
         paused=paused,
     )
+    decision = _require_diagnostic(decision, after_teach=False)
     history = [_turn_from_decision(1, decision)]
 
     if decision.action == "switch_to_plan":
@@ -848,6 +926,7 @@ async def _opening_state(
             user_id=req.user_id,
             document_id=req.document_id,
             goal=req.goal,
+            context_memory_allowed=req.context_memory_allowed,
             status="completed",
             current_artifact=artifact,
         )
@@ -872,6 +951,7 @@ async def _opening_state(
             user_id=req.user_id,
             document_id=req.document_id,
             goal=req.goal,
+            context_memory_allowed=req.context_memory_allowed,
             status="completed",
             current_artifact=artifact,
         )
@@ -897,10 +977,11 @@ async def _opening_state(
             user_id=req.user_id,
             document_id=req.document_id,
             goal=req.goal,
+            context_memory_allowed=req.context_memory_allowed,
             current_artifact=artifact,
         )
 
-    quiz = await _generate_quiz(
+    quiz, quiz_provenance = await _generate_quiz(
         session_id=session_id,
         user_id=req.user_id,
         document_id=req.document_id,
@@ -922,7 +1003,9 @@ async def _opening_state(
         user_id=req.user_id,
         document_id=req.document_id,
         goal=req.goal,
+        context_memory_allowed=req.context_memory_allowed,
         current_quiz=quiz,
+        current_quiz_provenance=quiz_provenance,
         current_artifact=artifact,
     )
 
@@ -969,7 +1052,7 @@ async def adaptive_start(
     # 请求体里自报的 user_id 不作数：身份只来自 Authorization 头解析出的主体。
     req.user_id = subject
     key = normalize_idempotency_key(idempotency_key)
-    request_payload = req.model_dump(mode="json")
+    request_payload = req.normalized_start_intent()
     if key:
         existing = await _find_start(key, request_payload)
         if existing is not None:
@@ -1181,6 +1264,11 @@ async def _write_checkpointed_memory(
         aggregate.document_id,
         questions=quiz.questions,
         session_origin="standard",
+        question_provenance=(
+            aggregate.current_quiz_provenance.question_provenance
+            if aggregate.current_quiz_provenance is not None
+            else None
+        ),
         after_write=record_decision,
         on_core_written=mark_written,
     )
@@ -1208,16 +1296,19 @@ async def _checkpoint_mastery_and_decision(
     control_state = await read_controlled_learning_state(
         aggregate.user_id,
         aggregate.document_id,
-        controls_only=pending.next_decision is not None,
+        controls_only=(
+            not aggregate.context_memory_allowed
+            or pending.next_decision is not None
+        ),
         get_mastery_fn=get_mastery,
         get_weak_points_fn=get_weak_points,
     )
     if pending.next_decision is not None:
-        if _can_reuse_pending_decision(
+        if aggregate.context_memory_allowed and _can_reuse_pending_decision(
             pending, control_state=control_state, document_id=aggregate.document_id
         ):
             return record, pending.next_decision, pending.mastery, control_state
-        if not control_state["paused"]:
+        if aggregate.context_memory_allowed and not control_state["paused"]:
             control_state = await read_controlled_learning_state(
                 aggregate.user_id,
                 aggregate.document_id,
@@ -1268,7 +1359,17 @@ async def _checkpoint_mastery_and_decision(
         document_id=aggregate.document_id,
         paused=paused,
     )
-    if mastery is not None and not paused:
+    if previous_was_teach:
+        decision = _require_diagnostic(decision, after_teach=True)
+    else:
+        decision = _offer_bounded_remediation(
+            decision,
+            report=filtered_report,
+            history=aggregate.current_artifact.trajectory,
+            turn=pending.turn,
+            paused=paused,
+        )
+    if aggregate.context_memory_allowed and mastery is not None and not paused:
         pending.next_decision = decision
         pending.decision_control_revision = control_state["control_revision"]
         record = await _checkpoint(record, token, aggregate)
@@ -1281,7 +1382,12 @@ async def _next_artifact(
     *,
     effective_mastery: float | None,
     control_state: dict[str, Any],
-) -> tuple[AdaptiveTurnArtifact, QuizSession | None, str]:
+) -> tuple[
+    AdaptiveTurnArtifact,
+    QuizSession | None,
+    AdaptiveQuizProvenance | None,
+    str,
+]:
     pending = aggregate.pending
     if pending is None:
         raise _corrupt()
@@ -1309,6 +1415,7 @@ async def _next_artifact(
                 learning_path=path.model_dump(),
             ),
             aggregate.current_quiz,
+            aggregate.current_quiz_provenance,
             "completed",
         )
 
@@ -1330,6 +1437,7 @@ async def _next_artifact(
                 terminate_reason=reason,
             ),
             aggregate.current_quiz,
+            aggregate.current_quiz_provenance,
             "completed",
         )
 
@@ -1351,9 +1459,9 @@ async def _next_artifact(
             report=report,
             lesson=lesson,
         )
-        return artifact, None, "active"
+        return artifact, None, None, "active"
 
-    quiz = await _generate_quiz(
+    quiz, quiz_provenance = await _generate_quiz(
         session_id=aggregate.adaptive_session_id,
         user_id=aggregate.user_id,
         document_id=aggregate.document_id,
@@ -1371,7 +1479,7 @@ async def _next_artifact(
         report=report,
         quiz=quiz,
     )
-    return artifact, quiz, "active"
+    return artifact, quiz, quiz_provenance, "active"
 
 
 async def _execute_claimed_submit(
@@ -1411,7 +1519,7 @@ async def _execute_claimed_submit(
             previous_was_teach=previous_was_teach,
         )
     )
-    artifact, current_quiz, status = await _next_artifact(
+    artifact, current_quiz, current_quiz_provenance, status = await _next_artifact(
         aggregate,
         decision,
         effective_mastery=effective_mastery,
@@ -1423,6 +1531,7 @@ async def _execute_claimed_submit(
         raise _corrupt()
     aggregate.current_artifact = artifact
     aggregate.current_quiz = current_quiz
+    aggregate.current_quiz_provenance = current_quiz_provenance
     aggregate.status = status
     aggregate.pending = None
     if key_hash is not None:

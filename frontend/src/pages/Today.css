@@ -185,6 +185,15 @@
   background: var(--bg-card-hover);
 }
 
+.today-handoff-list {
+  display: grid;
+  gap: 12px;
+}
+
+.today-handoff-error {
+  color: var(--accent-danger-strong);
+}
+
 .today-handoff-body {
   min-width: 0;
   flex: 1;

@@ -13,17 +13,24 @@
 import sys
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from models.adaptive import NextStepDecision
+from models.adaptive import AdaptiveTurn, NextStepDecision
 from models.grader import GradingReport, QuestionGrade
 from models.learning_path import LearningPath
 from models.quiz import Question, QuizResponse
+from models.quiz import QuizConceptTarget
 import services.adaptive_loop as brain
 import routers.adaptive as rt
+import services.memory as memory
+import services.memory_persist as memory_persist
+import services.srs as srs
+from langgraph.store.memory import InMemoryStore
+from services.quiz_concepts import verify_quiz_concept_targets
 from services.adaptive_sessions import AdaptiveSessionStore
 from services.learning_path_store import LearningPathStore
 
@@ -66,6 +73,26 @@ def _quiz() -> QuizResponse:
             ),
         ]
     )
+
+
+def _concept_quiz() -> QuizResponse:
+    source = "动态规划通过保存子问题结果，适合解决重叠子问题。"
+    quiz = QuizResponse(
+        questions=[
+            Question(
+                question="动态规划适合解决哪类子问题？",
+                options=["重叠子问题", "随机子问题"],
+                answer="重叠子问题",
+                explanation="动态规划保存结果以处理重叠子问题。",
+                source=source,
+                type="choice",
+            )
+        ],
+        concept_targets=[
+            QuizConceptTarget(question_index=0, target_point="动态规划")
+        ],
+    )
+    return verify_quiz_concept_targets(quiz, [source])
 
 
 def _path(document_id: str = "doc") -> LearningPath:
@@ -164,7 +191,7 @@ class TestBrain(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(
             brain.should_terminate(mastery=0.9, turn=1, decision=cont),
-            (True, "mastery_reached"),
+            (False, ""),
         )
         self.assertEqual(
             brain.should_terminate(mastery=0.1, turn=brain.MAX_TURNS, decision=cont),
@@ -202,6 +229,86 @@ class TestBrain(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(out.action, "remediate")  # LLM 挂 → 规则兜底(低分→remediate)
         self.assertIn("兜底", out.reason)
+
+    async def test_decision_prompt_prioritizes_current_grading_over_material_ema(self):
+        parsed = NextStepDecision(action="finish", topic="递归")
+        response = type(
+            "Response",
+            (),
+            {
+                "choices": [
+                    type(
+                        "Choice",
+                        (),
+                        {"message": type("Message", (), {"parsed": parsed})()},
+                    )()
+                ]
+            },
+        )()
+        parse = AsyncMock(return_value=response)
+        with patch.object(brain, "llm_parse", parse):
+            await brain.decide_next_step(
+                goal="递归",
+                mastery=0.95,
+                weak_points=["旧的材料弱点"],
+                history=[],
+                last_report=_report(0.0, ["递归出口", "递归出口"]),
+            )
+
+        messages = parse.await_args.args[0]
+        self.assertIn("仅供参考", messages[1]["content"])
+        self.assertIn("本轮已批改", messages[1]["content"])
+        self.assertIn("不得以此直接判定已掌握", messages[1]["content"])
+
+    def test_failed_round_finish_gets_one_bounded_targeted_remediation(self):
+        report = _report(0.0, ["递归出口", "递归出口"])
+        finish = NextStepDecision(
+            action="finish",
+            topic="递归",
+            difficulty="hard",
+            difficulty_score=0.9,
+            reason="建议收课",
+        )
+        first = rt._offer_bounded_remediation(
+            finish,
+            report=report,
+            history=[AdaptiveTurn(turn=1, action="continue", topic="递归", difficulty_score=0.5)],
+            turn=1,
+            paused=False,
+        )
+        self.assertEqual(first.action, "remediate")
+        self.assertEqual(first.target_weak_points, ["递归出口"])
+        self.assertEqual(first.difficulty, "easy")
+
+        replay = rt._offer_bounded_remediation(
+            finish,
+            report=report,
+            history=[
+                AdaptiveTurn(turn=1, action="continue", topic="递归", difficulty_score=0.5),
+                AdaptiveTurn(
+                    turn=2,
+                    action=first.action,
+                    topic=first.topic,
+                    difficulty_score=first.difficulty_score,
+                    reason=first.reason,
+                ),
+            ],
+            turn=2,
+            paused=False,
+        )
+        self.assertEqual(replay.action, "finish")
+
+    def test_paused_personalization_does_not_derive_remediation_from_report(self):
+        finish = NextStepDecision(action="finish", topic="排序", reason="建议收课")
+        guarded = rt._offer_bounded_remediation(
+            finish,
+            report=_report(0.0, ["私有弱点", "私有弱点"]),
+            history=[AdaptiveTurn(turn=1, action="continue", topic="排序", difficulty_score=0.5)],
+            turn=1,
+            paused=True,
+        )
+        self.assertEqual(guarded.action, "finish")
+        self.assertEqual(guarded.target_weak_points, [])
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -292,8 +399,8 @@ class TestAdaptiveRouterLoop(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(secret, str(raised.exception.detail))
         self.assertNotIn(secret, " ".join(captured.output))
 
-    async def test_mastery_reached_terminates(self):
-        # start 读取一次 mastery，submit 在 durable memory checkpoint 后再读取一次。
+    async def test_material_mastery_does_not_terminate_goal(self):
+        # 材料 EMA 只供展示/难度参考，不能把本轮目标自动标成掌握。
         self._patches(
             NextStepDecision(action="continue", topic="排序", reason="continue"),
             mastery_seq=[0.3, 0.9],
@@ -308,9 +415,159 @@ class TestAdaptiveRouterLoop(unittest.IsolatedAsyncioTestCase):
                 answers=["A", "B"],
             )
         )
-        self.assertTrue(out.done)
-        self.assertEqual(out.terminate_reason, "mastery_reached")
+        self.assertFalse(out.done)
+        self.assertEqual(out.terminate_reason, "")
         self.assertEqual(out.last_report_score, 1.0)
+
+    async def test_opening_finish_is_replaced_by_diagnostic_quiz(self):
+        self._patches(
+            NextStepDecision(action="finish", topic="二分查找", reason="材料分数很高"),
+            mastery_seq=[1.0],
+        )
+        start = await rt.adaptive_start(
+            rt.AdaptiveStartRequest(document_id="doc", goal="二分查找"),
+            subject="default_user",
+        )
+        self.assertFalse(start.done)
+        self.assertEqual(start.turn_type, "quiz")
+        self.assertEqual(start.decision.action, "continue")
+        self.assertIn("诊断", start.decision.reason)
+
+    async def test_finish_after_teach_is_replaced_by_verification_quiz(self):
+        self._patches(
+            [
+                NextStepDecision(action="teach", topic="递归", reason="先讲解"),
+                NextStepDecision(action="finish", topic="递归", reason="讲完了"),
+            ],
+            mastery_seq=[0.8, 0.8],
+        )
+        with patch.object(rt, "generate_lesson", AsyncMock(return_value="递归讲解")):
+            start = await rt.adaptive_start(
+                rt.AdaptiveStartRequest(document_id="doc", goal="递归"),
+                subject="default_user",
+            )
+            out = await rt.adaptive_submit(
+                rt.AdaptiveSubmitRequest(
+                    adaptive_session_id=start.adaptive_session_id,
+                    turn=start.turn,
+                    revision=start.revision,
+                    answers=[],
+                )
+            )
+        self.assertFalse(out.done)
+        self.assertEqual(out.turn_type, "quiz")
+        self.assertEqual(out.decision.action, "continue")
+        self.assertIn("验证", out.decision.reason)
+
+    async def test_memory_read_denial_persists_across_submit_but_grading_still_writes(self):
+        mastery = AsyncMock(return_value=1.0)
+        weak_points = AsyncMock(return_value=["不应读取的弱点"])
+
+        async def commit_memory(*args, after_write=None, on_core_written=None, **kwargs):
+            if on_core_written is not None:
+                on_core_written()
+            if after_write is not None:
+                await after_write()
+
+        commit = AsyncMock(side_effect=commit_memory)
+        with (
+            patch.object(rt, "ensure_document_available", AsyncMock()),
+            patch.object(rt, "check_injection", AsyncMock(return_value=(False, ""))),
+            patch.object(rt, "generate_question", AsyncMock(return_value=_quiz())),
+            patch.object(rt, "commit_learning_memory", commit),
+            patch.object(rt, "append_decision", AsyncMock()),
+            patch.object(rt, "get_mastery", mastery),
+            patch.object(rt, "get_weak_points", weak_points),
+            patch.object(
+                rt,
+                "decide_next_step",
+                AsyncMock(
+                    side_effect=[
+                        NextStepDecision(action="continue", topic="排序"),
+                        NextStepDecision(action="finish", topic="排序"),
+                    ]
+                ),
+            ),
+        ):
+            start = await rt.adaptive_start(
+                rt.AdaptiveStartRequest(
+                    document_id="doc",
+                    goal="排序",
+                    context_memory_allowed=False,
+                ),
+                subject="default_user",
+            )
+            stored = await self.store.inspect(start.adaptive_session_id)
+            self.assertIsNotNone(stored)
+            self.assertFalse(stored.aggregate.context_memory_allowed)
+            out = await rt.adaptive_submit(
+                rt.AdaptiveSubmitRequest(
+                    adaptive_session_id=start.adaptive_session_id,
+                    turn=start.turn,
+                    revision=start.revision,
+                    answers=["A", "B"],
+                )
+            )
+        self.assertTrue(out.done)
+        mastery.assert_not_awaited()
+        weak_points.assert_not_awaited()
+        commit.assert_awaited_once()
+
+    async def test_verified_concept_survives_reopen_and_real_memory_commit(self):
+        original_memory_store = memory.store
+        memory.store = InMemoryStore()
+        snapshot = patch.object(
+            memory_persist,
+            "snapshot_path",
+            return_value=str(Path(self.tempdir.name) / "memory.json"),
+        )
+        snapshot.start()
+        try:
+            with (
+                patch.object(rt, "ensure_document_available", AsyncMock()),
+                patch.object(rt, "check_injection", AsyncMock(return_value=(False, ""))),
+                patch.object(rt, "generate_question", AsyncMock(return_value=_concept_quiz())),
+                patch.object(
+                    rt,
+                    "decide_next_step",
+                    AsyncMock(
+                        side_effect=[
+                            NextStepDecision(action="continue", topic="动态规划", count=1),
+                            NextStepDecision(action="finish", topic="动态规划", count=1),
+                        ]
+                    ),
+                ),
+                patch.object(memory, "_now_iso", return_value="2026-12-01T09:00:00"),
+            ):
+                start = await rt.adaptive_start(
+                    rt.AdaptiveStartRequest(document_id="doc", goal="动态规划"),
+                    subject="default_user",
+                )
+                peer = AdaptiveSessionStore(
+                    sqlite_path=str(Path(self.tempdir.name) / "adaptive.sqlite3")
+                )
+                reopened = await peer.inspect(start.adaptive_session_id)
+                self.assertIsNotNone(reopened)
+                self.assertEqual(
+                    reopened.aggregate.current_quiz_provenance.question_provenance.entries[0].target_point,
+                    "动态规划",
+                )
+                out = await rt.adaptive_submit(
+                    rt.AdaptiveSubmitRequest(
+                        adaptive_session_id=start.adaptive_session_id,
+                        turn=start.turn,
+                        revision=start.revision,
+                        answers=["重叠子问题"],
+                    )
+                )
+            self.assertTrue(out.done)
+            due = await srs.get_due_review_items(
+                "default_user", "doc", today=date(2026, 12, 2)
+            )
+            self.assertEqual([item["point"] for item in due], ["动态规划"])
+        finally:
+            snapshot.stop()
+            memory.store = original_memory_store
 
     async def test_switch_to_plan_returns_learning_path(self):
         fake_path = _path()

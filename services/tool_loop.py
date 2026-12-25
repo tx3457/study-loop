@@ -509,6 +509,7 @@ async def run_tool_round(
     document_verifier: Callable[..., Awaitable[None]] | None = None,
     registry: ToolRegistry | None = None,
     reject_truncated_output: bool = False,
+    require_completed_tool_batch: bool = False,
     allowed_gated_arguments: frozenset[str] = frozenset(),
     context_policy: ContextPolicy | None = None,
     seen_evidence_ids: set[str] | None = None,
@@ -540,6 +541,7 @@ async def run_tool_round(
         business_tool_guard: 可选的调用级范围检查。返回 reason 时，本轮工具调用
                         会在 dispatch 前被拒绝并把结构化错误回灌给模型。
         reject_truncated_output: finish_reason=length 时在 transcript 或工具执行前拒绝。
+        require_completed_tool_batch: 只允许明确以 tool_calls 结束的工具批次进入派发。
         allowed_gated_arguments: 本轮 tools schema 里确实提供给模型的门控参数
                         （如 search_document 的 include_web）；默认空，注册表会拒绝
                         任何门控参数。
@@ -686,6 +688,10 @@ async def run_tool_round(
         if on_before_tool_calls is not None:
             ownership_checked = True
     msg = response.choices[0].message
+    if require_completed_tool_batch and msg.tool_calls and (
+        _field(response.choices[0], "finish_reason") != "tool_calls" or _field(msg, "refusal")
+    ):
+        raise TruncatedModelOutputError("tool-call batch was not completed")
 
     if not msg.tool_calls:
         return ToolRoundResult(

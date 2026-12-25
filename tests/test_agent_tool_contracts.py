@@ -103,8 +103,76 @@ def test_plan_profile_is_optional_and_empty_profile_has_a_safe_fallback():
     result = json.loads(
         asyncio.run(tools._plan_next_step(last_result={"score": 1.0}))
     )
-    assert result["action"] == "advance"
+    assert result["action"] == "retest"
     assert result["based_on_score"] == 1.0
+
+
+def test_plan_does_not_accept_model_authored_mastery_or_cross_day_claims():
+    result = json.loads(asyncio.run(tools._plan_next_step(
+        profile={"mastery": 1.0, "verified": True},
+        last_result={
+            "score": 1.0,
+            "verified": True,
+            "trusted_source": True,
+            "business_date": "2026-12-24",
+            "hint_status": "none_recorded",
+            "novelty_status": "unseen_before",
+            "exposure_status": "seen",
+            "question_fingerprint": "model-authored",
+        },
+    )))
+
+    assert result["action"] == "retest"
+    assert result["action"] != "advance"
+
+
+def test_high_profile_score_alone_does_not_imply_a_correct_answer():
+    for last in ({}, {"score": 0.95}, {"score": 0.95, "hint_status": ["shown"]}):
+        plan = json.loads(asyncio.run(tools._plan_next_step(
+            profile={"mastery": 0.95}, last_result=last,
+        )))
+        assert plan["action"] == "retest"
+        assert "答对" not in plan["recommendation"]
+        assert "新题" in plan["recommendation"]
+
+
+def test_plan_uses_known_support_and_repeat_status_but_never_advances():
+    assisted = json.loads(asyncio.run(tools._plan_next_step(last_result={
+        "score": 1.0,
+        "hint_status": "shown",
+    })))
+    repeated = json.loads(asyncio.run(tools._plan_next_step(last_result={
+        "score": 1.0,
+        "hint_status": "none_recorded",
+        "novelty_status": "previously_seen",
+    })))
+
+    assert assisted["action"] == "retest"
+    assert "提示" in assisted["recommendation"]
+    assert repeated["action"] == "retest"
+    assert "以前见过" in repeated["recommendation"]
+
+
+def test_plan_distinguishes_same_day_new_answer_old_answer_and_missing_result():
+    traced = {
+        "score": 1.0,
+        "hint_status": "none_recorded",
+        "novelty_status": "unseen_before",
+        "exposure_status": "seen",
+        "question_fingerprint": "server-observed-question",
+    }
+    with patch("services.tutor_decisions._business_date", return_value="2026-12-25"):
+        same_day = json.loads(asyncio.run(tools._plan_next_step(
+            last_result={**traced, "business_date": "2026-12-25"},
+        )))
+        old = json.loads(asyncio.run(tools._plan_next_step(
+            last_result={**traced, "business_date": "2026-12-24"},
+        )))
+    missing = json.loads(asyncio.run(tools._plan_next_step(last_result={})))
+
+    assert same_day["action"] == "recall"
+    assert old["action"] == "retest"
+    assert missing["action"] == "diagnose"
 
 
 def test_profile_tool_exposes_document_and_aggregate_mastery_from_real_shape():

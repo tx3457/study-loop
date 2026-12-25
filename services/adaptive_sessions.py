@@ -458,13 +458,18 @@ class AdaptiveSessionStore:
 
     @staticmethod
     def _immutable_hash(aggregate: AdaptiveSessionAggregate) -> str:
+        immutable = {
+            "adaptive_session_id": aggregate.adaptive_session_id,
+            "user_id": aggregate.user_id,
+            "document_id": aggregate.document_id,
+            "goal": aggregate.goal,
+        }
+        # Preserve hashes written before the permission field existed while
+        # binding an explicit denial so it cannot be widened during resume.
+        if not aggregate.context_memory_allowed:
+            immutable["context_memory_allowed"] = False
         canonical = json.dumps(
-            {
-                "adaptive_session_id": aggregate.adaptive_session_id,
-                "user_id": aggregate.user_id,
-                "document_id": aggregate.document_id,
-                "goal": aggregate.goal,
-            },
+            immutable,
             ensure_ascii=False,
             sort_keys=True,
             separators=(",", ":"),

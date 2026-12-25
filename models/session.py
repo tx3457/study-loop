@@ -1,5 +1,7 @@
 import hashlib
 import json
+import re
+import unicodedata
 from typing import Literal
 
 from pydantic import (
@@ -15,6 +17,67 @@ from pydantic import (
 from models.grader import GradingReport, QuestionGrade
 from models.quiz import Question
 from models.report import LearningReport
+
+
+_LEARNING_EVIDENCE_SPACE_RE = re.compile(r"\s+")
+_LEARNING_EVIDENCE_OPTION_PREFIX_RE = re.compile(
+    r"^\s*(?:\(?[A-Za-z0-9]+\)[.)、:：]?|[A-Za-z0-9]+[.)、:：])\s*"
+)
+
+
+def _normalize_learning_question_text(value: str) -> str:
+    return _LEARNING_EVIDENCE_SPACE_RE.sub(
+        " ", unicodedata.normalize("NFKC", value).strip()
+    )
+
+
+def compute_learning_question_fingerprint(
+    document_id: str,
+    question: Question,
+    *,
+    document_version: str | None = None,
+) -> str:
+    """Identify the public question form while ignoring presentation-only drift."""
+    normalized_options = []
+    for option in question.options or []:
+        normalized = _normalize_learning_question_text(option)
+        normalized = _LEARNING_EVIDENCE_OPTION_PREFIX_RE.sub("", normalized, count=1)
+        normalized_options.append(normalized)
+    payload = {
+        "document_id": document_id,
+        "question": _normalize_learning_question_text(question.question),
+        "options": sorted(normalized_options),
+        "type": question.type,
+    }
+    if document_version is not None:
+        payload["document_version"] = document_version
+    canonical = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _legacy_learning_question_fingerprint(
+    document_id: str,
+    question: Question,
+) -> str:
+    canonical = json.dumps(
+        {
+            "document_id": document_id,
+            "question": question.question,
+            "options": question.options,
+            "type": question.type,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 class QuestionProvenanceEntry(BaseModel):
@@ -424,6 +487,69 @@ class QuizSession(BaseModel):
     review_schedule_written: bool = False
 
 
+class QuestionLearningEvidenceState(BaseModel):
+    """Mutable assistance state bound to one server-held Quiz question."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    question_index: int = Field(ge=0)
+    question_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    question_type: Literal["choice", "true_false", "short_answer"]
+    exposure_status: Literal["unknown", "seen"] = "unknown"
+    hint_status: Literal["unknown", "none_recorded", "requested", "shown"] = "unknown"
+    hint_level: int = Field(default=0, ge=0, le=3)
+    accepted_at: float | None = Field(default=None, gt=0)
+
+
+class AssistanceReceipt(BaseModel):
+    """Idempotency receipt for a task-scoped assistance command."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    request_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    question_index: int = Field(ge=0)
+    action: Literal["show", "hint", "leave"]
+    status: Literal["accepted", "requested", "shown"]
+    hint_level: int = Field(default=0, ge=0, le=3)
+
+
+class LearningEvidenceSidecar(BaseModel):
+    """Private task binding and per-question help trace stored with a live Quiz."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: Literal[1] = 1
+    subject: str = Field(min_length=1, max_length=128)
+    task_id: str = Field(min_length=1, max_length=128)
+    document_id: str = Field(min_length=1, max_length=512)
+    document_version: str | None = Field(default=None, min_length=1, max_length=256)
+    goal_id: str | None = Field(default=None, min_length=1, max_length=128)
+    scope_version: int | None = Field(default=None, ge=1)
+    questions: list[QuestionLearningEvidenceState]
+    assistance_receipts: dict[str, AssistanceReceipt] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_question_bindings(self):
+        if (
+            not self.subject.strip()
+            or not self.task_id.strip()
+            or not self.document_id.strip()
+            or (self.document_version is not None and not self.document_version.strip())
+        ):
+            raise ValueError("learning evidence scope must not be blank")
+        expected = list(range(len(self.questions)))
+        if [item.question_index for item in self.questions] != expected:
+            raise ValueError("learning evidence questions must cover ordered Quiz positions")
+        for key_hash, receipt in self.assistance_receipts.items():
+            if (
+                len(key_hash) != 64
+                or any(char not in "0123456789abcdef" for char in key_hash)
+                or receipt.question_index >= len(self.questions)
+            ):
+                raise ValueError("invalid learning evidence assistance receipt")
+        return self
+
+
 class QuizSessionAggregate(BaseModel):
     """Versioned durable payload for a Web Quiz session.
 
@@ -440,12 +566,15 @@ class QuizSessionAggregate(BaseModel):
     learning_path_source: LearningPathQuizSource | None = None
     learning_path_completion: LearningPathCompletion | None = None
     question_provenance: QuestionProvenanceSidecar | None = None
+    learning_evidence: LearningEvidenceSidecar | None = None
 
     @model_serializer(mode="wrap")
-    def omit_missing_provenance(self, handler):
+    def omit_missing_private_sidecars(self, handler):
         data = handler(self)
         if data.get("question_provenance") is None:
             data.pop("question_provenance", None)
+        if data.get("learning_evidence") is None:
+            data.pop("learning_evidence", None)
         return data
 
     @model_validator(mode="after")
@@ -521,6 +650,38 @@ class QuizSessionAggregate(BaseModel):
             for entry in prov.entries:
                 if entry.question_index >= total:
                     raise ValueError("question provenance index is out of range")
+
+        if self.learning_evidence is not None:
+            evidence = self.learning_evidence
+            if (
+                evidence.subject != session.user_id
+                or evidence.document_id != session.document_id
+                or len(evidence.questions) != total
+            ):
+                raise ValueError("learning evidence does not match quiz session scope")
+            if any(
+                item.accepted_at is not None and item.question_index >= answered
+                for item in evidence.questions
+            ):
+                raise ValueError("learning evidence acceptance time has no submitted answer")
+            for item, question in zip(evidence.questions, session.questions, strict=True):
+                accepted_fingerprints = {
+                    compute_learning_question_fingerprint(
+                        session.document_id,
+                        question,
+                        document_version=evidence.document_version,
+                    )
+                }
+                if evidence.document_version is None:
+                    accepted_fingerprints.add(
+                        _legacy_learning_question_fingerprint(
+                            session.document_id, question
+                        )
+                    )
+                if item.question_fingerprint not in accepted_fingerprints:
+                    raise ValueError(
+                        "learning evidence question fingerprint does not match quiz session"
+                    )
 
         for index, grade in session.question_grades.items():
             if index < 0 or index >= total:

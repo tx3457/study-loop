@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
+import TutorTaskReturn from '../components/TutorTaskReturn'
 import DocumentPrerequisite from '../components/DocumentPrerequisite'
 import {
   createIdempotencyKey,
@@ -1360,6 +1361,18 @@ export default function Quiz() {
         <p className="page-desc">选择文档和参数，AI 根据内容出题；客观题即时反馈，简答题进行语义批改。</p>
       </header>
 
+      {recovery?.tutor_task && sessionId === recovery.tutor_task.engine_ref && (
+        <TutorTaskReturn
+          key={`${sessionId}:${currentIdx}:${phase === 'answering'}`}
+          binding={recovery.tutor_task}
+          documentId={config.document_id}
+          revision={recovery.session.revision}
+          index={phase === 'answering' && !pendingAnswerLocked ? currentIdx : null}
+          complete={Boolean(result) || Boolean(feedback?.is_last)}
+          locked={submitting || advancing || pendingAnswerLocked}
+        />
+      )}
+
       {error && (
         <div className="error-banner" role="alert">
           <span>&#9888;</span>
@@ -1710,6 +1723,7 @@ export default function Quiz() {
                       className="btn-secondary"
                       onClick={() => navigate('/tutor', { state: {
                         documentId: config.document_id,
+                        conversationId: recovery?.tutor_task?.thread_id,
                         mode: feedback.correct ? 'guide' : 'diagnose',
                         prompt: [
                           '请帮我分析这道题的思路。', currentQ.question,

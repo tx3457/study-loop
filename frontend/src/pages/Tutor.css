@@ -133,8 +133,9 @@
 .tutor-workspace {
   min-width: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   min-height: 0;
-  grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
   background: #fcfaf6;
 }
 
@@ -145,7 +146,8 @@
   border-bottom: 1px solid var(--border-light);
 }
 
-.tutor-toolbar h2 { font-size: 24px; }
+.tutor-toolbar > div:first-child { flex: 1 1 135px; min-width: 0; }
+.tutor-toolbar h2 { font-size: 24px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tutor-settings { display: flex; align-items: flex-end; gap: 10px; }
 .tutor-settings label:not(.tutor-memory-toggle) { display: grid; gap: 3px; }
 .tutor-settings label > span { color: var(--text-secondary-strong); font-size: 11px; }
@@ -218,6 +220,25 @@
   padding-left: 18px;
   border-left: 3px solid #dcc37f;
 }
+.tutor-task-actions { flex-wrap: wrap; }
+.tutor-review-links, .tutor-reads {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.tutor-review-links { margin-left: auto; }
+.tutor-task-actions .tutor-review-links button {
+  min-height: 30px;
+  padding: 4px 9px;
+  border: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--accent-blue-strong);
+  background: transparent;
+}
+.tutor-task-actions .tutor-review-links button:hover { background: #e7edf7; }
+.tutor-reads { gap: 6px; margin-bottom: 8px; color: var(--text-secondary-strong); font-size: 12px; }
+.tutor-reads span { padding: 3px 7px; border-radius: 4px; background: #eff3f7; }
 .tutor-speaker { margin-bottom: 6px; color: var(--text-secondary-strong); font-size: 11px; font-weight: 700; letter-spacing: .4px; }
 .tutor-user-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .tutor-center { padding: 40px; color: var(--text-secondary); text-align: center; }
@@ -328,7 +349,7 @@
 }
 @media (max-width: 768px) {
   .tutor-page { height: max(560px, calc(100dvh - 144px - env(safe-area-inset-top) - env(safe-area-inset-bottom))); }
-  .tutor-workspace { overflow-y: auto; grid-template-rows: auto minmax(130px, 1fr) auto; }
+  .tutor-workspace { overflow-y: auto; grid-template-rows: auto auto minmax(130px, 1fr) auto; }
   .tutor-settings { width: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 10px; }
   .tutor-settings select { max-width: 100%; padding: 5px; font-size: 14px; }
   .tutor-toolbar h2 { font-size: 17px; }

@@ -85,6 +85,13 @@ async function mockApi(page, handler) {
       let response = await handler({ path, request, url })
       if (!response && request.method() === 'GET' && path === '/knowledge-bases/capabilities') {
         response = { body: { enabled: false, available: false, web_search_available: false } }
+      } else if (
+        !response
+        && request.method() === 'GET'
+        && path === '/tutor/tasks'
+        && url.searchParams.get('active') === 'true'
+      ) {
+        response = { body: { items: [] } }
       } else {
         requests.push(`${request.method()} ${path}`)
       }

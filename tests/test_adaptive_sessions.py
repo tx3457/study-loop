@@ -16,6 +16,7 @@ from unittest.mock import patch
 from models.adaptive import AdaptiveTurn, NextStepDecision
 from models.adaptive_session import (
     AdaptiveSessionAggregate,
+    AdaptiveStartRequest,
     AdaptiveTurnArtifact,
 )
 from services.adaptive_sessions import (
@@ -172,6 +173,34 @@ class TestAdaptiveSessionStore(unittest.IsolatedAsyncioTestCase):
                 {**request, "document_id": "other.md"},
             )
         self.assertEqual(mismatch.exception.reason, "payload_mismatch")
+
+    async def test_default_memory_permission_keeps_legacy_start_intent_hash(self) -> None:
+        request = {
+            "user_id": "user-1",
+            "document_id": "notes.md",
+            "goal": "learn binary search",
+        }
+        await self.store.create(
+            _active_aggregate("legacy-default"),
+            start_key="legacy-default-memory-key",
+            start_request=request,
+        )
+
+        replay = await self.store.find_start(
+            "legacy-default-memory-key",
+            AdaptiveStartRequest(**request).normalized_start_intent(),
+        )
+        self.assertIsNotNone(replay)
+        self.assertTrue(replay.aggregate.context_memory_allowed)
+
+    def test_disabled_memory_permission_changes_start_intent_hash(self) -> None:
+        request = AdaptiveStartRequest(
+            user_id="user-1",
+            document_id="notes.md",
+            goal="learn binary search",
+            context_memory_allowed=False,
+        ).normalized_start_intent()
+        self.assertIs(request["context_memory_allowed"], False)
 
     async def test_concurrent_same_start_key_creates_one_logical_session(self) -> None:
         request = {"document_id": "notes.md", "goal": "learn"}

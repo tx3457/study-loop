@@ -39,3 +39,10 @@ export function boundedText(value, maxLength, { allowBlank = false } = {}) {
 export function optionalText(value, maxLength) {
   return value == null || boundedText(value, maxLength, { allowBlank: true })
 }
+
+// A local reference is a navigation hint. Server commands recheck task ownership.
+export function tutorTaskLink(value, sessionId) {
+  if (!sessionId || value?.engine_ref !== sessionId || !boundedText(value.task_id, 128)
+      || !boundedText(value.thread_id, 100)) return {}
+  return { tutor_task: { engine_ref: sessionId, task_id: value.task_id, thread_id: value.thread_id } }
+}

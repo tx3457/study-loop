@@ -17,6 +17,7 @@ import {
 } from '../state/quizRecovery'
 import LearningMemoryPanel from '../components/LearningMemoryPanel'
 import ConceptProgress from '../components/ConceptProgress'
+import LearningKnowledge from '../components/LearningKnowledge'
 import './Dashboard.css'
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -797,6 +798,8 @@ export default function Dashboard() {
           </div>
         </>
       )}
+
+      <LearningKnowledge documents={documents} />
 
       <ConceptProgress
         progress={conceptProgress}

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import unicodedata
 
@@ -11,6 +12,17 @@ from models.session import (
     QuestionProvenanceSidecar,
     QuizSession,
 )
+
+
+async def current_material_version(subject: str, document_id: str) -> str | None:
+    """Use the same collection identity as Today, never a filename as a version."""
+    from services.practice import list_documents
+
+    try:
+        return (await list_documents(subject)).get(document_id) or None
+    except Exception as exc:
+        logging.getLogger(__name__).warning("quiz material version unavailable: %s", type(exc).__name__)
+        return None
 
 
 _SPACE_RE = re.compile(r"\s+")

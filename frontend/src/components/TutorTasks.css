@@ -1,0 +1,177 @@
+.tutor-tasks {
+  max-height: min(240px, 34dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 10px 20px 0;
+  border-bottom: 1px solid var(--border-light);
+  background: color-mix(in srgb, var(--bg-card) 92%, var(--accent-gold) 8%);
+}
+
+.tutor-task-actions,
+.tutor-task-dialog-head,
+.tutor-task-card-head,
+.tutor-task-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.tutor-task-actions { padding-bottom: 10px; }
+.tutor-task-actions button.tutor-earlier {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary-strong);
+  background: transparent;
+  padding-inline: 6px;
+  border-color: transparent;
+}
+
+.tutor-task-actions button,
+.tutor-task-dialog button,
+.tutor-task-card button {
+  min-height: 36px;
+  padding: 7px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--accent-blue-strong);
+  background: var(--bg-card);
+  font: inherit;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.tutor-task-actions button:first-child,
+.tutor-task-dialog .tutor-task-confirm,
+.tutor-task-card-actions button:first-child {
+  color: white;
+  border-color: var(--bg-sidebar);
+  background: var(--bg-sidebar);
+}
+
+.tutor-workspace:has(.tutor-task-dialog) { grid-template-rows: auto minmax(0, 1fr) auto; }
+.tutor-workspace:has(.tutor-task-dialog) .tutor-conversation { display: none; }
+.tutor-workspace .tutor-tasks:has(.tutor-task-dialog) { max-height: none; }
+.tutor-task-dialog {
+  margin-bottom: 10px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-sm);
+}
+
+.tutor-task-dialog form,
+.tutor-task-dialog label,
+.tutor-task-answer { display: grid; gap: 6px; }
+.tutor-task-dialog form { gap: 10px; }
+.tutor-task-dialog label:has(select) { display: flex; align-items: center; gap: 12px; }
+.tutor-task-dialog label:has(select) span { white-space: nowrap; }
+.tutor-task-dialog label select { max-width: 260px; }
+.tutor-task-dialog footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  position: sticky;
+  bottom: 0;
+  background: var(--bg-card);
+  padding-block: 6px;
+}
+.tutor-task-dialog footer button { flex-shrink: 0; }
+.tutor-task-dialog-head { justify-content: space-between; }
+.tutor-task-dialog fieldset { display: flex; gap: 14px; padding: 0; border: 0; }
+.tutor-task-dialog fieldset label { display: flex; align-items: center; gap: 5px; }
+.tutor-task-dialog .tutor-task-variant-choice {
+  padding: 10px 12px;
+  border: 1px solid #d9c8a4;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--bg-card) 88%, var(--accent-gold) 12%);
+}
+.tutor-task-variant-note { margin: 0; color: var(--text-secondary-strong); font-size: 14px; }
+.tutor-task-dialog textarea,
+.tutor-task-answer textarea,
+.tutor-task-dialog select {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: inherit;
+  background: white;
+  font: inherit;
+}
+.tutor-task-dialog small,
+.tutor-task-card small { color: var(--text-secondary-strong); }
+.tutor-task-confirm { justify-self: start; }
+.tutor-task-error { margin: 0 0 10px; color: var(--accent-danger-strong); }
+
+.tutor-task-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-bottom: 10px;
+  overflow-x: auto;
+  overscroll-behavior-inline: contain;
+}
+
+.tutor-task-card {
+  flex: 1 1 auto;
+  min-width: min(300px, 82vw);
+  max-width: 380px;
+  padding: 9px 12px;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-md);
+  background: var(--bg-card);
+}
+.tutor-task-card-head { justify-content: space-between; }
+.tutor-task-card-head span { color: var(--accent-gold-strong); font-size: 12px; font-weight: 700; }
+.tutor-task-card p { margin: 5px 0; color: var(--text-secondary-strong); }
+.tutor-task-card details { margin: 6px 0; font-size: 13px; }
+.tutor-task-card summary { cursor: pointer; }
+.tutor-task-card ol { padding-left: 18px; }
+.tutor-task-card li + li { margin-top: 8px; }
+.tutor-task-card li small { display: block; }
+.tutor-tasks:has(details[open]), .tutor-tasks:has(.tutor-task-answer) { max-height: 51dvh; }
+.tutor-task-card-actions { flex-wrap: wrap; margin-top: 8px; }
+.tutor-task-answer { margin-top: 8px; font-size: 13px; }
+
+@media (max-width: 760px) {
+  .tutor-tasks { max-height: min(220px, 32dvh); padding: 8px 14px 0; }
+  .tutor-task-dialog fieldset { flex-direction: column; gap: 7px; }
+}
+
+.tutor-task-list:empty { display: none; }
+.tutor-step {
+  flex: 1 0 min(345px, 100%);
+  min-width: 0;
+  padding: 11px 14px;
+  border: 1px solid #d9c8a4;
+  border-left: 3px solid var(--accent-gold);
+  border-radius: var(--radius-md);
+  background: var(--bg-card);
+  overflow-wrap: anywhere;
+}
+.tutor-step-heading, .tutor-step-actions { display: flex; align-items: center; gap: 10px; }
+.tutor-step-heading { justify-content: space-between; }
+.tutor-step-heading strong { font-size: 16px; }
+.tutor-step-heading span { font-size: 12px; color: var(--accent-gold-strong); margin-right: 10px; }
+.tutor-step p { font-size: 14px; margin: 4px 0; }
+.tutor-step small { display: block; color: var(--text-secondary-strong); font-size: 12px; }
+.tutor-step button { font: inherit; cursor: pointer; border: 0; background: transparent; }
+.tutor-step-heading button { color: var(--text-secondary-strong); font-size: 12px; flex-shrink: 0; }
+.tutor-step-actions { margin-top: 9px; }
+.tutor-step-actions button {
+  color: var(--accent-blue-strong);
+  font-weight: 650;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+}
+.tutor-step-actions button:first-child { color: white; background: var(--bg-sidebar); border-color: var(--bg-sidebar); }
+.tutor-step button:disabled { opacity: 0.6; cursor: default; }
+.tutor-tasks:has(.tutor-step) { max-height: min(270px, 40dvh); }
+.tutor-tasks:has(.tutor-step) .tutor-task-card { min-width: min(238px, 82vw); }
+.tutor-tasks:has(.tutor-earlier[aria-expanded="true"]) { max-height: 46dvh; }
+.tutor-tasks:has(.tutor-step) + .tutor-conversation .tutor-orb { display: none; }
+.tutor-tasks:has(.tutor-step) + .tutor-conversation .tutor-welcome { margin-top: 0; }
+.tutor-tasks:has(.tutor-step) + .tutor-conversation .tutor-welcome h2 { font-size: 20px; }

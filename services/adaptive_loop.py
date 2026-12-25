@@ -29,7 +29,9 @@ load_dotenv(Path(__file__).parent.parent / ".env")
 _model = os.getenv("LLM_MODEL")
 
 # ── 闭环参数 ─────────────────────────────────────────────────────────────────
-MASTERY_TARGET = 0.85          # 掌握度达到即结束
+# Kept for Supervisor/experiment compatibility. Material-level EMA is not a
+# valid completion predicate for a newly selected Adaptive goal.
+MASTERY_TARGET = 0.85
 MAX_TURNS = 5                  # 最多 5 轮,防无限循环(和 autonomous 的 max_rounds 同精神)
 
 _ACTIONS = {"advance", "remediate", "teach", "continue", "switch_to_plan", "finish"}
@@ -40,12 +42,15 @@ _TYPES = {"choice", "true_false", "short_answer"}
 _DECIDE_SYSTEM = (
     "你是一个自适应学习辅导 agent。根据学生本轮答题表现、暴露的知识盲点,以及历史"
     "难度/得分轨迹,决定下一步该怎么教。你不是只会加难度的公式,要像真人老师一样判断:\n"
+    "证据优先级:本轮已批改的逐题对错 > 本次轨迹 > 材料历史 EMA。"
+    "EMA 只供参考,不得以此直接判定已掌握,也不得忽略本轮实际错题。\n"
     "- 学生连续答得好(得分高)→ advance:升难度或进阶主题\n"
     "- 学生在某知识点反复错、光换难度没用 → teach:先给一段讲解(检索材料+举例)把概念讲清,下一轮再用同概念出题验证\n"
     "- 学生得分偏低但只是手生 → remediate:降难度,针对薄弱点重练\n"
     "- 表现中等、需要巩固 → continue:同水平换题再练\n"
     "- 知识缺口很系统、零散补救无效 → switch_to_plan:转系统学习路径规划\n"
-    "- 已掌握或练习充分 → finish:结束\n\n"
+    "- 本轮与近期已批改证据支持已达成本次目标 → finish:结束;"
+    "若本轮刚失败或错误集中,不要 finish\n\n"
     "teach 与 remediate 的区别:teach 是『讲』(学生没懂,要先讲解),remediate 是『再练』(学生懂但不熟)。\n"
     "必须给出 reason(你的教学理由,一两句话)。topic 用中文关键词;"
     "target_weak_points 从学生已暴露的盲点里选;difficulty_score 用 0-1 连续值。"
@@ -60,7 +65,7 @@ def _format_history(history: list[AdaptiveTurn]) -> str:
         mastery = f"{t.mastery_after:.2f}" if t.mastery_after is not None else "-"
         lines.append(
             f"  第{t.turn}轮: {t.action} | 主题「{t.topic}」 | 难度{t.difficulty_score:.2f} "
-            f"| 得分{score} | 掌握度{mastery}"
+            f"| 得分{score} | 材料EMA(参考){mastery}"
         )
     return "\n".join(lines)
 
@@ -129,22 +134,23 @@ async def decide_next_step(
 ) -> NextStepDecision:
     """LLM 推理下一步教学动作。
 
-    last_report=None 表示开场(还没答过题)→ agent 据目标和掌握度定开场策略。
+    last_report=None 表示开场(还没答过题)→ agent 据目标和仅供参考的材料 EMA 定开场策略。
     allow_teach=False(上一步刚讲过)→ 禁止再次 teach,强制进入出题验证。
     任何异常都回退规则兜底,保证闭环不中断。
     """
     parts = [
         f"学习目标: {goal}",
-        f"当前掌握度(EMA): {f'{mastery:.2f}' if mastery is not None else '无历史(冷启动)'}",
+        "材料历史 EMA(仅供参考,不得以此直接判定已掌握): "
+        f"{f'{mastery:.2f}' if mastery is not None else '无历史(冷启动)'}",
     ]
     if weak_points:
         parts.append(f"已知薄弱点: {', '.join(weak_points[:8])}")
     if history:
         parts.append("历史轨迹:\n" + _format_history(history))
     if last_report is not None:
-        parts.append("本轮答题结果:\n" + _format_report(last_report))
+        parts.append("本轮已批改的实际答题结果(优先依据):\n" + _format_report(last_report))
     else:
-        parts.append("这是第一轮,还没有答题数据,请据目标和掌握度给出开场出题策略。")
+        parts.append("这是第一轮,还没有答题数据,请以目标为主、材料 EMA 仅作参考给出开场出题策略。")
     if not allow_teach:
         parts.append("注意:上一步已经给学生讲解过了,这一步请用出题验证学习效果,不要再选 teach。")
     user_msg = "\n\n".join(parts)
@@ -181,11 +187,13 @@ async def decide_next_step(
 def should_terminate(
     *, mastery: Optional[float], turn: int, decision: NextStepDecision,
 ) -> tuple[bool, str]:
-    """终止判定(优先级:agent 主动结束 > 掌握度达标 > 轮数上限)。"""
+    """终止判定：已作答后的 agent 收课或五轮上限。
+
+    ``mastery`` 仍作为材料近期表现传入以保持 API 兼容，但不得代替
+    本轮目标的作答证据。
+    """
     if decision.action == "finish":
         return True, "agent_finish"
-    if mastery is not None and mastery >= MASTERY_TARGET:
-        return True, "mastery_reached"
     if turn >= MAX_TURNS:
         return True, "max_turns"
     return False, ""
@@ -197,7 +205,9 @@ _LESSON_SYSTEM = (
     "1. 先用两三句话讲清核心概念;\n"
     "2. 再举一个具体例子说明;\n"
     "3. 最后点明学生在这个点上常见的误区。\n"
-    "要求:直接讲解,**不要用反问或苏格拉底式提问,不要出题**,不要客套话。"
+    "要求:优先针对学生刚才的具体错法,避免机械重复通用定义;"
+    "直接讲解,**不要用反问或苏格拉底式提问,不要出题**,"
+    "不要客套话,不要宣称学生已经掌握。讲解后系统会单独给一个小验证。"
 )
 
 

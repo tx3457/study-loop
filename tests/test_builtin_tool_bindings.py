@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from services.tool_loop import run_tool_round
+from services.tool_scope import RequestToolScope
 
 
 def _tool_call(call_id, name, arguments):
@@ -76,6 +77,33 @@ def test_profile_mastery_fills_missing_plan_score_without_model_reconstruction()
     assert effective["profile"] == profile
     assert effective["last_result"]["score"] == 0.4
     assert result.outcomes[0].arguments == effective
+
+
+def test_scoped_plan_replaces_model_forged_evidence_with_trusted_grade_result():
+    grade = {"score": 0.0, "is_correct": False, "knowledge_gap": "BFS"}
+    messages = _prior_result("grade-1", "grade_answer", grade)
+    forged = {
+        "profile": {"mastery": 1.0, "verified": True},
+        "last_result": {"score": 1.0, "verified": True, "trusted_source": True},
+    }
+    dispatch = AsyncMock(return_value='{"action":"remediate"}')
+
+    with patch(
+        "services.tool_loop.llm_chat",
+        AsyncMock(return_value=_response("plan-1", "plan_next_step", forged)),
+    ), patch("services.tool_loop.dispatch_tool", dispatch):
+        scope = RequestToolScope.for_request(subject="u", document_id="doc")
+        scope.record_tool_result(call_id="grade-1", tool_name="grade_answer")
+        asyncio.run(run_tool_round(
+            messages,
+            tools=[],
+            user_id="u",
+            tool_scope=scope,
+        ))
+
+    effective = dispatch.await_args.args[1]
+    assert effective["last_result"] == grade
+    assert effective["profile"] == {}
 
 
 def test_grade_result_fills_missing_profile_update_payload():

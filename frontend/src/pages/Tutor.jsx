@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import LessonText from '../components/LessonText'
+import TutorTasks from '../components/TutorTasks'
 import {
   createIdempotencyKey,
   getDocuments,
@@ -9,6 +10,7 @@ import {
   streamTutor,
 } from '../api/client'
 import { saveNote } from '../state/notes'
+import { appendQuestion } from '../state/tutorCoaching'
 import {
   clearTutorRecovery,
   readTutorRecovery,
@@ -34,6 +36,25 @@ const STARTERS = [
 
 const PREFERENCES_KEY = 'study-loop.tutor.preferences.v1'
 const SESSION_KEY = 'study-loop.tutor.session.v1'
+const READ_LABELS = {
+  get_learning_evidence: '学习进度',
+  get_review_focus: '错题复盘',
+  compare_attempts: '作答对比',
+}
+
+function LearningReads({ items }) {
+  if (!items?.length) return null
+  return (
+    <div className="tutor-reads" aria-label="本轮学习记录查询">
+      {items.map(({ name, status }) => (
+        <span key={name}>
+          {Object.hasOwn(READ_LABELS, name) ? READ_LABELS[name] : '学习记录'}
+          {' · '}{status === 'ok' ? '已查阅' : status === 'empty' ? '记录不足' : '暂不可用'}
+        </span>
+      ))}
+    </div>
+  )
+}
 
 function readPreferences() {
   try {
@@ -43,6 +64,7 @@ function readPreferences() {
       mode: MODE_OPTIONS.some(([value]) => value === parsed.mode) ? parsed.mode : 'guide',
       useMemory: parsed.useMemory !== false,
       activeId: typeof session.activeId === 'string' ? session.activeId : null,
+      taskThreadId: typeof session.taskThreadId === 'string' ? session.taskThreadId : null,
       draft: typeof session.draft === 'string' ? session.draft.slice(0, 16000) : '',
       documentId: typeof session.documentId === 'string' ? session.documentId : '',
     }
@@ -93,8 +115,19 @@ export default function Tutor() {
   const locationState = useRef(location.state && typeof location.state === 'object'
     ? location.state
     : {}).current
-  const hasLocationIntent = ['prompt', 'documentId', 'mode', 'conversationId'].some(key => key in locationState)
+  const [taskIntent, setTaskIntent] = useState(() => ({
+    prompt: typeof locationState.prompt === 'string' ? locationState.prompt.slice(0, 500) : '',
+    action: locationState.action || null,
+    count: locationState.count === 1 ? 1 : 3,
+    goalId: typeof locationState.goalId === 'string' ? locationState.goalId : null,
+    scopeVersion: Number.isInteger(locationState.scopeVersion) ? locationState.scopeVersion : null,
+  }))
+  const hasLocationIntent = ['prompt', 'documentId', 'mode', 'conversationId', 'goalId', 'scopeVersion', 'action'].some(key => key in locationState)
+  const [unboundTaskThreadId, setUnboundTaskThreadId] = useState(() =>
+    locationState.conversationId || (!hasLocationIntent && initial.taskThreadId) || createIdempotencyKey())
+  const preserveReturnedThreadRef = useRef(Boolean(locationState.conversationId))
   const [threads, setThreads] = useState([])
+  const [learningTools, setLearningTools] = useState([])
   const [activeId, setActiveId] = useState(hasLocationIntent
     ? locationState.conversationId || null
     : (initialRecovery?.conversationId || initial.activeId))
@@ -113,7 +146,7 @@ export default function Tutor() {
   const [draft, setDraft] = useState(
     typeof locationState.prompt === 'string'
       ? locationState.prompt.slice(0, 16000)
-      : (hasLocationIntent ? '' : initial.draft),
+      : initial.draft,
   )
   const draftsRef = useRef(new Map([[activeId || '', draft]]))
   const [historyOpen, setHistoryOpen] = useState(false)
@@ -140,6 +173,7 @@ export default function Tutor() {
   const activeIdRef = useRef(activeId)
   const recoveredConversationRef = useRef(new Set())
   const conversationPane = useRef(null)
+  const composer = useRef(null)
 
   const activeThread = threads.find(thread => thread.conversation_id === activeId)
   const boundDocument = activeThread?.document_id ?? conversationDocument
@@ -150,13 +184,16 @@ export default function Tutor() {
     const requestId = ++threadRequestRef.current
     setLoadingThreads(true)
     try {
-      const result = await getTutorThreads({})
+      const result = await getTutorThreads({ includeTasks: true })
       if (!mountedRef.current || requestId !== threadRequestRef.current) return
       const next = Array.isArray(result?.items) ? result.items : []
       setThreads(next)
+      setLearningTools((result.learningTools || []).filter(tool =>
+        tool && Object.hasOwn(READ_LABELS, tool.name) && typeof tool.prompt === 'string'))
       if (
         preserveSelection
         && activeId
+        && !preserveReturnedThreadRef.current
         && pendingRecoveryRef.current?.conversationId !== activeId
         && !recoveredConversationRef.current.has(activeId)
         && !next.some(item => item.conversation_id === activeId)
@@ -186,9 +223,10 @@ export default function Tutor() {
       .catch(loadError => {
         if (loadError?.name !== 'AbortError') setError(loadError.message || '无法加载材料')
       })
-    void loadThreads()
+    const initialLoad = setTimeout(() => { void loadThreads() }, 0)
     return () => {
       mountedRef.current = false
+      clearTimeout(initialLoad)
       controller.abort()
       streamControllerRef.current?.abort()
       conversationControllerRef.current?.abort()
@@ -266,12 +304,12 @@ export default function Tutor() {
         mode, useMemory,
       }))
       globalThis.sessionStorage?.setItem(SESSION_KEY, JSON.stringify({
-        activeId, draft, documentId: selectedDocument || '',
+        activeId, draft, documentId: selectedDocument || '', taskThreadId: unboundTaskThreadId,
       }))
     } catch {
       // The tutor remains usable when private browsing blocks local preferences.
     }
-  }, [activeId, draft, mode, selectedDocument, useMemory])
+  }, [activeId, draft, mode, selectedDocument, useMemory, unboundTaskThreadId])
 
   useEffect(() => {
     if (
@@ -324,8 +362,32 @@ export default function Tutor() {
     setDraft(draftsRef.current.get(nextConversationId || '') || '')
   }
 
+  const askAboutStep = step => {
+    const next = appendQuestion(draft, step.question)
+    if (next === null) {
+      setError('草稿已接近字数上限，请先整理草稿再追加问题。')
+      return
+    }
+    if (!draft.trim()) setMode(step.mode)
+    setDraft(next)
+    composer.current?.focus()
+  }
+
+  const taskHistoryChanged = task => {
+    if (task?.knowledge_base_id && task.thread_id !== (activeId || unboundTaskThreadId)) {
+      // A knowledge-base lookup has its own scope. Do not mix its results
+      // with the selected document's conversation or copy its draft.
+      void openThread({ conversation_id: task.thread_id, document_id: null })
+    } else if (task?.kind === 'autonomous' && task.thread_id === unboundTaskThreadId && !activeId) {
+      setActiveId(task.thread_id)
+      setConversationDocument(task.document_id)
+    }
+    void loadThreads({ preserveSelection: false })
+  }
+
   const openThread = async thread => {
     setHistoryOpen(false)
+    setTaskIntent({ prompt: '', action: null, goalId: null, scopeVersion: null })
     if (thread.conversation_id === activeId && messages.length) return
     moveDraftTo(thread.conversation_id)
     streamControllerRef.current?.abort()
@@ -371,6 +433,9 @@ export default function Tutor() {
     streamRequestRef.current += 1
     moveDraftTo(null)
     setActiveId(null)
+    preserveReturnedThreadRef.current = false
+    setTaskIntent({ prompt: '', action: null, goalId: null, scopeVersion: null })
+    setUnboundTaskThreadId(createIdempotencyKey())
     setConversationDocument(null)
     setMessages([])
     setDocumentId('')
@@ -393,7 +458,7 @@ export default function Tutor() {
       setError('当前学习材料不可用，请新建对话或重新选择材料。')
       return
     }
-    const conversationId = retryRequest?.conversationId || activeId || createIdempotencyKey()
+    const conversationId = retryRequest?.conversationId || activeId || unboundTaskThreadId
     const idempotencyKey = retryRequest?.idempotencyKey || createIdempotencyKey()
     const requestMode = retryRequest?.mode || mode
     const requestMemory = retryRequest?.useMemory ?? useMemory
@@ -454,6 +519,12 @@ export default function Tutor() {
             index === previous.length - 1 ? { ...message, sources } : message
           )))
         },
+        onLearningTools: items => {
+          if (requestId !== streamRequestRef.current) return
+          setMessages(previous => previous.map((message, index) => (
+            index === previous.length - 1 ? { ...message, learningTools: items } : message
+          )))
+        },
       })
       if (requestId !== streamRequestRef.current) return
       setMessages(previous => previous.map((message, index) => (
@@ -503,7 +574,8 @@ export default function Tutor() {
   const visibleThreads = useMemo(() => {
     const query = threadSearch.trim().toLocaleLowerCase('zh-CN')
     return query
-      ? threads.filter(thread => (thread.title || '').toLocaleLowerCase('zh-CN').includes(query))
+      ? threads.filter(thread => [thread.title, thread.document_id, thread.knowledge_base_id && '知识库']
+        .some(value => value?.toLocaleLowerCase('zh-CN').includes(query)))
       : threads
   }, [threadSearch, threads])
 
@@ -548,7 +620,7 @@ export default function Tutor() {
               onClick={() => void openThread(thread)}
             >
               <strong>{thread.title || '未命名对话'}</strong>
-              <span>{thread.document_id || '通用学习'} · {threadDate(thread.updated_at)}</span>
+              <span>{thread.document_id || (thread.knowledge_base_id ? '知识库' : '通用学习')} · {threadDate(thread.updated_at)}</span>
             </button>
           ))}
         </nav>
@@ -559,7 +631,7 @@ export default function Tutor() {
         <header className="tutor-toolbar">
           <div>
             <p className="tutor-kicker">私人 AI 家教</p>
-            <h2>{activeThread?.title || '今天想学什么？'}</h2>
+            <h2 title={activeThread?.title}>{activeThread?.title || '今天想学什么？'}</h2>
           </div>
           <div className="tutor-settings">
             <label>
@@ -572,7 +644,14 @@ export default function Tutor() {
               <span>学习材料</span>
               <select
                 value={isDocumentBound ? (boundDocument || '') : documentId}
-                onChange={event => setDocumentId(event.target.value)}
+                onChange={event => {
+                  setDocumentId(event.target.value)
+                  if (selectedDocument || activeId) {
+                    setActiveId(null)
+                    setUnboundTaskThreadId(createIdempotencyKey())
+                    setTaskIntent({ prompt: '', action: null, goalId: null, scopeVersion: null })
+                  }
+                }}
                 disabled={isDocumentBound || sending}
                 title={isDocumentBound ? '已有对话的学习材料不可更换' : undefined}
               >
@@ -590,16 +669,45 @@ export default function Tutor() {
           </div>
         </header>
 
+        <TutorTasks
+          key={`${activeId || unboundTaskThreadId}:${taskIntent.goalId || ''}`}
+          threadId={activeId || unboundTaskThreadId}
+          documentId={selectedDocument}
+          useMemory={useMemory}
+          initialGoal={taskIntent.prompt}
+          initialAction={taskIntent.action}
+          initialCount={taskIntent.count}
+          goalId={taskIntent.goalId}
+          scopeVersion={taskIntent.scopeVersion}
+          knowledgeBaseId={activeThread?.knowledge_base_id}
+          allowCoaching={mode !== 'exam' && mode !== 'interview'}
+          lastTopic={messages.findLast(message => message.role === 'user')?.text || ''}
+          hasDraft={Boolean(draft.trim())}
+          chatLocked={sending || loadingConversation || Boolean(pendingRecovery)}
+          onAsk={askAboutStep}
+          onHistoryChange={taskHistoryChanged}
+        >
+          {learningTools.map(tool => (
+            <button key={tool.name} type="button" title={tool.prompt}
+              disabled={sending || loadingConversation || Boolean(pendingRecovery)}
+              onClick={() => askAboutStep({ question: tool.prompt, mode })}>
+              {READ_LABELS[tool.name]}
+            </button>
+          ))}
+        </TutorTasks>
+
         <section ref={conversationPane} className="tutor-conversation" aria-label="导师对话" aria-busy={sending || loadingConversation}>
           {loadingConversation && <p className="tutor-center" role="status">正在恢复对话…</p>}
           {!loadingConversation && messages.length === 0 && (
             <div className="tutor-welcome">
               <span className="tutor-orb" aria-hidden="true">S</span>
-              <h2>从你的目标和当前理解开始</h2>
-              <p>我会结合材料和学习记录讲解、追问并检查理解。你随时可以要求换一种讲法。</p>
+              <h2>{activeThread ? '接下来想聊哪一步？' : '从你的目标和当前理解开始'}</h2>
+              <p>{activeThread?.knowledge_base_id
+                ? '继续检索请点「查资料」。下方对话不会自动引用知识库。'
+                : useMemory ? '我会结合材料和学习记录讲解、追问并检查理解。' : '这次只参考当前对话和你选择的材料。'}</p>
               <div className="tutor-starters">
-                {STARTERS.map(starter => (
-                  <button type="button" key={starter} onClick={() => setDraft(starter)}>{starter}</button>
+                {(activeThread ? ['我想复盘刚才的思路，请先听我说，再帮我找出遗漏。', '请换一个例子，先问我一个问题，等我回答。'] : STARTERS).map(starter => (
+                  <button type="button" key={starter} onClick={() => askAboutStep({ question: starter, mode })}>{starter}</button>
                 ))}
               </div>
             </div>
@@ -608,6 +716,7 @@ export default function Tutor() {
             {messages.map((message, index) => (
               <article key={`${message.role}-${index}`} className={`tutor-message ${message.role}`}>
                 <p className="tutor-speaker">{message.role === 'user' ? '你' : 'AI 导师'}</p>
+                {message.role === 'assistant' && <LearningReads items={message.learningTools} />}
                 {message.role === 'assistant'
                   ? <LessonText text={message.text || (message.streaming ? '正在思考…' : '')} />
                   : <p className="tutor-user-text">{message.text}</p>}
@@ -659,6 +768,7 @@ export default function Tutor() {
             </div>
           )}
           <textarea
+            ref={composer}
             value={draft}
             onChange={event => {
               const nextDraft = event.target.value.slice(0, 16000)

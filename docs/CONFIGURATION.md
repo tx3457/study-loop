@@ -193,6 +193,35 @@ crossed an unprovable side-effect boundary, StudyLoop fails closed instead of
 blindly rerunning the operation. The exact failure and recovery boundaries are
 documented in [`SECURITY.md`](../SECURITY.md).
 
+### Tutor tasks and learning evidence
+
+The tutor can open a graded quiz, adaptive session or read-only material search.
+`TUTOR_ADAPTIVE_ENABLED` and `TUTOR_RESEARCH_ENABLED` default to `true`. Set
+either to `false` to disable new starts of that kind through the tutor. Existing
+receipts, task recovery and the original standalone routes remain available.
+Restart the backend after changing these settings.
+
+`TUTOR_LEARNING_TOOLS_ENABLED` defaults to `true`. Set it to `false` to hide
+the three learning record shortcuts and disable the Web tutor's read-only
+tool selection. This leaves ordinary tutor memory, chat history and formal
+quiz grading in place. A lookup requires an accessible document and enabled
+learning memory. Exam and interview modes skip these lookups. A shortcut
+uses no planning model call. Other matching questions can add one planning
+call before the normal streamed reply. No additional API key is required.
+
+The task index keeps an executor reference and limited progress. The original
+executor owns the answers, grading and expiry. `TUTOR_TASK_LEASE_SECONDS`
+defaults to 30. `TUTOR_TASK_RECONCILE_SECONDS` defaults to 86400 and does not
+extend an executor's lifetime. A task with an uncertain start must be checked
+against the stored executor before opening another session.
+
+With `DATABASE_URL`, the task and evidence stores create their tables on first
+use. For SQLite, `TUTOR_TASK_DB_PATH` defaults to `IDEMPOTENCY_DB_PATH` or
+`./.idempotency.sqlite3`. `LEARNING_EVIDENCE_DB_PATH` defaults to
+`QUIZ_SESSION_DB_PATH` or `./.learning_evidence.sqlite3`. Back up these files
+alongside the session and learner memory stores. They contain private learning
+records. The task list can also contain search answers and source excerpts.
+
 ## Supported storage topology
 
 The shipped Docker/Compose topology supports one backend worker and one backend

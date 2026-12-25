@@ -9,6 +9,7 @@ directly by an HTTP endpoint.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import math
 from typing import Any, Literal, Self
@@ -17,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from models.adaptive import AdaptiveTurn, NextStepDecision
 from models.grader import GradingReport
-from models.session import QuestionView, QuizSession
+from models.session import QuestionProvenanceSidecar, QuestionView, QuizSession
 
 
 MAX_ADAPTIVE_ANSWERS = 10
@@ -84,11 +85,26 @@ class AdaptiveStartRequest(_StrictModel):
     user_id: str = Field(default="default_user", min_length=1, max_length=128)
     document_id: str = Field(min_length=1, max_length=512)
     goal: str = Field(min_length=1, max_length=4_000)
+    context_memory_allowed: bool = True
 
     @field_validator("user_id", "document_id", "goal", mode="before")
     @classmethod
     def strip_text(cls, value: Any) -> Any:
         return _strip_required(value)
+
+    def normalized_start_intent(self) -> dict[str, Any]:
+        """Return the durable idempotency intent with legacy-default compatibility.
+
+        Before this permission existed, a start request's canonical digest only
+        contained user, document, and goal.  Omitting the default ``True`` keeps
+        those already-stored digests replayable; an explicit denial remains part
+        of the intent and therefore cannot be widened by a retry.
+        """
+
+        payload = self.model_dump(mode="json")
+        if self.context_memory_allowed:
+            payload.pop("context_memory_allowed", None)
+        return payload
 
 
 class AdaptiveSubmitRequest(_StrictModel):
@@ -324,6 +340,57 @@ class AdaptiveSubmitReceipt(_StrictModel):
         return self
 
 
+class AdaptiveQuizProvenance(_StrictModel):
+    """Private verified attribution bound to one exact Adaptive quiz."""
+
+    quiz_sha256: str = Field(pattern=_SHA256_PATTERN)
+    question_provenance: QuestionProvenanceSidecar
+
+    @staticmethod
+    def _quiz_sha256(
+        quiz: QuizSession,
+        question_provenance: QuestionProvenanceSidecar,
+    ) -> str:
+        canonical = json.dumps(
+            {
+                "session_id": quiz.session_id,
+                "subject": quiz.user_id,
+                "document_id": quiz.document_id,
+                "questions": [
+                    question.model_dump(mode="json") for question in quiz.questions
+                ],
+                "provenance_sha256": question_provenance.provenance_sha256,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    @classmethod
+    def build(
+        cls,
+        *,
+        quiz: QuizSession,
+        question_provenance: QuestionProvenanceSidecar,
+    ) -> "AdaptiveQuizProvenance":
+        return cls(
+            quiz_sha256=cls._quiz_sha256(quiz, question_provenance),
+            question_provenance=question_provenance,
+        )
+
+    def matches_quiz(self, quiz: QuizSession) -> bool:
+        provenance = self.question_provenance
+        return (
+            provenance.subject == quiz.user_id
+            and provenance.document_id == quiz.document_id
+            and provenance.origin == "standard"
+            and all(entry.question_index < len(quiz.questions) for entry in provenance.entries)
+            and self.quiz_sha256 == self._quiz_sha256(quiz, provenance)
+        )
+
+
 class AdaptiveSessionAggregate(_StrictModel):
     """Private, versioned source of truth for one Adaptive session."""
 
@@ -332,8 +399,10 @@ class AdaptiveSessionAggregate(_StrictModel):
     user_id: str = Field(min_length=1, max_length=128)
     document_id: str = Field(min_length=1, max_length=512)
     goal: str = Field(min_length=1, max_length=4_000)
+    context_memory_allowed: bool = True
     status: Literal["active", "completed"] = "active"
     current_quiz: QuizSession | None = None
+    current_quiz_provenance: AdaptiveQuizProvenance | None = None
     last_report: GradingReport | None = None
     current_artifact: AdaptiveTurnArtifact
     pending: AdaptivePendingSubmit | None = None
@@ -341,6 +410,7 @@ class AdaptiveSessionAggregate(_StrictModel):
 
     @field_validator(
         "current_quiz",
+        "current_quiz_provenance",
         "last_report",
         "current_artifact",
         "pending",
@@ -482,6 +552,10 @@ class AdaptiveSessionAggregate(_StrictModel):
                     and not report_matches
                 ):
                     raise ValueError("adaptive last report differs from current quiz report")
+        provenance = self.current_quiz_provenance
+        if provenance is not None:
+            if quiz is None or not provenance.matches_quiz(quiz):
+                raise ValueError("adaptive provenance does not match current quiz")
 
         pending = self.pending
         if pending is not None:

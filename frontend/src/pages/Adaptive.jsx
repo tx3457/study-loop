@@ -6,6 +6,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
+import TutorTaskReturn from '../components/TutorTaskReturn'
 import {
   createIdempotencyKey,
   getAdaptiveSnapshot,
@@ -603,6 +604,11 @@ export default function Adaptive() {
         </p>
       </header>
 
+      {recovery?.tutor_task && r?.adaptive_session_id === recovery.tutor_task.engine_ref && (
+        <TutorTaskReturn binding={recovery.tutor_task} documentId={req.document_id}
+          complete={r.done} locked={busy || Boolean(recovery.pending_submit)} />
+      )}
+
       <form className="adp-form" onSubmit={handleStart}>
         <div className="form-row">
           <label htmlFor="adaptive-goal">学习目标</label>
@@ -683,7 +689,7 @@ export default function Adaptive() {
         <div className="report-banner">
           上一轮得分 <b>{(r.last_report_score * 100).toFixed(0)}%</b>
           {r.mastery != null && (
-            <> ｜ 当前掌握度 <b>{(r.mastery * 100).toFixed(0)}%</b></>
+            <> ｜ 材料近期表现（仅供参考） <b>{(r.mastery * 100).toFixed(0)}%</b></>
           )}
           {r.last_report_gaps.length > 0 && (
             <span className="gaps">盲点：{r.last_report_gaps.join('、')}</span>
@@ -742,7 +748,7 @@ export default function Adaptive() {
           <h3>📖 讲解：{decision?.topic}</h3>
           <div className="lesson-body">{r.lesson}</div>
           <Link className="btn-secondary" to="/tutor" state={{
-            documentId: req.document_id, mode: 'guide',
+            documentId: req.document_id, mode: 'guide', conversationId: recovery?.tutor_task?.thread_id,
             prompt: '请换一个例子解释这段内容，再让我试着复述。\n' + r.lesson,
           }}>请导师换个例子</Link>
           <button
@@ -822,7 +828,7 @@ export default function Adaptive() {
 
       {phase === 'done' && r && (
         <section className="done-section">
-          <h3>🏁 辅导结束</h3>
+          <h3>🏁 本次辅导已收课</h3>
           <div className="done-summary">{r.summary}</div>
           {r.learning_path && (
             <LearningPathSummary
@@ -843,7 +849,7 @@ export default function Adaptive() {
           <h3>📈 学习轨迹</h3>
           <table className="traj-table">
             <thead>
-              <tr><th>轮</th><th>决策</th><th>主题</th><th>难度</th><th>得分</th><th>掌握度</th></tr>
+              <tr><th>轮</th><th>决策</th><th>主题</th><th>难度</th><th>得分</th><th>材料近期表现</th></tr>
             </thead>
             <tbody>
               {r.trajectory.map((turn, index) => (

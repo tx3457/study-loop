@@ -413,6 +413,19 @@ class TestPersonalTutor(unittest.TestCase):
         self.due.assert_not_awaited()
         self.returning.assert_not_awaited()
 
+    def test_only_authorized_document_turns_read_confirmed_knowledge(self):
+        context = AsyncMock(return_value={
+            "prerequisites": [{"prerequisite": "recursion", "dependent": "dynamic programming"}],
+            "personalization_paused": False,
+        })
+        with patch("services.learning_knowledge.tutor_knowledge_context", context):
+            for i, allowed in enumerate([False, True, False]):
+                self.provider_streams.append(_complete_stream("response"))
+                res = self._post(key=f"knowledge-{i}", document_id="notes.pdf", use_memory=allowed)
+                self.assertEqual(_sse(res)[-1]["type"], "done")
+                self.assertEqual("recursion" in json.dumps(self.seen_prompts[-1]), allowed)
+        context.assert_awaited_once()
+
     def test_global_turn_uses_due_points_without_implicitly_sharing_private_goals(self):
         self.provider_streams.append(_complete_stream("test"))
         self.preferences.return_value["effective"]["learning_goal"] = {
@@ -506,6 +519,166 @@ class TestPersonalTutor(unittest.TestCase):
         prompt = json.dumps(self.seen_prompts[-1], ensure_ascii=False)
         self.assertNotIn("plain private message", prompt)
         self.assertNotIn("plain private response", prompt)
+
+    def _step(self, **overrides):
+        params = {"document_id": "calc.pdf", "thread_id": "thread0001", "use_memory": True}
+        return self.client.get("/tutor/next-step", params={**params, **overrides})
+
+    def test_readonly_guidance_is_explicit_and_stays_with_its_thread(self):
+        with (
+            patch.object(personal_tutor.tutor_tasks, "list_tasks", AsyncMock(return_value=[])) as tasks,
+            patch.object(personal_tutor, "recommend_next_step", AsyncMock(return_value=None)) as recommend,
+        ):
+            self.assertEqual(self._step(use_memory=False).json(), {"suggestion": None})
+            tasks.assert_not_awaited()
+            recommend.assert_not_awaited()
+            self.ensure_document.assert_not_awaited()
+            asyncio.run(self.store.bind_tutor_thread("alice", "tutor:thread0001", "other.pdf"))
+            self.assertEqual(self._step().status_code, 409)
+            recommend.assert_not_awaited()
+            response = self._step(thread_id="newthread")
+            self.assertEqual(response.json(), {"suggestion": None})
+            self.assertIn("no-store", response.headers["cache-control"])
+            recommend.assert_awaited_once_with("alice", "calc.pdf", task=None)
+            self.assertFalse(self.seen_prompts)
+
+    def test_bounded_task_uses_authoritative_result_and_never_exports_ids_to_the_model(self):
+        task = {"task_id": "tt_private", "thread_id": "thread0001", "state": "completed",
+                "engine_ref": "private-engine", "kind": "quiz", "document_id": "calc.pdf",
+                "context_memory_allowed": True}
+        step = {"concept": "导数", "reason": "最近一次检查未通过", "action": "explain",
+                "task_id": task["task_id"], "goal_id": "private-goal", "scope_version": 3,
+                "evidence": {"business_date": "2026-12-20", "question_index": 0,
+                             "correct": False, "hint_status": "shown", "novelty_status": "unseen_before"}}
+        with (
+            patch.object(personal_tutor.tutor_tasks, "list_tasks", AsyncMock(return_value=[task])) as tasks,
+            patch.object(personal_tutor, "recommend_next_step", AsyncMock(return_value=step)) as recommend,
+        ):
+            self.assertEqual(self._step().json(), {"suggestion": step})
+            recommend.assert_awaited_once_with("alice", "calc.pdf", task=task)
+            self.provider_streams.append(_complete_stream("先说说你是如何理解导数的。"))
+            result = self._post(document_id="calc.pdf", key="coaching-01")
+            self.assertEqual(_sse(result)[-1]["type"], "done")
+            prompt = json.dumps(self.seen_prompts[-1], ensure_ascii=False)
+            self.assertIn("最近一次检查未通过", prompt)
+            for private in ("private-goal", "tt_private", "private-engine"):
+                self.assertNotIn(private, prompt)
+            self.assertNotIn("最近一次检查未通过", self.client.get("/tutor/threads/thread0001").text)
+            for changes in ({"state": "active"}, {"context_memory_allowed": False},
+                            {"document_id": "other.pdf"}, {"kind": "autonomous"}):
+                tasks.return_value = [{**task, **changes}]
+                recommend.reset_mock()
+                self.assertEqual(self._step().json(), {"suggestion": None})
+                recommend.assert_not_awaited()
+
+    def test_optional_knowledge_outage_preserves_a_normal_lesson_and_chat_history(self):
+        self.provider_streams.append(_complete_stream("普通讲解"))
+        with (
+            patch.object(personal_tutor.tutor_tasks, "list_task_threads", AsyncMock(side_effect=OSError("PRIVATE"))),
+            patch.object(personal_tutor, "recommend_next_step", AsyncMock(side_effect=OSError("PRIVATE"))),
+        ):
+            self.assertEqual(self._step().json(), {"suggestion": None})
+            self.assertEqual(_sse(self._post(document_id="calc.pdf", key="outage-demo"))[-1]["type"], "done")
+            view = self.client.get("/tutor/threads?include_tasks=true").json()
+            self.assertEqual(view["task_threads"], [])
+            self.assertEqual(view["items"][0]["conversation_id"], "thread0001")
+            self.assertNotIn("PRIVATE", json.dumps(self.seen_prompts))
+
+    def test_thread_index_can_include_exercises_without_a_message(self):
+        summary = {"thread_id": "thread0002", "document_id": "calc.pdf", "knowledge_base_id": None,
+                   "kind": "quiz", "state": "active", "updated_at": 21.5}
+        with patch.object(personal_tutor.tutor_tasks, "list_task_threads", AsyncMock(return_value=[summary])) as read:
+            self.assertEqual(self.client.get("/tutor/threads").json(), {"items": []})
+            read.assert_not_awaited()
+            response = self.client.get("/tutor/threads?include_tasks=true&limit=10&offset=2")
+            self.assertEqual(response.json(), {"items": [], "task_threads": [summary]})
+            read.assert_awaited_once_with("alice", limit=10, offset=2)
+
+    def test_coaching_never_intervenes_in_an_exam_or_a_disabled_memory_turn(self):
+        with patch.object(personal_tutor, "recommend_next_step", AsyncMock()) as recommend:
+            for i, (mode, enabled) in enumerate([
+                ("exam", True), ("interview", True), ("guide", False), ("diagnose", False),
+            ]):
+                self.provider_streams.append(_complete_stream("正常回答"))
+                response = self._post(key=f"mode-control-{i}", mode=mode,
+                                      document_id="limits.pdf", use_memory=enabled)
+                self.assertEqual(_sse(response)[-1]["type"], "done")
+            recommend.assert_not_awaited()
+
+    def test_private_context_failure_cannot_interrupt_material_retrieval(self):
+        self.preferences.side_effect = RuntimeError("PRIVATE")
+        self.provider_streams.append(_complete_stream("仍可用材料讲解"))
+        response = self._post(key="memory-failure", document_id="limits.pdf")
+        self.assertEqual(_sse(response)[-1]["type"], "done")
+        self.returning.assert_not_awaited()
+        self.search.assert_awaited_once()
+        self.assertNotIn("PRIVATE", json.dumps(self.seen_prompts))
+
+    def test_personal_review_is_ephemeral_scoped_and_not_reexecuted_on_replay(self):
+        read = AsyncMock(return_value=json.dumps({
+            "schema_version": 1, "status": "ok", "tool": "get_learning_evidence",
+            "evidence": [{"concept": "SYNTHETIC-CONCEPT", "result": "passed"}],
+        }))
+        self.provider_streams.append(_complete_stream("先试着复述。"))
+        request = dict(document_id="练习.pdf", key="progress-01", message="查看我的学习进度")
+        with patch("services.tutor_toolbox.get_learning_evidence", read):
+            events = _sse(self._post(**request))
+            replay = _sse(self._post(**request))
+        read.assert_awaited_once_with("alice", "练习.pdf", "")
+        self.assertEqual(events[0], {"type": "learning_tools", "items": [
+            {"name": "get_learning_evidence", "status": "ok"},
+        ]})
+        self.assertEqual(replay, events[1:])
+        self.assertEqual(len(self.seen_prompts), 1)
+        self.assertIn("SYNTHETIC-CONCEPT", json.dumps(self.seen_prompts[0]))
+        self.assertNotIn("SYNTHETIC-CONCEPT", json.dumps(events))
+        self.assertNotIn("SYNTHETIC-CONCEPT", self.client.get("/tutor/threads/thread0001").text)
+        self.search.assert_not_awaited()
+
+    def test_text_opt_out_does_not_read_private_history_and_incomplete_tool_read_is_safe(self):
+        self.provider_streams.extend([_complete_stream("普通回复"), _complete_stream("记录暂不可用")])
+        with patch("services.tutor_toolbox.get_review_focus", AsyncMock(side_effect=OSError("PRIVATE"))) as read:
+            first = self._post(key="opt-out-01", document_id="练习.pdf", message="不要读取学习记录，直接说说我的错题。")
+            self.assertEqual(_sse(first)[-1]["type"], "done")
+            self.preferences.assert_not_awaited()
+            read.assert_not_awaited()
+            second = self._post(key="read-error-01", document_id="练习.pdf", message="复盘我的错题和到期复习")
+            events = _sse(second)
+            self.assertEqual(events[0]["items"][0]["status"], "unavailable")
+            self.assertEqual(events[-1]["type"], "done")
+            self.assertNotIn("PRIVATE", json.dumps(self.seen_prompts))
+
+    def test_late_revocation_removes_learning_context_before_answer_model(self):
+        self.provider_streams.append(_complete_stream("不参考学习记录"))
+        self.returning.return_value = {"is_returning": True, "top_weak_points": ["REVOKED-CONCEPT"]}
+        self.search.return_value = {"chunks": ["已授权的教材内容"], "chunk_ids": ["c1"]}
+        with patch.object(personal_tutor, "still_authorized", AsyncMock(return_value=False)):
+            response = self._post(key="controls-rapid", document_id="练习.pdf")
+        prompt = json.dumps(self.seen_prompts, ensure_ascii=False)
+        self.assertEqual(_sse(response)[-1]["type"], "done")
+        self.assertIn("已授权的教材内容", prompt)
+        self.assertNotIn("REVOKED-CONCEPT", prompt)
+
+    def test_material_outage_does_not_erase_successful_review_or_trigger_summary(self):
+        from services.tutor_toolbox import TutorLookup
+
+        self.provider_streams.append(_complete_stream("只能核对练习，原文暂时不可用。"))
+        self.search.side_effect = OSError("PRIVATE")
+        lookup = TutorLookup(
+            records={"get_review_focus": {"status": "ok", "concept": "SYNTHETIC-REVIEW"}},
+            events=[{"name": "get_review_focus", "status": "ok"}], revision=(0, 0),
+        )
+        with (
+            patch.object(personal_tutor, "lookup_for_turn", AsyncMock(return_value=lookup)),
+            patch.object(personal_tutor, "still_authorized", AsyncMock(return_value=True)),
+            patch.object(personal_tutor, "_history_view", AsyncMock(side_effect=AssertionError)) as summary,
+        ):
+            response = self._post(key="read-with-doc", document_id="练习.pdf", message="结合教材分析我的错题")
+        self.assertEqual([e["type"] for e in _sse(response)], ["learning_tools", "delta", "done"])
+        self.assertIn("SYNTHETIC-REVIEW", json.dumps(self.seen_prompts))
+        self.assertNotIn("PRIVATE", json.dumps(self.seen_prompts))
+        self.search.assert_awaited_once()
+        summary.assert_not_awaited()
 
 
 if __name__ == "__main__":

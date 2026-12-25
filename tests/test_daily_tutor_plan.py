@@ -55,6 +55,41 @@ def test_daily_plan_connects_saved_goal_to_due_evidence_and_respects_pauses():
         app.dependency_overrides.pop(require_user_id, None)
 
 
+def test_today_links_only_the_current_goal_scope_in_an_available_document():
+    from services.learning_knowledge import learning_knowledge_service
+
+    uid = "daily-" + uuid4().hex
+    doc = "scope.pdf"
+    app.dependency_overrides[require_user_id] = lambda: uid
+    try:
+        with patch("services.practice.list_documents", AsyncMock(return_value={doc: "v1"})) as materials:
+            client = TestClient(app)
+            saved = client.put(
+                f"/user/{uid}/memory/preferences",
+                json={"expected_revision": 0, "set_preferences": {"learning_goal": "复习排序"}},
+                headers={"Idempotency-Key": "scope-goal-1"},
+            )
+            assert saved.status_code == 200
+
+            def plan():
+                return client.get("/practice/today").json()["learning_plan"]
+
+            unbound = plan()
+            assert "scope_version" not in unbound["goal"]
+            goal_id = unbound["goal_plan"]["goal_id"]
+            asyncio.run(learning_knowledge_service.bind_goal_scope(
+                uid, goal_id=goal_id, document_id=doc, expected_revision=0,
+                concepts=[{"concept_id": "cid_merge", "label": "归并排序"}],
+            ))
+            goal = plan()["goal"]
+            assert (goal["goal_id"], goal["document_id"], goal["scope_version"]) == (goal_id, doc, 1)
+            assert goal["item_id"] == unbound["goal"]["item_id"]
+            materials.return_value = {}
+            assert plan()["goal"] is None
+    finally:
+        app.dependency_overrides.pop(require_user_id, None)
+
+
 def test_goal_plan_is_atomic_versioned_and_never_reused_by_a_new_goal():
     uid = "daily-" + uuid4().hex
     app.dependency_overrides[require_user_id] = lambda: uid

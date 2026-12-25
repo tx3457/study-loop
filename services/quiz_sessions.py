@@ -456,6 +456,25 @@ class QuizSessionStore:
             immutable["learning_path_source"] = aggregate.learning_path_source.model_dump(
                 mode="json"
             )
+        if aggregate.learning_evidence is not None:
+            evidence = aggregate.learning_evidence
+            immutable["learning_evidence_binding"] = {
+                "version": evidence.version,
+                "subject": evidence.subject,
+                "task_id": evidence.task_id,
+                "document_id": evidence.document_id,
+                "document_version": evidence.document_version,
+                "goal_id": evidence.goal_id,
+                "scope_version": evidence.scope_version,
+                "questions": [
+                    {
+                        "question_index": item.question_index,
+                        "question_fingerprint": item.question_fingerprint,
+                        "question_type": item.question_type,
+                    }
+                    for item in evidence.questions
+                ],
+            }
         canonical = json.dumps(
             immutable,
             ensure_ascii=False,

@@ -64,6 +64,65 @@ The Web tutor uses `/tutor/threads`, `/tutor/threads/{id}` and `/tutor/stream`. 
 
 The Web client keeps the pending message, request key, teaching mode, document and memory flag in tab-scoped session storage when available. On reload it checks committed turns for the original key and message. It never automatically resends the request. A manual retry reuses the original settings. A separately edited draft is preserved.
 
+The tutor requests `GET /tutor/threads?include_tasks=true` to find conversations
+that have an exercise or search but no chat turns. Each page includes two
+independently paginated lists, `items` and `task_threads`. The client coalesces
+them by thread ID and keeps the chat title. The task index returns one summary
+per visible thread without reading executor state or returning a query,
+answer or transcript. Opening a thread loads its own tasks.
+
+Adding `include_tools=true` to the thread list returns the enabled learning
+shortcuts. These prefill a draft. When sent unchanged, they dispatch directly
+to `get_learning_evidence`, `get_review_focus` or `compare_attempts`. Other
+eligible history questions get at most one selection round and two distinct
+read-only calls. The selector sees up to 1,600 characters of the current
+question and eligible schemas. The server binds learner and document in a
+request-local registry. A concept filter must occur in the question. The
+lookup has a ten-second budget and no retries. Results share a 2,130-character,
+4,600-byte budget. The tutor rechecks memory and knowledge revisions before
+using the results. A `learning_tools` stream event exposes names and statuses
+only. The answer remains part of the transcript. A failed lookup cannot
+fall back to an unrestricted profile read.
+
+These views use current-material, verified quiz observations. Errors are
+joined by session, question index and concept. Disputed attributions,
+missing evidence and ignored concepts do not supply a positive claim.
+Comparison requires two different sessions on the same concept. The general
+Agent and the tutor share the single-attempt decision rule. Only the tutor
+can use verified scope history to establish eligibility for a transfer task.
+
+`GET /tutor/next-step` requires a thread ID and document ID. The optional
+`use_memory` flag defaults to false. The server checks material access,
+thread binding and the latest visible task before resolving an action. A
+completed tutor quiz must have an eligible observation for that task and
+session. A current goal uses the evidence for its full scope version. The
+rules favor explaining a mistake, checking an assisted answer with another
+question, or asking the learner to recall a newly learned idea. Only a fully
+verified scope can lead to an application exercise. A missing or disputed
+observation cannot earn credit. No model runs to select an action.
+
+Guide, diagnosis and teach-back prompts receive a bounded action, concept and
+reason when eligible. The server recomputes them from current permissions and
+evidence. The UI can append an editable question or open the single-question
+quiz preview. A separate confirmation starts the quiz. Tutor quiz hints use
+three deterministic levels. The session stores the last level and replays
+the original receipt on a retry. Requesting help preserves the score and
+excludes that attempt from independent verification.
+
+A variant request binds the completed source task and question index. The
+server resolves the target from verified evidence, rechecks it after generation
+and rejects missing source support, close rewrites of the original or a
+fingerprint already seen in another session for that material version.
+The ledger checks novelty again at grading time. This cannot guarantee
+semantic novelty. Switching to a regular exercise is an explicit choice.
+
+For adaptive tutoring, a proposed early finish after a score below 50% or
+two mistakes attributed to the same gap can trigger a short remedial round.
+The guard respects the turn cap, a prior remediation, paused personalization
+and an explicit switch to a learning path. These thresholds are product
+defaults. Offline checks establish the control flow but cannot measure
+learning outcomes.
+
 The model receives up to 12 recent exchanges and a rolling summary within a 24,000-character history budget, plus the current message. The plain-chat checkpoint mechanism validates the covered prefix and revisions. If summarization fails, recent history is bounded locally, including an excerpt of an oversized latest turn. The original transcript remains intact. Optional learning memory is added as background data. Free-text goals and notes enter through an editable user handoff. Up to three retrieved excerpts (1,200 characters each) are shown separately and saved with the answer for history and replay. They are not automatically included as prior turns. Text written in a chat does not update the graded record.
 
 Today combines the existing card summary and an optional next-step plan. The preference revision guards the goal and its optional `goal_plan` together. A replacement goal starts with fresh metadata. A missed deadline or self-reported completion removes the goal from active tasks until rescheduled or reopened. The browser selects work within its time budget, shortens a return after three missed days and prioritizes a feasible goal in the seven days before its deadline. Completed tutor exchanges count toward the last activity date. Only graded evidence changes the review schedule.

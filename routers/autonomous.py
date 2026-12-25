@@ -86,6 +86,7 @@ from services.tools import (
     DOCUMENT_NAVIGATION_TOOLS_ACTIVE,
     DOCUMENT_OUTLINE_TOOL_ACTIVE,
     WEB_SEARCH_ARGUMENT,
+    get_read_only_tool_capabilities,
     get_tool_definitions,
     is_web_chunk_id,
     web_search_backend_ready,
@@ -219,6 +220,7 @@ autonomous_sessions = AutonomousSessionStore.from_environment()
 # 请求 / 响应模型
 # ═══════════════════════════════════════════════════════════════════════════
 class AutonomousRequest(BaseModel):
+    retrieval_only: bool = Field(default=False, strict=True)
     query: str = Field(
         ..., min_length=1, max_length=8000, description="用户自然语言学习目标"
     )
@@ -240,6 +242,8 @@ class AutonomousRequest(BaseModel):
     @model_serializer(mode="wrap")
     def legacy_compatible_payload(self, handler):
         payload = handler(self)
+        if not self.retrieval_only:
+            payload.pop("retrieval_only", None)
         if self.knowledge_base_id is None:
             payload.pop("knowledge_base_id", None)
             payload.pop("web_enabled", None)
@@ -247,6 +251,10 @@ class AutonomousRequest(BaseModel):
 
     @model_validator(mode="after")
     def require_document_for_strict_grounding(self):
+        if self.retrieval_only and (self.web_enabled or not (self.document_id or self.knowledge_base_id)):
+            raise ValueError("只读检索必须绑定本地资料且关闭联网")
+        if self.retrieval_only:
+            self.grounding_required = True
         if self.knowledge_base_id is not None:
             if not self.knowledge_base_id.strip() or self.document_id is not None:
                 raise ValueError("knowledge_base_id and document_id are exclusive")
@@ -830,6 +838,12 @@ def _is_empty_document_payload(result: str | None) -> bool:
     return isinstance(payload, dict) and payload.get("chunks") == [] and payload.get("chunk_ids") == []
 
 
+def _tutor_retrieval_tools() -> tuple[list[dict], set[str]]:
+    schemas, read_only = get_read_only_tool_capabilities()
+    allowed = read_only & (DOCUMENT_EVIDENCE_TOOLS | {"get_document_outline"})
+    return [s for s in schemas if s["function"]["name"] in allowed], allowed
+
+
 async def _run_react_loop(
     messages: list,
     plan: list[str],
@@ -855,6 +869,7 @@ async def _run_react_loop(
     context_policy: ContextPolicy | None = None,
     seen_evidence_ids: set[str] | None = None,
     memory_control_version: int | None = None,
+    retrieval_only: bool = False,
 ) -> AutonomousResponse:
     """从 starting_round 开始跑 ReAct 循环。命中 finalize / ask_user / max_rounds 时返回。"""
     truncated = False
@@ -890,6 +905,7 @@ async def _run_react_loop(
         )
 
     active_registry = knowledge_context.registry if knowledge_context else tool_registry
+    restricted = _tutor_retrieval_tools() if retrieval_only and not knowledge_context else None
     controls = _CONTROL_TOOLS
     if knowledge_context:
         controls = [
@@ -952,7 +968,7 @@ async def _run_react_loop(
             }]
 
         # ── 单轮：run_tool_round 处理业务工具，控制工具交回本函数处理。──
-        offer_web = knowledge_context is None and _web_search_offered(
+        offer_web = not retrieval_only and knowledge_context is None and _web_search_offered(
             active_registry, run_id, grounding_required=grounding_required,
         )
         try:
@@ -960,8 +976,9 @@ async def _run_react_loop(
                 messages,
                 tools=(
                     active_registry.get_openai_schemas()
-                    if knowledge_context else get_tool_definitions(web_search=offer_web)
+                    if knowledge_context else restricted[0] if restricted else get_tool_definitions(web_search=offer_web)
                 ) + controls,
+                **({"business_tool_allowlist": restricted[1]} if restricted else {}),
                 # Passed only in rounds that offer include_web, so every other
                 # round dispatches exactly as before and the registry refuses it.
                 **(
@@ -1182,6 +1199,7 @@ async def _run_react_loop(
                     observation_preview="(awaiting user reply)",
                 ))
                 session = AutonomousSession(
+                    retrieval_only=retrieval_only,
                     conversation_id=conversation_id,
                     messages=messages,
                     plan=plan,
@@ -1758,7 +1776,7 @@ async def _execute_autonomous(
     )
 
     # Plan 可选：短 query 跳过
-    if knowledge_context or len(req.query.strip()) < PLAN_SKIP_QUERY_LEN:
+    if req.retrieval_only or knowledge_context or len(req.query.strip()) < PLAN_SKIP_QUERY_LEN:
         plan: list[str] = []
         logger.info(f"[autonomous] skip plan (query len={len(req.query.strip())})")
     else:
@@ -1871,6 +1889,7 @@ async def _execute_autonomous(
         initial_conversation_id=_initial_conversation_id(receipt_lease),
         knowledge_context=knowledge_context,
         memory_control_version=initial_control_version,
+        **({"retrieval_only": True} if req.retrieval_only else {}),
     )
 
 
@@ -2369,6 +2388,7 @@ async def continue_autonomous(
             context_policy=resume_context_policy,
             seen_evidence_ids=resume_seen_evidence_ids,
             memory_control_version=resume_control_version,
+            **({"retrieval_only": True} if session.retrieval_only else {}),
         )
         if not outcome_committed:
             outcome_commit_attempted = True

@@ -2,6 +2,7 @@ import {
   LEARNING_PATH_ID_PATTERN,
   boundedText,
   isIdempotencyKey,
+  tutorTaskLink,
   isObject,
 } from './recoveryValidation.js'
 
@@ -240,6 +241,7 @@ export function normalizeQuizRecovery(value) {
     launch_preset: launchPreset,
     start_idempotency_key: value.start_idempotency_key.trim(),
     session,
+    ...tutorTaskLink(value.tutor_task, session?.session_id),
     acknowledged_answer_count: acknowledgedAnswerCount,
     pending_answer: pendingAnswer,
   }

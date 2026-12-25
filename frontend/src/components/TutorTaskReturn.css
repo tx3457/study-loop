@@ -1,0 +1,12 @@
+.task-return { margin-bottom: 18px; padding: 12px 16px; background: var(--bg-card); border: 1px solid var(--border-light); border-left: 3px solid var(--accent-gold); border-radius: var(--radius-md); }
+.task-return > div { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 18px; }
+.task-return button { font: inherit; font-weight: 600; color: var(--accent-blue-strong); padding: 5px 0; background: transparent; border: none; cursor: pointer; }
+.task-return button:hover { text-decoration: underline; }
+.task-return button:disabled { opacity: .5; cursor: wait; }
+.task-return small, .task-return [role="status"] { color: var(--text-secondary-strong); font-size: 14px; }
+.task-return p { margin: 8px 0 0; }
+.task-return-hint {
+  padding: 9px 11px;
+  border-left: 2px solid var(--accent-gold);
+  background: color-mix(in srgb, var(--bg-card) 88%, var(--accent-gold) 12%);
+}

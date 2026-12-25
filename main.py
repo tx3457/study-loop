@@ -9,6 +9,9 @@ from openai import APIError, APITimeoutError, RateLimitError
 from agents.supervisor import supervisor_enabled
 from routers.chat import router as chat_router
 from routers.personal_tutor import router as personal_tutor_router
+from routers.tutor_tasks import router as tutor_tasks_router
+from routers.tutor_actions import router as tutor_actions_router
+from routers.learning_knowledge import router as learning_knowledge_router
 from routers.documents import router as document_router
 from routers.knowledge import router as knowledge_router
 from routers.quiz import router as quiz_router
@@ -264,6 +267,9 @@ _AUTHENTICATED = [Depends(require_user_id)]
 
 app.include_router(chat_router, dependencies=_AUTHENTICATED)
 app.include_router(personal_tutor_router, dependencies=_AUTHENTICATED)
+app.include_router(tutor_tasks_router, dependencies=_AUTHENTICATED)
+app.include_router(tutor_actions_router, dependencies=_AUTHENTICATED)
+app.include_router(learning_knowledge_router, dependencies=_AUTHENTICATED)
 app.include_router(document_router, dependencies=_AUTHENTICATED)
 app.include_router(knowledge_router, dependencies=_AUTHENTICATED)
 app.include_router(quiz_router, dependencies=_AUTHENTICATED)

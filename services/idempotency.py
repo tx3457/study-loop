@@ -306,6 +306,22 @@ class IdempotencyStore:
             allow_effect_started,
         )
 
+    async def peek_completed(
+        self, key: str, operation: str, payload: dict[str, Any]
+    ) -> dict | None:
+        """Inspect an exact request binding, without creating or renewing a receipt."""
+        def lookup():
+            self._ensure_schema()
+            with self._transaction() as connection:
+                row = self._select_receipt(connection, key, for_update=False)
+            if row is None:
+                return None
+            if row[0] != operation or row[1] != request_fingerprint(operation, payload):
+                raise IdempotencyConflictError("payload_mismatch")
+            return json.loads(row[3]) if row[2] == "completed" and row[3] else None
+
+        return await self._run_thread(lookup)
+
     async def recovery_token(
         self,
         key: str,
