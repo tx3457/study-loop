@@ -3,8 +3,8 @@
 ## Source of truth
 
 - Status: Active
-- Last refreshed: 2026-11-30
-- Primary product surfaces: 今日、碎片练习、文档管理、学习路径、答题练习、Autonomous Agent、自适应辅导、学习报告
+- Last refreshed: 2026-12-25
+- Primary product surfaces: 今日、AI 导师、我的课程、学习笔记、碎片练习、文档管理、学习路径、答题练习、Autonomous Agent、自适应辅导、学习报告
 - Evidence reviewed: `frontend/src/components/Layout.jsx`、`frontend/src/components/Layout.css`、`frontend/src/pages/*`、`frontend/src/index.css`、桌面与 390px Playwright 页面截图
 
 ## Brand
@@ -27,8 +27,8 @@
 
 ## Information architecture
 
-- Primary navigation: 今日、文档、学习路径、答题、自主 Agent、自适应辅导、报告
-- Core routes/screens: `/today`（默认落地页）、`/practice`、`/documents`、`/learning-path`、`/quiz`、`/autonomous`、`/adaptive`、`/dashboard`
+- Primary navigation: 今日、AI 导师、我的课程、文档、学习笔记、学习路径、答题、自主 Agent、自适应辅导、报告
+- Core routes/screens: `/today`（默认落地页）、`/tutor`、`/courses`、`/notes`、`/practice`、`/documents`、`/learning-path`、`/quiz`、`/autonomous`、`/adaptive`、`/dashboard`
 - Content hierarchy: 页面目标 → 当前操作 → 状态/错误 → 结果 → 次要技术信息
 
 ## Design principles

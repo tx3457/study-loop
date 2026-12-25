@@ -1,3 +1,4 @@
+import { Link } from 'react-router-dom'
 import { useState, useEffect, useCallback, useRef } from 'react'
 import {
   uploadDocument,
@@ -600,6 +601,9 @@ export default function Documents() {
                   <div className="card-info">
                     <h3 className="card-name" title={docId}>{docId}</h3>
                     <p className="card-meta">已向量化 · 可用于出题</p>
+                    <Link to="/tutor" state={{
+                      documentId: docId, mode: 'read', prompt: '从这份材料的核心概念开始，陪我逐段理解。',
+                    }}>请导师陪读</Link>
                   </div>
                   <button
                     className="card-delete"

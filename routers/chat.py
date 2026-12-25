@@ -266,6 +266,8 @@ async def llm_service_history(
     owner = subject if isinstance(subject, str) and subject else DEFAULT_DOCUMENT_OWNER
     normalized_key = normalize_idempotency_key(idempotency_key)
     request_key = normalized_key or f"nonce_{uuid.uuid4().hex}"
+    if request.conversation_id.startswith("tutor:"):
+        raise HTTPException(400, "导师会话请使用专属入口")
     digest = chat_request_digest(owner, request.conversation_id, request.message)
 
     decision = await chat_history_store.claim_turn(

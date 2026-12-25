@@ -741,6 +741,10 @@ export default function Adaptive() {
         <section className="lesson-section">
           <h3>📖 讲解：{decision?.topic}</h3>
           <div className="lesson-body">{r.lesson}</div>
+          <Link className="btn-secondary" to="/tutor" state={{
+            documentId: req.document_id, mode: 'guide',
+            prompt: '请换一个例子解释这段内容，再让我试着复述。\n' + r.lesson,
+          }}>请导师换个例子</Link>
           <button
             type="button"
             className="btn-primary"

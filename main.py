@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from openai import APIError, APITimeoutError, RateLimitError
 from agents.supervisor import supervisor_enabled
 from routers.chat import router as chat_router
+from routers.personal_tutor import router as personal_tutor_router
 from routers.documents import router as document_router
 from routers.knowledge import router as knowledge_router
 from routers.quiz import router as quiz_router
@@ -261,6 +262,7 @@ app.add_middleware(RequestContextMiddleware)
 _AUTHENTICATED = [Depends(require_user_id)]
 
 app.include_router(chat_router, dependencies=_AUTHENTICATED)
+app.include_router(personal_tutor_router, dependencies=_AUTHENTICATED)
 app.include_router(document_router, dependencies=_AUTHENTICATED)
 app.include_router(knowledge_router, dependencies=_AUTHENTICATED)
 app.include_router(quiz_router, dependencies=_AUTHENTICATED)
@@ -413,6 +415,7 @@ async def chat_history_conflict_handler(
         "idempotency_conflict": "该 Idempotency-Key 已用于不同的对话请求，请生成新 key",
         "request_in_progress": "相同对话请求正在处理中，请稍后重试",
         "conversation_busy": "当前会话正在处理其他请求，请稍后重试",
+        "tutor_scope_conflict": "学习材料与会话不匹配，请新建导师会话",
     }
     return JSONResponse(
         status_code=409,

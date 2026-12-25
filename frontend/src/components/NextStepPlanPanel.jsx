@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import StudyAction from './StudyAction'
 import {
   getNextStepPlan,
   getStrategyReplay,
@@ -157,6 +158,7 @@ export default function NextStepPlanPanel({ documentId = null, refreshKey = '' }
                     {item.document_id && !documentId ? `文档：${item.document_id} · ` : ''}
                     {item.evidence_summary}
                   </div>
+                  <StudyAction item={item} />
                 </div>
                 <button
                   type="button"

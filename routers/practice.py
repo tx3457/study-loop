@@ -18,6 +18,8 @@ from models.practice import (
     TodayView,
 )
 from services.auth import require_user_id
+from services.learning_strategy import build_next_step_plan
+from services.memory_summaries import get_or_rebuild_global_summary
 from services.practice import (
     PracticeCardNotFoundError,
     PracticeDocumentNotFoundError,
@@ -49,9 +51,25 @@ async def today(
 ):
     """今天要做什么：到期数、新题数、今日进度，以及每份材料的题卡状态。"""
     try:
-        return await today_summary(user_id, local_date)
+        summary = await today_summary(user_id, local_date)
     except ChromaError as error:
         raise _storage_unavailable(error) from error
+    # A failed recommendation must not block offline cards or trigger any model call.
+    try:
+        plan = await build_next_step_plan(user_id)
+        if not plan["personalization_paused"]:
+            materials = {deck["document_id"] for deck in summary["decks"]}
+            recent = (await get_or_rebuild_global_summary(user_id)).get("recent_window", [])
+            plan["last_studied"] = max(
+                [summary.get("last_practice", "")]
+                + [row["date"] for row in recent if row.get("date") and row.get("document_id") in materials]
+            )
+            plan["items"] = [item for item in plan["items"]
+                             if not item["document_id"] or item["document_id"] in materials]
+            summary["learning_plan"] = plan
+    except Exception as exc:
+        logger.warning("daily plan unavailable error_type=%s", type(exc).__name__)
+    return summary
 
 
 @router.post("/decks/build", response_model=DeckBuildResponse)

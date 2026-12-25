@@ -589,29 +589,51 @@ async def chat_stream(message: str, *, context_policy: ContextPolicy | None = No
     )
 
     async def iter_events():
-        has_nonblank = False
-        async for chunk in response:
-            choices = _field(chunk, "choices", []) or []
-            if not choices:
-                continue
-            choice = choices[0]
-            delta_obj = _field(choice, "delta")
-            if delta_obj is not None and _field(delta_obj, "refusal"):
-                raise EmptyModelOutputError("refusal")
-            delta = _field(delta_obj, "content") if delta_obj is not None else None
-            if isinstance(delta, str) and delta:
-                if delta.strip():
-                    has_nonblank = True
-                yield _encode_sse_data(delta)
-            finish_reason = _field(choice, "finish_reason")
-            if finish_reason == "length":
-                raise ModelOutputTruncatedError("streaming output reached its token limit")
-            if finish_reason == "content_filter":
-                raise EmptyModelOutputError("content_filter")
-        if not has_nonblank:
-            raise EmptyModelOutputError("empty")
+        async for text in _validated_deltas(response):
+            yield _encode_sse_data(text)
 
     return iter_events()
+
+
+async def stream_chat_text(messages: list, *, require_stop: bool = False):
+    """Emit plain text deltas for a multi-turn prompt, closing the provider on abort."""
+    response = await llm_chat(messages, stream=True)
+    try:
+        async for text in _validated_deltas(response, require_stop=require_stop):
+            yield text
+    finally:
+        close = getattr(response, "close", None) or getattr(response, "aclose", None)
+        if close:
+            await close()
+
+
+async def _validated_deltas(response, *, require_stop: bool = False):
+    has_nonblank = False
+    stopped = False
+    async for chunk in response:
+        choices = _field(chunk, "choices", []) or []
+        if not choices:
+            continue
+        choice = choices[0]
+        delta_obj = _field(choice, "delta")
+        if delta_obj is not None and _field(delta_obj, "refusal"):
+            raise EmptyModelOutputError("refusal")
+        delta = _field(delta_obj, "content") if delta_obj is not None else None
+        if isinstance(delta, str) and delta:
+            if delta.strip():
+                has_nonblank = True
+            yield delta
+        finish_reason = _field(choice, "finish_reason")
+        if finish_reason == "stop":
+            stopped = True
+        if finish_reason == "length":
+            raise ModelOutputTruncatedError("streaming output reached its token limit")
+        if finish_reason == "content_filter":
+            raise EmptyModelOutputError("content_filter")
+    if not has_nonblank:
+        raise EmptyModelOutputError("empty")
+    if require_stop and not stopped:
+        raise ModelOutputTruncatedError("stream ended before completion")
 
 
 async def chat_history(messages: list, *, context_policy: ContextPolicy | None = None):

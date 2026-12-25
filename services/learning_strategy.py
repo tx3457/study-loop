@@ -638,7 +638,10 @@ async def build_next_step_plan(
     seen_targets: set[tuple[str | None, str]] = set()
 
     # Priority 1: Due & reviewable SRS items
+    from services.wrong_questions import mark_variant_availability
+
     due_items = await srs.get_due_review_items(user_id, document_id, limit=20)
+    await mark_variant_availability(user_id, due_items)
     for row in due_items:
         pt = _norm_text(row.get("point"))
         doc = row.get("document_id") or document_id
@@ -654,6 +657,8 @@ async def build_next_step_plan(
                 "item_id": item_id,
                 "priority": 1,
                 "kind": "due_review",
+                "due_target_id": row.get("target_id"),
+                "variant_available": row.get("variant_available") is True,
                 "document_id": doc,
                 "target": pt,
                 "evidence_summary": (
@@ -729,4 +734,7 @@ async def build_next_step_plan(
         "document_id": document_id,
         "personalization_paused": False,
         "items": candidates[:MAX_NEXT_PLAN_ITEMS],
+        "goal": next((item for item in candidates if item["kind"] == "learning_goal"), None),
+        "preference_revision": resolved_prefs.get("revision"),
+        "current_goal": goal_info.get("value") if goal_info.get("source") == "explicit" else None,
     }

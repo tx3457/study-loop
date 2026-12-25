@@ -10,6 +10,7 @@ from services.concept_identity import (
     register_confirmed_alias,
     remove_confirmed_alias,
 )
+from services.concept_progress import build_concept_progress
 from services.idempotency import normalize_idempotency_key
 from services.learner_preferences import (
     LearnerMemoryValidationError,
@@ -25,10 +26,11 @@ from services.learning_strategy import (
     replay_user_learning_strategy,
     skip_plan_item,
 )
-from services.memory import get_user_profile, get_user_sessions
+from services.memory import get_user_profile, get_user_sessions, read_bank_state
 from services.memory_weak_points import ACTION_WEAK_POINT_MAX_CHARS, WEAK_POINT_ID_PATTERN
-from services.srs import get_due_review_items
+from services.srs import _REVIEW_BANK, get_due_review_items
 from services.vectorstore import NotFoundError, ensure_document_available
+from services.wrong_questions import mark_variant_availability
 
 router = APIRouter(prefix="/user")
 
@@ -114,14 +116,32 @@ async def due_reviews(
     what updates the schedule, not looking at it.
     """
     user_id = require_own_subject(user_id, subject)
-    _, controls_unavailable = await get_memory_controls_fail_closed(user_id)
+    controls, controls_unavailable = await get_memory_controls_fail_closed(user_id)
     if controls_unavailable:
         raise HTTPException(
             status_code=503,
             detail="记忆控制状态暂不可用，无法加载复习安排",
         )
     items = await get_due_review_items(user_id, document_id, limit=limit)
-    return {"items": items, "total": len(items)}
+    await mark_variant_availability(user_id, items)
+    review_state = await read_bank_state(user_id, _REVIEW_BANK)
+    progress = build_concept_progress(review_state, controls)
+    if document_id is not None:
+        progress = [row for row in progress if row.get("document_id") == document_id]
+    total_progress = len(progress)
+    return {
+        "items": items,
+        "total": len(items),
+        "concept_progress": {
+            "items": progress[:100],
+            "last_seven_days": {
+                key: sum(row["last_seven_days"][key] for row in progress)
+                for key in ("attempts", "passed", "variants")
+            },
+            "total": total_progress,
+            "control_revision": int(controls.get("revision", 0) or 0),
+        },
+    }
 
 
 @router.get("/{user_id}/memory/preferences")

@@ -78,6 +78,7 @@ class TodayView(BaseModel):
     streak_days: int = Field(ge=0)
     suggested_document_id: str | None = None
     decks: list[DeckView]
+    learning_plan: dict | None = None
 
 
 class CardView(BaseModel):

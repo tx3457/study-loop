@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { NavLink, Outlet, useLocation } from 'react-router-dom'
 import { getKnowledgeCapabilities } from '../api/client'
 import { flushPracticeOutbox } from '../state/practiceOutbox'
@@ -6,7 +6,10 @@ import './Layout.css'
 
 const NAV_ITEMS = [
   { to: '/today', icon: 'today', label: '今日' },
+  { to: '/tutor', icon: 'tutor', label: 'AI 导师' },
+  { to: '/courses', icon: 'knowledge', label: '我的课程' },
   { to: '/documents', icon: 'document', label: '文档管理' },
+  { to: '/notes', icon: 'notes', label: '学习笔记' },
   { to: '/knowledge-bases', icon: 'knowledge', label: '知识库', optional: true },
   { to: '/learning-path', icon: 'path', label: '学习路径' },
   { to: '/quiz', icon: 'quiz', label: '答题练习' },
@@ -27,6 +30,8 @@ const TAB_ITEMS = [
 const IMMERSIVE_PATHS = new Set(['/practice'])
 
 const ICONS = {
+  tutor: <><path d="M21 14a4 4 0 0 1-4 4H9l-6 4V6a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3z"/><path d="M8 8h8M8 13h5"/></>,
+  notes: <><path d="M12 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7"/><path d="m18 2 4 4-10 10-5 1 1-5z"/></>,
   today: <><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M8 3v4M16 3v4M3 10h18"/><path d="m9 15 2 2 4-4"/></>,
   more: <><circle cx="5" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/></>,
   document: <><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8M8 17h8"/></>,
@@ -195,7 +200,7 @@ export default function Layout() {
           <div className="brand-icon"><BrandMark /></div>
           <div className="brand-copy">
             <h1 className="brand-title">StudyLoop</h1>
-            <p className="brand-subtitle">AI Adaptive Learning</p>
+            <p className="brand-subtitle">私人 AI 家教</p>
           </div>
           <button
             ref={closeButtonRef}
@@ -228,7 +233,7 @@ export default function Layout() {
 
         <div className="sidebar-footer">
           <div className="footer-divider" />
-          <p className="footer-text">Document-grounded learning</p>
+          <p className="footer-text">学习 · 练习 · 复测</p>
         </div>
       </aside>
 
@@ -238,7 +243,9 @@ export default function Layout() {
         aria-hidden={backgroundHidden ? true : undefined}
         inert={backgroundHidden}
       >
-        <Outlet />
+        <Suspense fallback={<p role="status">正在打开页面…</p>}>
+          <Outlet />
+        </Suspense>
       </main>
 
       <nav

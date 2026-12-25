@@ -1,0 +1,49 @@
+.notes-page { max-width: 1180px; margin: 0 auto; padding: 0; }
+.notes-hero { display: flex; justify-content: space-between; gap: 28px; padding: 30px; margin-bottom: 22px; border-radius: var(--radius-lg); color: var(--text-on-dark); background: linear-gradient(135deg, var(--bg-sidebar), #273b52); box-shadow: var(--shadow-lg); }
+.notes-hero h1 { margin: 2px 0 8px; color: white; font-size: 38px; }
+.notes-hero p { max-width: 650px; color: var(--text-on-dark-muted); }
+.notes-kicker { color: var(--accent-gold) !important; font-size: 11px; font-weight: 700; letter-spacing: .16em; }
+.notes-hero-actions { display: flex; align-items: flex-start; gap: 10px; flex-wrap: wrap; }
+.notes-hero-actions button, .notes-hero-actions a { padding: 10px 14px; border: 1px solid rgba(255,255,255,.22); border-radius: var(--radius-sm); color: white; background: rgba(255,255,255,.08); font: inherit; white-space: nowrap; }
+.notes-hero-actions button:disabled { opacity: .45; cursor: not-allowed; }
+.notes-alert { margin: 0 0 14px; padding: 12px 15px; border: 1px solid #efd58c; border-radius: var(--radius-sm); color: var(--accent-gold-strong); background: var(--accent-gold-soft); }
+.notes-alert.danger { border-color: #f2b8b8; color: var(--accent-danger-strong); background: var(--accent-danger-soft); }
+.notes-grid { display: grid; grid-template-columns: minmax(250px, .7fr) minmax(0, 1.5fr); gap: 20px; align-items: start; }
+.notes-compose, .notes-library { padding: 22px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--bg-card); box-shadow: var(--shadow-sm); }
+.notes-compose { position: sticky; top: 20px; }
+.notes-section-title { display: flex; justify-content: space-between; gap: 12px; margin-bottom: 16px; font-weight: 700; }
+.notes-section-title small { color: var(--text-tertiary); font-weight: 500; }
+.notes-compose label { display: grid; gap: 6px; margin-bottom: 14px; color: var(--text-secondary-strong); font-size: 13px; font-weight: 600; }
+.notes-page input, .notes-page textarea, .notes-page select { width: 100%; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); color: var(--text-primary); background: white; font: inherit; }
+.notes-page textarea { resize: vertical; line-height: 1.55; }
+.notes-primary { padding: 10px 15px; border-radius: var(--radius-sm); color: white; background: var(--accent-blue); font-weight: 650; }
+.notes-primary:disabled { opacity: .5; cursor: not-allowed; }
+.notes-filters { display: grid; grid-template-columns: 1fr 180px; gap: 10px; margin-bottom: 16px; }
+.notes-list { display: grid; gap: 12px; }
+.note-card { padding: 17px; border: 1px solid var(--border-light); border-radius: var(--radius-md); background: var(--bg-card-hover); }
+.note-card .lesson-text { color: var(--text-primary); }
+.note-meta { display: flex; justify-content: space-between; gap: 12px; margin-bottom: 10px; color: var(--text-secondary); font-size: 12px; }
+.note-meta span { color: var(--accent-blue-strong); font-weight: 650; }
+.note-actions { display: flex; justify-content: flex-end; align-items: center; gap: 12px; margin-top: 14px; }
+.note-actions button, .note-actions a { color: var(--accent-blue-strong); background: none; font: inherit; font-size: 13px; }
+.note-actions .notes-primary { padding: 8px 12px; color: white; background: var(--accent-blue); }
+.note-actions .danger-text { color: var(--accent-danger-strong); }
+.notes-empty { padding: 54px 20px; color: var(--text-secondary); text-align: center; }
+@media (max-width: 1080px) {
+  .notes-page { padding: 0; }
+  .notes-hero { padding: 18px; gap: 14px; flex-direction: column; }
+  .notes-hero h1 { font-size: 30px; }
+  .notes-grid { grid-template-columns: minmax(0, 1fr); }
+  .notes-compose { position: static; }
+  .notes-filters { grid-template-columns: 1fr; }
+  .note-actions { flex-wrap: wrap; }
+}
+
+.notes-page :is(input, textarea, select, .note-card, .note-meta, .notes-list, .notes-library) { min-width: 0; overflow-wrap: anywhere; }
+.note-card .lesson-text { background: transparent; border: 0; padding: 0; }
+.notes-hero-actions { align-content: start; }
+.notes-hero-actions :is(a, button) { font-size: 14px; }
+@media (max-width: 480px) {
+  .notes-hero-actions :is(a, button) { padding: 10px; font-size: 13px; }
+  .notes-compose, .notes-library { padding: 16px; }
+}

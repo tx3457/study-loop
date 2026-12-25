@@ -1782,15 +1782,23 @@ def _verify_session_provenance_sync(
                 and question_provenance.origin == "wrong_question"
             ):
                 for entry in question_provenance.entries:
-                    if entry.kind != "wrong_question" or not entry.source_error_id:
+                    if entry.kind not in {"wrong_question", "variant_review"}:
+                        continue
+                    if not entry.source_error_id:
                         continue
                     if questions is not None and not (0 <= entry.question_index < len(questions)):
                         continue
                     err_item = store.get(error_ns, entry.source_error_id)
                     if err_item is None or err_item.value.get("document_id") != document_id:
                         continue
-                    verified_source_error_ids[str(entry.question_index)] = entry.source_error_id
                     verified_errors_by_id[entry.source_error_id] = copy.deepcopy(err_item.value)
+                    # A variant tests the same concept in a new context. It may
+                    # advance the concept schedule, but it is not proof that the
+                    # learner re-answered the original wrong question.
+                    if entry.kind == "wrong_question":
+                        verified_source_error_ids[str(entry.question_index)] = (
+                            entry.source_error_id
+                        )
             elif question_provenance is None and questions is not None:
                 # Backward-compatible path for in-flight pre-Stage-C server-marked
                 # wrong_question sessions: still require matching error_log ownership,

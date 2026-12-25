@@ -542,7 +542,8 @@ export default function Quiz() {
       : {
           ...current,
           document_id: record.intent.request.document_id,
-          description: record.intent.request.due_target_id ? '到期复习' : '错题重练',
+          description: record.intent.request.variant ? '变式复测'
+            : record.intent.request.due_target_id ? '到期复习' : '错题重练',
           count: snapshot.total,
           user_id: record.intent.request.user_id,
         })
@@ -619,6 +620,7 @@ export default function Quiz() {
             {
               signal,
               dueTargetId: record.intent.request.due_target_id || null,
+              variant: record.intent.request.variant === true,
             },
           )
       assertCurrent()
@@ -1313,7 +1315,7 @@ export default function Quiz() {
     ? `${recovery.intent.request.document_id} / ${
         recovery.intent.kind === 'standard'
           ? recovery.intent.request.description
-          : '错题重练'
+          : recovery.intent.request.variant ? '变式复测' : '错题重练'
       }`
     : ''
   const incomingQuizLabel = `${incomingPreset.documentId || '未指定材料'} / ${
@@ -1703,6 +1705,18 @@ export default function Quiz() {
                       <strong>正确答案：</strong>{feedback.correct_answer}
                     </p>
                     <p className="feedback-explain">{feedback.explanation}</p>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={() => navigate('/tutor', { state: {
+                        documentId: config.document_id,
+                        mode: feedback.correct ? 'guide' : 'diagnose',
+                        prompt: [
+                          '请帮我分析这道题的思路。', currentQ.question,
+                          ...(currentQ.options || []), '我的回答：' + selectedAnswer,
+                        ].join('\n').slice(0, 16000),
+                      } })}
+                    >向 AI 导师追问</button>
                   </>
                 )}
               </div>

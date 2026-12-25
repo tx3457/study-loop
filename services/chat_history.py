@@ -39,6 +39,8 @@ _TURNS_TABLE = "studyloop_chat_turns"
 _TURN_ANCHORS_TABLE = "studyloop_chat_turn_anchors"
 _RECEIPTS_TABLE = "studyloop_chat_turn_receipts"
 _CHECKPOINTS_TABLE = "studyloop_chat_summary_checkpoints"
+_TUTOR_THREADS_TABLE = "studyloop_tutor_threads"
+_TUTOR_SOURCES_TABLE = "studyloop_tutor_turn_sources"
 
 # ASCII "STUDYCHT" encoded as a positive signed 64-bit integer.
 _POSTGRES_SCHEMA_LOCK_ID = 0x5354554459434854
@@ -434,6 +436,25 @@ class ChatHistoryStore:
                     PRIMARY KEY (subject, conversation_id)
                 )
                 """,
+                f"""
+                CREATE TABLE IF NOT EXISTS {_TUTOR_THREADS_TABLE} (
+                    subject TEXT NOT NULL,
+                    conversation_id TEXT NOT NULL,
+                    document_id TEXT,
+                    created_at DOUBLE PRECISION NOT NULL,
+                    PRIMARY KEY (subject, conversation_id)
+                )
+                """,
+                f"""
+                CREATE TABLE IF NOT EXISTS {_TUTOR_SOURCES_TABLE} (
+                    subject TEXT NOT NULL,
+                    conversation_id TEXT NOT NULL,
+                    turn_index INTEGER NOT NULL,
+                    sources_json TEXT NOT NULL,
+                    created_at DOUBLE PRECISION NOT NULL,
+                    PRIMARY KEY (subject, conversation_id, turn_index)
+                )
+                """,
             ]
             if self.is_postgres:
                 with conn.transaction():
@@ -818,6 +839,7 @@ class ChatHistoryStore:
         claim: ChatTurnClaim,
         user_message: str,
         assistant_message: str,
+        tutor_sources_json: str | None,
     ) -> int:
         p = self._p()
         with self._transaction(write=True) as conn:
@@ -856,6 +878,33 @@ class ChatHistoryStore:
                     now,
                 ),
             )
+            if tutor_sources_json is not None:
+                tutor_thread = conn.execute(
+                    f"""
+                    SELECT 1 FROM {_TUTOR_THREADS_TABLE}
+                    WHERE subject = {p} AND conversation_id = {p}
+                    """,
+                    (claim.subject, claim.conversation_id),
+                ).fetchone()
+                if tutor_thread is None:
+                    raise ChatHistoryConflictError(
+                        "tutor_scope_conflict",
+                        "仅导师会话可以保存检索来源",
+                    )
+                conn.execute(
+                    f"""
+                    INSERT INTO {_TUTOR_SOURCES_TABLE}
+                        (subject, conversation_id, turn_index, sources_json, created_at)
+                    VALUES ({p}, {p}, {p}, {p}, {p})
+                    """,
+                    (
+                        claim.subject,
+                        claim.conversation_id,
+                        new_turn_index,
+                        tutor_sources_json,
+                        now,
+                    ),
+                )
             new_turn = ChatTurnRecord(
                 turn_index=new_turn_index,
                 user_message=user_message,
@@ -931,12 +980,25 @@ class ChatHistoryStore:
         claim: ChatTurnClaim,
         user_message: str,
         assistant_message: str,
+        *,
+        tutor_sources: list[dict] | None = None,
     ) -> int:
+        tutor_sources_json: str | None = None
+        if tutor_sources:
+            if not all(isinstance(source, dict) for source in tutor_sources):
+                raise ValueError("tutor_sources must contain only objects")
+            tutor_sources_json = json.dumps(
+                tutor_sources,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                allow_nan=False,
+            )
         return await self._run_thread(
             self._complete_turn_sync,
             claim,
             user_message,
             assistant_message,
+            tutor_sources_json,
         )
 
     def _fail_turn_sync(
@@ -1059,6 +1121,203 @@ class ChatHistoryStore:
             conversation_id,
             after_turn,
             limit,
+        )
+
+    def _bind_tutor_thread_sync(
+        self,
+        subject: str,
+        conversation_id: str,
+        document_id: str | None,
+    ) -> None:
+        p = self._p()
+        with self._transaction(write=True) as conn:
+            # Creating and locking the common header serializes binding with a
+            # concurrent first turn even when the conversation did not exist yet.
+            header = self._ensure_header_locked(
+                conn,
+                subject,
+                conversation_id,
+                float(self._clock()),
+            )
+
+            existing = conn.execute(
+                f"""
+                SELECT document_id FROM {_TUTOR_THREADS_TABLE}
+                WHERE subject = {p} AND conversation_id = {p}
+                """,
+                (subject, conversation_id),
+            ).fetchone()
+            if existing is not None:
+                if existing[0] != document_id:
+                    raise ChatHistoryConflictError(
+                        "tutor_scope_conflict",
+                        "导师会话已绑定不同的学习材料，请新建会话",
+                    )
+                return
+
+            if header is not None and (int(header[0]) > 0 or header[3] is not None):
+                raise ChatHistoryConflictError(
+                    "tutor_scope_conflict",
+                    "已有对话不能转换为导师会话，请新建会话",
+                )
+
+            conn.execute(
+                f"""
+                INSERT INTO {_TUTOR_THREADS_TABLE}
+                    (subject, conversation_id, document_id, created_at)
+                VALUES ({p}, {p}, {p}, {p})
+                """,
+                (subject, conversation_id, document_id, float(self._clock())),
+            )
+
+    async def bind_tutor_thread(
+        self,
+        subject: str,
+        conversation_id: str,
+        document_id: str | None,
+    ) -> None:
+        """Atomically bind an empty conversation to one immutable tutor scope."""
+        await self._run_thread(
+            self._bind_tutor_thread_sync,
+            subject,
+            conversation_id,
+            document_id,
+        )
+
+    def _tutor_scope_sync(
+        self,
+        subject: str,
+        conversation_id: str,
+    ) -> dict[str, str | None] | None:
+        p = self._p()
+        with self._transaction(write=False) as conn:
+            row = conn.execute(
+                f"""
+                SELECT document_id FROM {_TUTOR_THREADS_TABLE}
+                WHERE subject = {p} AND conversation_id = {p}
+                """,
+                (subject, conversation_id),
+            ).fetchone()
+        return {"document_id": row[0]} if row is not None else None
+
+    async def tutor_scope(
+        self,
+        subject: str,
+        conversation_id: str,
+    ) -> dict[str, str | None] | None:
+        return await self._run_thread(self._tutor_scope_sync, subject, conversation_id)
+
+    def _tutor_sources_sync(
+        self,
+        subject: str,
+        conversation_id: str,
+        request_key: str | None,
+        after_turn: int,
+        limit: int,
+    ) -> dict[int, list[dict]]:
+        p = self._p()
+        safe_after = max(0, int(after_turn))
+        safe_limit = max(1, min(1000, int(limit)))
+        with self._transaction(write=False) as conn:
+            if request_key is not None:
+                rows = conn.execute(
+                    f"""
+                    SELECT src.turn_index, src.sources_json
+                    FROM {_TUTOR_SOURCES_TABLE} AS src
+                    JOIN {_TURNS_TABLE} AS turn_row
+                      ON turn_row.subject = src.subject
+                     AND turn_row.conversation_id = src.conversation_id
+                     AND turn_row.turn_index = src.turn_index
+                    WHERE src.subject = {p} AND src.conversation_id = {p}
+                      AND turn_row.request_key = {p}
+                    ORDER BY src.turn_index ASC
+                    """,
+                    (subject, conversation_id, request_key),
+                ).fetchall()
+            else:
+                through_turn = safe_after + safe_limit
+                rows = conn.execute(
+                    f"""
+                    SELECT turn_index, sources_json
+                    FROM {_TUTOR_SOURCES_TABLE}
+                    WHERE subject = {p} AND conversation_id = {p}
+                      AND turn_index > {p} AND turn_index <= {p}
+                    ORDER BY turn_index ASC
+                    """,
+                    (subject, conversation_id, safe_after, through_turn),
+                ).fetchall()
+        return {int(row[0]): json.loads(str(row[1])) for row in rows}
+
+    async def tutor_sources(
+        self,
+        subject: str,
+        conversation_id: str,
+        *,
+        request_key: str | None = None,
+        after_turn: int = 0,
+        limit: int = 100,
+    ) -> dict[int, list[dict]]:
+        """Read tutor-only retrieval snapshots without adding them to model history."""
+        return await self._run_thread(
+            self._tutor_sources_sync,
+            subject,
+            conversation_id,
+            request_key,
+            after_turn,
+            limit,
+        )
+
+    def _list_tutor_threads_sync(
+        self,
+        subject: str,
+        limit: int,
+        offset: int,
+    ) -> list[dict[str, Any]]:
+        p = self._p()
+        safe_limit = max(1, min(100, int(limit)))
+        safe_offset = max(0, int(offset))
+        with self._transaction(write=False) as conn:
+            rows = conn.execute(
+                f"""
+                SELECT tt.conversation_id, tt.document_id, c.updated_at,
+                       first_turn.user_message
+                FROM {_TUTOR_THREADS_TABLE} AS tt
+                JOIN {_CONVERSATIONS_TABLE} AS c
+                  ON c.subject = tt.subject
+                 AND c.conversation_id = tt.conversation_id
+                JOIN {_TURNS_TABLE} AS first_turn
+                  ON first_turn.subject = tt.subject
+                 AND first_turn.conversation_id = tt.conversation_id
+                 AND first_turn.turn_index = 1
+                WHERE tt.subject = {p} AND c.raw_revision > 0
+                ORDER BY c.updated_at DESC, tt.conversation_id ASC
+                LIMIT {p} OFFSET {p}
+                """,
+                (subject, safe_limit, safe_offset),
+            ).fetchall()
+        return [
+            {
+                "conversation_id": str(row[0]),
+                "title": str(row[3]).strip()[:72],
+                "updated_at": float(row[2]),
+                "document_id": row[1],
+            }
+            for row in rows
+        ]
+
+    async def list_tutor_threads(
+        self,
+        subject: str,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        """List completed tutor threads without exposing receipts or request keys."""
+        return await self._run_thread(
+            self._list_tutor_threads_sync,
+            subject,
+            limit,
+            offset,
         )
 
     def _read_turns_after(

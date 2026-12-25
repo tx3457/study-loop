@@ -182,6 +182,7 @@ def build_session_review_observations(
         source_error_id: str | None,
         question_index: int,
         is_correct: bool,
+        evidence_kind: Literal["original", "variant"] = "original",
     ) -> None:
         bucket = grouped.get(schedule_key)
         if bucket is None:
@@ -194,6 +195,7 @@ def build_session_review_observations(
                 "min_question_index": question_index,
                 "all_correct": bool(is_correct),
                 "has_wrong": not bool(is_correct),
+                "evidence_kind": evidence_kind,
             }
         else:
             bucket["min_question_index"] = min(bucket["min_question_index"], question_index)
@@ -212,7 +214,11 @@ def build_session_review_observations(
         prov = prov_by_index.get(grade.index)
 
         if session_origin == "wrong_question":
-            if prov is None or prov.kind != "wrong_question" or not prov.source_error_id:
+            if (
+                prov is None
+                or prov.kind not in {"wrong_question", "variant_review"}
+                or not prov.source_error_id
+            ):
                 unprovable_count += 1
                 continue
             error_id = prov.source_error_id
@@ -222,6 +228,32 @@ def build_session_review_observations(
                 continue
             orig_gap = (err.get("knowledge_gap") or "").strip()
             orig_stem = (err.get("question") or "").strip()
+            if prov.kind == "variant_review":
+                target_point = (prov.target_point or "").strip()
+                normalized_target = " ".join(target_point.casefold().split())
+                normalized_stem_fallback = " ".join(
+                    orig_stem[:40].casefold().split()
+                )
+                if (
+                    not target_point
+                    or is_low_confidence_stem_fallback(target_point, orig_stem)
+                    or normalized_target == normalized_stem_fallback
+                ):
+                    unprovable_count += 1
+                    continue
+                schedule_key = encode_schedule_key(
+                    document_id, target_point, kind="concept"
+                )
+                record_target(
+                    schedule_key=schedule_key,
+                    kind="concept",
+                    point=target_point,
+                    source_error_id=None,
+                    question_index=grade.index,
+                    is_correct=bool(grade.is_correct),
+                    evidence_kind="variant",
+                )
+                continue
             if orig_gap and not is_low_confidence_stem_fallback(orig_gap, orig_stem):
                 schedule_key = encode_schedule_key(document_id, orig_gap, kind="concept")
                 record_target(
@@ -324,6 +356,7 @@ def build_session_review_observations(
                 "min_question_index": bucket["min_question_index"],
                 "passed": passed,
                 "quality": quality,
+                "evidence_kind": bucket["evidence_kind"],
             }
         )
     return observations, unprovable_count

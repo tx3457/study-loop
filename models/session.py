@@ -23,7 +23,7 @@ class QuestionProvenanceEntry(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     question_index: int = Field(ge=0)
-    kind: Literal["wrong_question", "concept_target"]
+    kind: Literal["wrong_question", "concept_target", "variant_review"]
     source_error_id: str | None = Field(default=None, min_length=1, max_length=256)
     target_point: str | None = Field(default=None, min_length=1, max_length=512)
 
@@ -39,6 +39,11 @@ class QuestionProvenanceEntry(BaseModel):
                 raise ValueError("concept_target provenance requires target_point")
             if self.source_error_id is not None:
                 raise ValueError("concept_target provenance must not carry source_error_id")
+        elif self.kind == "variant_review":
+            if not self.source_error_id or not self.source_error_id.strip():
+                raise ValueError("variant_review provenance requires source_error_id")
+            if not self.target_point or not self.target_point.strip():
+                raise ValueError("variant_review provenance requires target_point")
         return self
 
 
@@ -119,10 +124,18 @@ class QuestionProvenanceSidecar(BaseModel):
             if entry.question_index in seen_indices:
                 raise ValueError("duplicate question_index in question_provenance")
             seen_indices.add(entry.question_index)
-            if self.origin == "standard" and entry.kind == "wrong_question":
-                raise ValueError("standard quiz provenance cannot claim wrong_question entries")
-            if self.origin == "wrong_question" and entry.kind != "wrong_question":
-                raise ValueError("wrong_question provenance only permits wrong_question entries")
+            if self.origin == "standard" and entry.kind in {
+                "wrong_question",
+                "variant_review",
+            }:
+                raise ValueError("standard quiz provenance cannot claim review-backed entries")
+            if self.origin == "wrong_question" and entry.kind not in {
+                "wrong_question",
+                "variant_review",
+            }:
+                raise ValueError(
+                    "wrong_question provenance only permits review-backed entries"
+                )
         expected = compute_question_provenance_sha256(
             version=self.version,
             subject=self.subject,

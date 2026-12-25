@@ -108,6 +108,8 @@ function normalizeWrongQuestionRequest(value) {
     return null
   }
   const rawTarget = value.due_target_id
+  if (value.variant !== undefined && typeof value.variant !== 'boolean') return null
+  if (value.variant && !rawTarget) return null
   if (
     rawTarget != null
     && (typeof rawTarget !== 'string' || !DUE_TARGET_ID_PATTERN.test(rawTarget))
@@ -119,6 +121,7 @@ function normalizeWrongQuestionRequest(value) {
     document_id: value.document_id.trim(),
     user_id: value.user_id.trim(),
     ...(rawTarget ? { due_target_id: rawTarget } : {}),
+    ...(value.variant ? { variant: true } : {}),
   }
 }
 
@@ -265,6 +268,7 @@ export function createWrongQuestionQuizRecovery(
   idempotencyKey,
   userId = 'default_user',
   dueTargetId = null,
+  variant = false,
 ) {
   return normalizeQuizRecovery({
     schema_version: SCHEMA_VERSION,
@@ -274,6 +278,7 @@ export function createWrongQuestionQuizRecovery(
         document_id: documentId,
         user_id: userId,
         ...(dueTargetId ? { due_target_id: dueTargetId } : {}),
+        ...(variant ? { variant: true } : {}),
       },
     },
     launch_id: null,

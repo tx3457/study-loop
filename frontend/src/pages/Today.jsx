@@ -126,8 +126,9 @@ function ProgressMeter({ value, max, label }) {
  * standalone：不依赖服务器的独立版本（数据在本机），提示里不提服务器和网络。
  * subscribe：独立版本传入本地引擎的订阅函数，题卡生成有进展时立即刷新。
  */
-export default function Today({ standalone = false, subscribe = null }) {
+export default function Today({ standalone = false, subscribe = null, DailyPlan = null }) {
   const [today, setToday] = useState(readPracticeTodayCache)
+  const [plan, setPlan] = useState(null)
   const [loadState, setLoadState] = useState('loading') // loading | ready | offline | error
   const [loadError, setLoadError] = useState(null) // { offline, message }
   const [count, setCount] = useState(readPracticeCount)
@@ -152,7 +153,8 @@ export default function Today({ standalone = false, subscribe = null }) {
     try {
       // 先补发还没送达的作答，今日进度才是最新的。
       if (pendingPracticeReviewCount() > 0) await flushPracticeOutboxWithin(FLUSH_WAIT_MS)
-      const data = normalizePracticeToday(await getPracticeToday())
+      const response = await getPracticeToday()
+      const data = normalizePracticeToday(response)
       if (requestId !== requestIdRef.current) return
       if (!data) throw new Error('今日数据格式无效')
       hasDataRef.current = true
@@ -161,6 +163,7 @@ export default function Today({ standalone = false, subscribe = null }) {
       lastLoadFailedRef.current = false
       writePracticeTodayCache(data)
       setToday(data)
+      setPlan(response.learning_plan || null)
       setLoadState('ready')
       setLoadError(null)
     } catch (error) {
@@ -617,6 +620,9 @@ export default function Today({ standalone = false, subscribe = null }) {
       )}
 
       {!standalone && <LearningHandoff />}
+      {DailyPlan && loadState === 'ready' && Array.isArray(plan?.items) && (
+        <DailyPlan plan={plan} date={today.date} refresh={load} />
+      )}
 
       {today && decks.length === 0 && (
         <section className="today-card today-empty" aria-labelledby="today-empty-title">

@@ -462,6 +462,11 @@ async def today_summary(user_id: str, local_date: str | None = None) -> dict:
         "correct_today": progress["correct"],
         "daily_goal": progress["daily_goal"],
         "streak_days": progress["streak_days"],
+        "last_practice": max(
+            (day for day, entry in state["days"].items()
+             if isinstance(day, str) and isinstance(entry, dict) and entry.get("answered")),
+            default="",
+        ),
         "suggested_document_id": _suggest_document(state, live, documents, today),
         "decks": [
             _deck_view(user_id, state, document_id, documents, today)

@@ -40,6 +40,7 @@ workflow rather than an unconstrained tool Agent.
 | `/agent/adaptive/*` | The model selects a structured teaching action; application code executes a known branch | Adaptive session state, mastery/round stop rules | Agentic workflow |
 | `/agent/tutor/start` and `/agent/tutor/submit` | A supervisor node reasons over the full observation and dispatches the next worker with `Command(goto=...)`; workers flow back to it for the next decision | SQLite checkpointer + `thread_id`; `interrupt` per answer turn, at most 8 handoffs | Supervisor-based Multi-Agent with HITL |
 | `/agent/run`, `/agent/stream` and quiz/critic/reviser graphs | Node order and retry routes are encoded by the developer | Graph state and bounded revision counts | Predefined LangGraph workflow |
+| `/tutor/stream` | Read controlled learning signals and optional single-document excerpts, then stream one reply in the selected teaching mode | SQLite or PostgreSQL. Commit the transcript and a separate source snapshot together after a nonempty completed stream | Web personal tutor |
 | `/chat/stream` | No decision loop: a single model call streamed back to the caller | No server session; ends when the stream closes | Streaming chat completion |
 | `/chat/history` | No decision loop; earlier turns are persisted durably and paired with a rebuildable rolling summary checkpoint under structured budget | SQLite (`CHAT_HISTORY_DB_PATH`) or PostgreSQL (`DATABASE_URL`) with fenced turn leases, idempotency receipts, and CAS summary checkpoints | Durable multi-turn chat completion |
 | `/generate/quiz/native` | No decision loop: one structured generation outside the learning path | No server session; ends with the returned quiz | Structured generation |
@@ -56,6 +57,16 @@ registered by default and sit behind the authentication gate, but none of them
 has a Web surface; they are called directly. `/eval/ab` is the same kind of
 operator entry point and spends real model credits on every call, so it is
 documented separately in [Evaluation](EVALUATION.md).
+
+## Web personal tutor
+
+The Web tutor uses `/tutor/threads`, `/tutor/threads/{id}` and `/tutor/stream`. The experimental supervisor under `/agent/tutor/*` remains independent. A conversation is scoped by authenticated subject and an immutable optional document. New turns verify document access. The server reserves the `tutor:` prefix and binds the request key to the exact question, mode, document and memory flag. Only the terminal `done` event confirms a durable turn. Retries use the original key.
+
+A prompt includes up to 12 recent complete exchanges within 24,000 characters, plus the current message. Optional learning memory is added as background data. Free-text goals and notes enter through an editable user handoff. Up to three retrieved excerpts (1,200 characters each) are shown separately and saved with the answer for history and replay. They are not automatically included as prior turns. Text written in a chat does not update the graded record.
+
+Today combines the existing card summary and an optional next-step plan. The browser selects work within its time budget, shortens a return after three missed days and prioritizes a feasible goal in the seven days before its deadline. Clicking a task opens a tutor draft, a quiz setup or a targeted review. A suggestion alone does not change a score.
+
+A targeted review can request `variant: true` with a due target and an idempotency key. Generating the question uses a model. The stored quiz is authoritative on replay. A new question must pass source, lexical and near-duplicate checks. These checks cannot establish semantic equivalence or guarantee that a learner worked unaided. The review ledger records variant attempts separately and leaves the original error intact. The progress projection deduplicates observations by session and confirmed concept, counts seven calendar days of checks, and shows at most 100 rows with the latest five observations per row.
 
 ## Tool loop
 

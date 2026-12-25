@@ -173,8 +173,8 @@ export async function getSampleDocument() {
 }
 
 /** 获取文档列表 */
-export async function getDocuments() {
-  return request('/documents')
+export async function getDocuments({ signal } = {}) {
+  return request('/documents', { signal })
 }
 
 /** 删除文档 */
@@ -587,7 +587,7 @@ export async function getWrongQuestions(documentId) {
 export async function startWrongQuestionPractice(
   documentId,
   idempotencyKey,
-  { signal, dueTargetId = null } = {},
+  { signal, dueTargetId = null, variant = false } = {},
 ) {
   const headers = {
     ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
@@ -599,7 +599,7 @@ export async function startWrongQuestionPractice(
       method: 'POST',
       signal,
       headers,
-      ...(dueTargetId ? { body: JSON.stringify({ due_target_id: dueTargetId }) } : {}),
+      ...(dueTargetId ? { body: JSON.stringify({ due_target_id: dueTargetId, ...(variant ? { variant: true } : {}) }) } : {}),
     },
   )
 }
@@ -938,5 +938,76 @@ export async function streamAgent(params, onEvent) {
         }
       }
     }
+  }
+}
+
+export async function getTutorThreads({ signal, offset = 0 } = {}) {
+  const items = new Map()
+  while (true) {
+    const page = await request('/tutor/threads' + (offset ? '?offset=' + offset : ''), { signal })
+    const count = items.size
+    for (const thread of page.items) items.set(thread.conversation_id, thread)
+    if (page.items.length < 50 || items.size === count) break
+    offset += page.items.length
+  }
+  return { items: [...items.values()] }
+}
+
+export async function getTutorTurns(conversationId, { signal } = {}) {
+  const path = '/tutor/threads/' + encodeURIComponent(conversationId)
+  const first = await request(path, { signal })
+  const turns = [...first.turns]
+  while (turns.length < first.total) {
+    const next = await request(path + '?after=' + turns.length, { signal })
+    if (!next.turns.length) throw new Error('会话记录不完整，请重新打开')
+    turns.push(...next.turns)
+  }
+  return { ...first, turns }
+}
+
+// A streamed reply is only durable after the server has confirmed the commit.
+export async function streamTutor(payload, { signal, idempotencyKey, onDelta, onSources }) {
+  const res = await fetch(BASE_URL + '/tutor/stream', withAuth({
+    method: 'POST', signal,
+    headers: { 'Content-Type': 'application/json', 'Idempotency-Key': idempotencyKey },
+    body: JSON.stringify(payload),
+  }))
+  if (!res.ok) throw apiError(res, await res.json().catch(() => ({})), '无法启动导师会话')
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let answer = ''
+  let terminal = null
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) {
+        if (terminal?.type === 'error') {
+          throw apiError(res, { ...terminal, detail: terminal.message }, '导师回复失败')
+        }
+        if (terminal?.type === 'done' && answer.trim()) return answer
+        throw new Error('回复中断，请重试或重新打开会话核对')
+      }
+      buffer += decoder.decode(value, { stream: true })
+      const lines = buffer.split('\n')
+      buffer = lines.pop()
+      for (const line of lines) {
+        if (!line.startsWith('data:')) continue
+        if (terminal) throw new Error('导师返回了多余的消息，请重新打开会话核对')
+        const event = JSON.parse(line.slice(5))
+        if (event.type === 'delta' && typeof event.text === 'string') {
+          answer += event.text
+          onDelta?.(event.text)
+        } else if (event.type === 'sources') {
+          onSources?.(event.items)
+        } else if (event.type === 'error' || event.type === 'done') {
+          // Let the server finish cleanup and close the HTTP response normally.
+          terminal = event
+        }
+      }
+    }
+  } finally {
+    if (!terminal) await reader.cancel().catch(() => {})
+    reader.releaseLock()
   }
 }

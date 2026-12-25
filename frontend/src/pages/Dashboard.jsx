@@ -16,6 +16,7 @@ import {
   writeQuizRecovery,
 } from '../state/quizRecovery'
 import LearningMemoryPanel from '../components/LearningMemoryPanel'
+import ConceptProgress from '../components/ConceptProgress'
 import './Dashboard.css'
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -31,6 +32,7 @@ export default function Dashboard() {
   const navigate = useNavigate()
   const [profile, setProfile] = useState(null)
   const [dueReviews, setDueReviews] = useState([])
+  const [conceptProgress, setConceptProgress] = useState({ items: [], total: 0, control_revision: null })
   const [modelUsage, setModelUsage] = useState(null)
   const [sessions, setSessions] = useState([])
   const [documents, setDocuments] = useState([])
@@ -70,6 +72,8 @@ export default function Dashboard() {
     setDocuments([])
     setSessions([])
     setProfile(null)
+    setDueReviews([])
+    setConceptProgress({ items: [], total: 0, control_revision: null })
     setNoProfile(false)
     wrongRequestId.current += 1
     setWrongDoc('')
@@ -128,6 +132,12 @@ export default function Dashboard() {
         apply: data => {
           if (!data || !Array.isArray(data.items)) throw new Error('响应格式无效')
           setDueReviews(data.items)
+          const progress = data.concept_progress
+          setConceptProgress(
+            progress && Array.isArray(progress.items)
+              ? progress
+              : { items: [], total: 0, control_revision: null },
+          )
         },
       },
     ]
@@ -199,9 +209,16 @@ export default function Dashboard() {
         throw new Error('响应格式无效')
       }
       setDueReviews(data.items)
+      const progress = data.concept_progress
+      setConceptProgress(
+        progress && Array.isArray(progress.items)
+          ? progress
+          : { items: [], total: 0, control_revision: null },
+      )
       setSourceStatus(prev => ({ ...prev, reviews: 'available' }))
     } catch {
       if (requestId !== dueReviewsRequestId.current) return
+      setConceptProgress({ items: [], total: 0, control_revision: null })
       setSourceStatus(prev => ({ ...prev, reviews: 'failed' }))
     }
   }, [])
@@ -241,6 +258,7 @@ export default function Dashboard() {
     documentId,
     dueTargetId = null,
     existingIdempotencyKey = null,
+    variant = false,
   ) => {
     if (!documentId) return
     setPracticeError(null)
@@ -248,6 +266,7 @@ export default function Dashboard() {
     setLastPracticeTarget({
       documentId,
       dueTargetId: dueTargetId || null,
+      variant,
       idempotencyKey,
     })
     try {
@@ -256,6 +275,7 @@ export default function Dashboard() {
         idempotencyKey,
         'default_user',
         dueTargetId,
+        variant,
       )
       if (!candidate) {
         throw new Error('无法创建错题重练恢复记录，请刷新页面后重试')
@@ -298,6 +318,7 @@ export default function Dashboard() {
         lastPracticeTarget.documentId,
         lastPracticeTarget.dueTargetId,
         lastPracticeTarget.idempotencyKey,
+        lastPracticeTarget.variant,
       )
       return
     }
@@ -422,7 +443,7 @@ export default function Dashboard() {
             重新加载
           </button>
         </div>
-      ) : !partialError && noProfile && trendSessions.length === 0 ? (
+      ) : !partialError && noProfile && trendSessions.length === 0 && !conceptProgress.items.length && !dueReviews.length ? (
         <div className="dash-empty">
           <div className="empty-icon">
             <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1" strokeLinecap="round" strokeLinejoin="round">
@@ -489,6 +510,13 @@ export default function Dashboard() {
                       >
                         开始复测
                       </button>
+                    )}
+                    {item.document_id && item.target_id && item.variant_available === true && (
+                      <button
+                        type="button"
+                        className="state-action review-practice"
+                        onClick={() => launchWrongQuestionPractice(item.document_id, item.target_id, null, true)}
+                      >变式复测</button>
                     )}
                   </li>
                 ))}
@@ -711,6 +739,12 @@ export default function Dashboard() {
           </div>
         </>
       )}
+
+      <ConceptProgress
+        progress={conceptProgress}
+        loading={loading}
+        refreshDueReviews={refreshDueReviews}
+      />
 
       {memoryPanel}
 
