@@ -118,10 +118,30 @@ text rather than executable embedding configuration. Any Chroma upgrade, remote
 client/server deployment, or changed advisory must trigger a new review of
 these exceptions. Remove an exception when a patched version is adopted.
 
-### PDF parsing
+### PDF parsing and OCR
 
-The backend uses `pypdf==6.21.4` to cover the seven parser advisories
-CVE-2026-119203 through CVE-2026-119209 that affected 6.21.2.
+Both `requirements.txt` and the optional reranker that includes it use
+[`pypdf==7.4.2`](https://pypi.org/project/pypdf/7.4.2/).
+This covers the [CMap memory-use advisory](https://github.com/advisories/GHSA-vxwm-8m4v-3m2w)
+(CVE-2026-150312, fixed in 7.2.0) and the earlier parser advisories
+CVE-2026-119203 through CVE-2026-119209. Rebuild the backend or reinstall
+the appropriate requirements to update existing deployments.
+
+As of 2026-12-25, [Pillow's ImageMath advisory](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9)
+(CVE-2026-137940) affects the pinned 13.0.0 release. The
+[upstream fix](https://github.com/python-pillow/Pillow/pull/10641) has
+merged and a patched PyPI release is pending. The affected operations
+involve integer division or modulo in `ImageMath`. The bundled OCR path
+uses neither operation. It converts uploaded images and rendered scan
+pages directly to 8-bit grayscale before handing pixels to an OCR backend.
+`tests/test_parser_dependencies.py` checks this boundary with signed-integer
+TIFF, color PNG and grayscale JPEG inputs and exercises the PDF reader.
+
+Keep Dependabot tracking this advisory and leave the scheduled and manual
+dependency audits enabled. The backend audit will continue to flag Pillow
+until a patched version is installed. Upgrade the shared pin when a fixed
+release is available, then rerun the parser tests and the production audit.
+Review any new image processing path separately.
 
 ### orjson replacement (meteorjson)
 

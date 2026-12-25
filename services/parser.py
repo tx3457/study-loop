@@ -66,7 +66,7 @@ class OCRBackend(ABC):
 
     @abstractmethod
     def recognize(self, image) -> str:
-        """传入 PIL.Image.Image，返回识别文本（空字符串表示未识别到）。"""
+        """接收已转换为 8 位灰度的 PIL 图像，返回识别文本（空字符串表示未识别到）。"""
         raise NotImplementedError
 
 
@@ -101,9 +101,7 @@ class TesseractBackend(OCRBackend):
     def recognize(self, image) -> str:
         if not self.available:
             return ""
-        # 灰度化（提识别率）+ 限制最大边长 2000px（避免 OOM）
-        if image.mode != "L":
-            image = image.convert("L")
+        # 限制最大边长 2000px（避免 OOM）
         max_size = 2000
         if max(image.size) > max_size:
             from PIL import Image as _Image
@@ -143,7 +141,10 @@ def _open_image(image_bytes: bytes):
     from PIL import Image
 
     Image.MAX_IMAGE_PIXELS = _MAX_IMAGE_PIXELS  # 收紧默认阈值,防恶意超大图 OOM
-    return Image.open(io.BytesIO(image_bytes))
+    # Keep signed integer pixels out of every OCR backend. Use the native
+    # grayscale conversion without ImageMath expressions (GHSA-rr9w-vmjp-9cg9).
+    with Image.open(io.BytesIO(image_bytes)) as image:
+        return image.convert("L")
 
 
 # ── 单张图片 OCR → Document ────────────────────────────────────────────────
@@ -163,8 +164,8 @@ def _ocr_image_bytes(
             },
         )
     try:
-        image = _open_image(image_bytes)
-        text = _ocr_backend.recognize(image)
+        with _open_image(image_bytes) as image:
+            text = _ocr_backend.recognize(image)
         if not text:
             return Document(
                 page_content="图片中未识别到文字",
